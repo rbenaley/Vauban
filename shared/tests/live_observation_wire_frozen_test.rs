@@ -75,14 +75,15 @@ fn session_observation_audit_events_are_appended_after_db_mandate_revoked() {
     );
 }
 
+/// By index, not as the tail: later releases append after them.
 #[test]
 fn session_observation_audit_events_keep_their_place_in_the_catalogue() {
-    let tail: Vec<String> = AuditEventType::ALL[86..90]
+    let events: Vec<String> = AuditEventType::ALL[86..90]
         .iter()
         .map(|event| format!("{event:?}"))
         .collect();
     assert_eq!(
-        tail,
+        events,
         [
             "SessionObservationStarted",
             "SessionObservationStopped",

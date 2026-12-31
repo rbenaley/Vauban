@@ -27,8 +27,12 @@
 //! `submit_access_request`, `request-access`, `/sessions/request`,
 //! `wss://` or `WebSocket`. The admin zone is structurally session-free.
 use super::*;
+use crate::handlers::api::manage_assets::{NAME_TOO_LONG, name_fits};
 use crate::models::asset::{Asset, AssetStatus, AssetType};
 use crate::services::asset_credentials::{KeyPair, apply_mcp_transport, seal, seal_failure};
+use crate::services::mcp_lost_answer::{ASSET_CHANGE_UNKNOWN, Fate};
+use crate::services::mcp_rule_audit::OUTCOME_UNKNOWN;
+use crate::services::mcp_rule_audit::RuleChange;
 
 const ASSETS_PER_PAGE: i64 = 30;
 
@@ -184,6 +188,13 @@ pub struct CreateAssetWebForm {
     pub mcp_tls_spki: Option<String>,
     /// Hop-2 transport for an MCP asset: `direct` or `tunnel`.
     pub mcp_transport: Option<String>,
+    /// `on` tells the MCP upstream who is behind each visit; stored as
+    /// `connection_config.forward_identity_headers`. Ignored for non-MCP assets.
+    pub mcp_forward_identity: Option<String>,
+    /// The secret an MCP upstream wants in `Authorization: Bearer`, stored
+    /// as `connection_config.password`, sealed for the asset. Ignored for
+    /// non-MCP assets (see `form_password`).
+    pub mcp_upstream_secret: Option<String>,
     /// Route of a SQL asset: `direct_tls`, `ssh_tls` or `ssh_loopback`.
     /// With the five fields below, checked by `services::db_route`;
     /// refused on an asset that is not MySQL or PostgreSQL.
@@ -198,6 +209,39 @@ pub struct CreateAssetWebForm {
     pub db_tls_cert_pin: Option<String>,
     /// Initial database.
     pub db_database: Option<String>,
+}
+
+/// `on` turns identity forwarding on and any other answer turns it off.
+/// Blank keeps the stored setting.
+fn apply_mcp_forward_identity(
+    config: &mut serde_json::Value,
+    asset_type: crate::models::asset::AssetType,
+    raw: Option<&str>,
+) {
+    use crate::models::asset::AssetType;
+    if asset_type != AssetType::Mcp {
+        return;
+    }
+    let Some(raw) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return;
+    };
+    let Some(obj) = config.as_object_mut() else {
+        return;
+    };
+    obj.insert(
+        "forward_identity_headers".to_string(),
+        serde_json::Value::Bool(raw == "on"),
+    );
+}
+
+/// The account the form may set for this asset type. Vauban never signs in
+/// to an MCP server with an account and the form has no such field: one
+/// posted anyway is ignored.
+fn submitted_account(
+    asset_type: crate::models::asset::AssetType,
+    submitted: Option<&str>,
+) -> Option<&str> {
+    submitted.filter(|_| asset_type != crate::models::asset::AssetType::Mcp)
 }
 
 /// Handle asset creation form submission (admin zone).
@@ -305,6 +349,23 @@ pub async fn create_asset_web(
         return flash_redirect(flash.error(msg), "/assets/manage/new");
     }
 
+    let password = match super::form_password(
+        parsed_asset_type,
+        form.ssh_password.as_deref(),
+        form.mcp_upstream_secret.as_deref(),
+    ) {
+        Ok(p) => p,
+        Err(msg) => return flash_redirect(flash.error(msg), &create_form_draft_path(&form)),
+    };
+    // An upstream secret never rests in clear: without a vault to seal it
+    // for the asset, it is refused (SSH / RDP keep their own posture).
+    if parsed_asset_type == AssetType::Mcp && password.is_some() && state.vault_client.is_none() {
+        return flash_redirect(
+            flash.error(super::MCP_UPSTREAM_SECRET_NEEDS_VAULT),
+            &create_form_draft_path(&form),
+        );
+    }
+
     // Kerberos RDP requires an FQDN target (SPN TERMSRV/<fqdn>) and a
     // DNS-form domain (the realm): reject an IP-literal hostname, a missing
     // domain or a NetBIOS short name fail-closed, before persisting anything.
@@ -365,9 +426,8 @@ pub async fn create_asset_web(
         }
     };
 
-    let connection_username = form
-        .ssh_username
-        .as_deref()
+    let account = submitted_account(parsed_asset_type, form.ssh_username.as_deref());
+    let connection_username = account
         .map(|s| s.trim())
         .filter(|s| !s.is_empty())
         .unwrap_or("root");
@@ -377,14 +437,17 @@ pub async fn create_asset_web(
     let now = chrono::Utc::now();
 
     let sanitized_name = sanitize(form.name.trim());
+    if parsed_asset_type == AssetType::Mcp && !name_fits(&sanitized_name) {
+        return flash_redirect(flash.error(NAME_TOO_LONG), &create_form_draft_path(&form));
+    }
     let sanitized_description =
         sanitize_opt(form.description.as_ref().filter(|s| !s.is_empty()).cloned());
 
     let mut connection_config = build_connection_config(
         parsed_asset_type,
-        form.ssh_username.as_deref(),
+        account,
         form.ssh_auth_type.as_deref(),
-        form.ssh_password.as_deref(),
+        password,
         eff_private_key.as_deref(),
         form.ssh_passphrase.as_deref(),
         form.rdp_domain.as_deref(),
@@ -403,17 +466,16 @@ pub async fn create_asset_web(
         parsed_asset_type,
         form.mcp_transport.as_deref(),
     );
-
-    // Without a vault, a new secret stops the creation.
-    if let Err(e) = seal(
-        state.vault_client.as_deref(),
+    apply_mcp_forward_identity(
         &mut connection_config,
-        &serde_json::Value::Null,
-    )
-    .await
-    {
-        return flash_redirect(flash.error(seal_failure(&e)), "/assets/manage/new");
-    }
+        parsed_asset_type,
+        form.mcp_forward_identity.as_deref(),
+    );
+    // A forwarding asset gets its identity signing pair only when the vault
+    // can seal it: a private key never rests in clear in the database.
+    // Without a vault the open is refused until a key is sealed.
+    let minted = state.vault_client.is_some()
+        && crate::services::mcp_identity_key::ensure_identity_key(&mut connection_config);
 
     // Route of a SQL asset. Same service as the API: the gateway is
     // looked up and checked, the route validated, the anchors written
@@ -480,8 +542,85 @@ pub async fn create_asset_web(
     // policy (RG-ASS-04) make any other path a security regression.
     // Uniqueness is now enforced on the asset `name` among active rows
     // (idx_assets_name_active); the same host/port/account may be
-    // registered under several distinct names.
+    // registered under several distinct names. Minted before the
+    // credentials are sealed: they are sealed for this asset.
     let new_uuid = ::uuid::Uuid::new_v4();
+    // MCP identity forwarding turned on, or a pair made: audited before
+    // the asset is written, with the fingerprint of the public key
+    // (never the seed).
+    let forwarding = crate::services::mcp_identity_key::forwarding_audit_details(
+        &new_uuid.to_string(),
+        None,
+        &connection_config,
+        minted,
+    );
+
+    // No connection is held while the vault and the audit answer.
+    drop(conn);
+    // Without a vault, a new secret stops the creation.
+    if let Err(e) = seal(
+        state.vault_client.as_deref(),
+        &mut connection_config,
+        &serde_json::Value::Null,
+        (parsed_asset_type, &new_uuid),
+    )
+    .await
+    {
+        return flash_redirect(flash.error(seal_failure(&e)), "/assets/manage/new");
+    }
+    if let Some(ref details) = forwarding
+        && let Err(e) = crate::services::mcp_identity_key::audit_forwarding_first(
+            &state,
+            &auth_user.uuid,
+            details,
+        )
+        .await
+    {
+        tracing::error!(error = %e, "asset not created: identity forwarding audit not confirmed");
+        return flash_redirect(
+            flash.error(super::AUDIT_REFUSED_MESSAGE),
+            "/assets/manage/new",
+        );
+    }
+
+    // An MCP server is in the audit log before it exists.
+    let change = (parsed_asset_type == AssetType::Mcp)
+        .then(|| RuleChange::server_created(new_uuid, &sanitized_name, &auth_user.uuid));
+    let refused = match &change {
+        Some(change) => change.announce(&state).await.err(),
+        None => None,
+    };
+    let ready = match refused {
+        Some(said) => Err((said, "audit_not_confirmed")),
+        None => match state.db_pool.get().await {
+            Ok(conn) => Ok(conn),
+            Err(e) => {
+                tracing::error!(error = %e, "asset not created: no database connection");
+                if let Some(change) = &change {
+                    change.not_written(&state).await;
+                }
+                Err((
+                    "Database connection error. Please try again.",
+                    "not_created",
+                ))
+            }
+        },
+    };
+    let mut conn = match ready {
+        Ok(conn) => conn,
+        Err((said, reason)) => {
+            if let Some(ref details) = forwarding {
+                crate::services::mcp_identity_key::correct_forwarding(
+                    &state,
+                    &auth_user.uuid,
+                    details,
+                    reason,
+                )
+                .await;
+            }
+            return flash_redirect(flash.error(said), "/assets/manage/new");
+        }
+    };
 
     // Issue #22 — stamp the audit pair on creation so the
     // Metadata UI surfaces "Created by" / "Updated by" without
@@ -493,7 +632,7 @@ pub async fn create_asset_web(
     let actor_id =
         crate::services::audit_authors::resolve_actor_id(&mut conn, &auth_user.uuid).await;
 
-    let result = diesel::insert_into(a::assets)
+    let mut result = diesel::insert_into(a::assets)
         .values((
             a::uuid.eq(new_uuid),
             a::name.eq(&sanitized_name),
@@ -521,17 +660,37 @@ pub async fn create_asset_web(
         ))
         .execute(&mut conn)
         .await;
+    drop(conn);
 
+    let mut why = "not_created";
+    if let (Err(e), Some(change)) = (&result, &change) {
+        match change.write_failed(&state, e).await {
+            Fate::Made(()) => result = Ok(1),
+            Fate::Unknown => why = OUTCOME_UNKNOWN,
+            Fate::NotMade => {}
+        }
+    }
+    if result.is_err()
+        && let Some(ref details) = forwarding
+    {
+        crate::services::mcp_identity_key::correct_forwarding(
+            &state,
+            &auth_user.uuid,
+            details,
+            why,
+        )
+        .await;
+    }
     match result {
         Ok(_) => {
-            crate::services::emit_audit(
-                &state,
-                crate::ipc::AuditEvent::new(
+            if change.is_none() {
+                let line = serde_json::json!({"asset": new_uuid, "name": sanitized_name});
+                let event = crate::ipc::AuditEvent::new(
                     shared::messages::AuditEventType::AssetCreated,
-                    format!(r#"{{"asset":"{}","name":"{}"}}"#, new_uuid, sanitized_name),
-                )
-                .user(auth_user.uuid.clone()),
-            );
+                    line.to_string(),
+                );
+                crate::services::emit_audit(&state, event.user(auth_user.uuid.clone()));
+            }
             flash_redirect(
                 flash.success(format!("Asset '{}' created successfully", sanitized_name)),
                 &format!("/assets/manage/{}", new_uuid),
@@ -546,6 +705,9 @@ pub async fn create_asset_web(
         ),
         Err(e) => {
             tracing::error!("Failed to create asset: {}", e);
+            if why == OUTCOME_UNKNOWN {
+                return flash_redirect(flash.error(ASSET_CHANGE_UNKNOWN), "/assets/manage");
+            }
             flash_redirect(flash.error("Failed to create asset"), "/assets/manage/new")
         }
     }
@@ -1401,6 +1563,7 @@ pub async fn asset_edit(
         serde_json::Value,
         String,
         (Option<String>, Option<i32>, Option<String>, Option<i32>),
+        chrono::DateTime<chrono::Utc>,
     ) = match a::assets
         .filter(a::uuid.eq(asset_uuid))
         .filter(a::is_deleted.eq(false))
@@ -1420,6 +1583,7 @@ pub async fn asset_edit(
                 a::db_tls_server_name,
                 a::db_route_revision,
             ),
+            a::updated_at,
         ))
         .first(&mut conn)
         .await
@@ -1447,6 +1611,7 @@ pub async fn asset_edit(
         asset_connection_config,
         ssh_username,
         (db_route_mode, db_gateway_id, db_tls_server_name, db_route_revision),
+        asset_updated_at,
     ) = asset_row;
 
     // Route of a SQL asset, as stored. The gateway is shown by UUID,
@@ -1594,9 +1759,24 @@ pub async fn asset_edit(
             Some("tunnel") => "tunnel".to_string(),
             _ => "direct".to_string(),
         },
+        mcp_forward_identity: crate::services::mcp_session::mcp_forward_identity(
+            &asset_connection_config,
+        ),
+        version: (asset_type_val == AssetType::Mcp).then(|| edit_page_version(asset_updated_at)),
+        mcp_identity_public_key: crate::services::mcp_identity_key::identity_public_key(
+            &asset_connection_config,
+        ),
+        mcp_identity_fingerprint: crate::services::mcp_identity_key::identity_key_fingerprint(
+            &asset_connection_config,
+        ),
         mcp_tools,
         mcp_instructions,
-        mcp_pending_digest: crate::services::mcp_discover::pending_digest(&asset_connection_config),
+        mcp_approve_all_digest: crate::services::mcp_discover::approve_all_digest(
+            &asset_connection_config,
+        ),
+        mcp_approve_all_count: crate::services::mcp_discover::approvable_count(
+            &asset_connection_config,
+        ),
         sql_route,
     };
 
@@ -1640,6 +1820,8 @@ pub async fn asset_edit(
 /// Form data for updating an asset (admin web form).
 #[derive(Debug, serde::Deserialize)]
 pub struct UpdateAssetForm {
+    /// The version of the asset the page showed ([`edit_page_version`]).
+    pub version: Option<String>,
     pub name: String,
     pub hostname: String,
     pub port: i32,
@@ -1662,6 +1844,9 @@ pub struct UpdateAssetForm {
     pub ssh_key_source: Option<String>,
     pub rdp_domain: Option<String>,
     pub mcp_transport: Option<String>,
+    /// See `CreateAssetWebForm::mcp_forward_identity`. Blank keeps the
+    /// stored setting.
+    pub mcp_forward_identity: Option<String>,
     /// RDP NLA auth mode: `ntlm` | `kerberos_restricted_admin` | `kerberos`
     /// | `kerberos_remote_guard` (see `CreateAssetWebForm::rdp_auth_mode`).
     pub rdp_auth_mode: Option<String>,
@@ -1670,6 +1855,12 @@ pub struct UpdateAssetForm {
     /// MCP upstream SPKI pin (see `CreateAssetWebForm::mcp_tls_spki`).
     /// Blank keeps the stored pin.
     pub mcp_tls_spki: Option<String>,
+    /// See `CreateAssetWebForm::mcp_upstream_secret`. Blank keeps the
+    /// stored secret.
+    #[serde(alias = "vbn_upstream_secret")]
+    pub mcp_upstream_secret: Option<String>,
+    /// `on` removes the stored upstream secret (MCP only).
+    pub mcp_upstream_secret_remove: Option<String>,
     /// Route of a SQL asset (see `CreateAssetWebForm::db_route_mode`).
     /// The edit form sends the whole route: a field it sends blank is
     /// an absent field, not "keep the stored one".
@@ -1691,6 +1882,13 @@ pub struct DeleteAssetForm {
 #[derive(Debug, serde::Deserialize)]
 pub struct CsrfOnlyForm {
     pub csrf_token: String,
+}
+
+/// What names the version of an asset an edit page shows: `updated_at`,
+/// stamped by every edit and every pin, to the microsecond the database
+/// keeps.
+fn edit_page_version(updated_at: chrono::DateTime<chrono::Utc>) -> String {
+    updated_at.timestamp_micros().to_string()
 }
 
 /// Update asset handler (admin zone).
@@ -1801,6 +1999,10 @@ pub async fn update_asset_web(
         .first(&mut conn)
         .await;
 
+    // Given back before the vault, the audit or the visits to cut are
+    // waited for: none of them may starve the pool, or wait for it.
+    drop(conn);
+
     let existing = match existing {
         Ok(asset) => asset,
         Err(_) => {
@@ -1811,6 +2013,18 @@ pub async fn update_asset_web(
             );
         }
     };
+    // The page shows one version of the MCP server. Saved over another one,
+    // it would put back what somebody changed since.
+    if existing.asset_type == AssetType::Mcp
+        && let Some(shown) = form.version.as_deref()
+        && shown != edit_page_version(existing.updated_at)
+    {
+        return htmx_or_flash_redirect(
+            &headers,
+            flash.error(crate::models::asset::ASSET_CHANGED_MESSAGE),
+            &format!("/assets/manage/{asset_uuid}/edit"),
+        );
+    }
 
     // Industrial kill-switch (layer 4 of 4): anti-enumeration on
     // IACS asset update. Same flash as a missing UUID; the caller
@@ -1997,12 +2211,36 @@ pub async fn update_asset_web(
         );
     }
 
+    let password = match super::form_password(
+        effective_asset_type,
+        form.ssh_password.as_deref(),
+        form.mcp_upstream_secret.as_deref(),
+    ) {
+        Ok(p) => p,
+        Err(msg) => {
+            return htmx_or_flash_redirect(
+                &headers,
+                flash.error(msg),
+                &format!("/assets/manage/{asset_uuid}/edit"),
+            );
+        }
+    };
+    if effective_asset_type == AssetType::Mcp && password.is_some() && state.vault_client.is_none()
+    {
+        return htmx_or_flash_redirect(
+            &headers,
+            flash.error(super::MCP_UPSTREAM_SECRET_NEEDS_VAULT),
+            &format!("/assets/manage/{asset_uuid}/edit"),
+        );
+    }
+
+    let account = submitted_account(effective_asset_type, form.ssh_username.as_deref());
     let mut connection_config = compute_updated_connection_config(
         &existing.connection_config,
         effective_asset_type,
-        form.ssh_username.as_deref(),
+        account,
         form.ssh_auth_type.as_deref(),
-        form.ssh_password.as_deref(),
+        password,
         eff_update_private_key.as_deref(),
         form.ssh_passphrase.as_deref(),
         form.rdp_domain.as_deref(),
@@ -2010,6 +2248,18 @@ pub async fn update_asset_web(
         eff_update_public_key.as_deref(),
         form.rdp_auth_mode.as_deref(),
     );
+    if let Err(msg) = super::apply_mcp_upstream_secret_removal(
+        &mut connection_config,
+        effective_asset_type,
+        form.mcp_upstream_secret_remove.as_deref(),
+        password,
+    ) {
+        return htmx_or_flash_redirect(
+            &headers,
+            flash.error(msg),
+            &format!("/assets/manage/{asset_uuid}/edit"),
+        );
+    }
     if effective_asset_type == crate::models::asset::AssetType::Mcp
         && let Err(msg) =
             super::apply_mcp_tls_spki(&mut connection_config, form.mcp_tls_spki.as_deref())
@@ -2025,25 +2275,25 @@ pub async fn update_asset_web(
         effective_asset_type,
         form.mcp_transport.as_deref(),
     );
-
-    // An edit that brings no new secret needs no vault.
-    if let Err(e) = seal(
-        state.vault_client.as_deref(),
+    apply_mcp_forward_identity(
         &mut connection_config,
-        &existing.connection_config,
-    )
-    .await
-    {
+        effective_asset_type,
+        form.mcp_forward_identity.as_deref(),
+    );
+    if crate::services::mcp_session::mcp_secret_would_follow(
+        &existing,
+        effective_asset_type,
+        form.hostname.trim(),
+        form.port,
+        &connection_config,
+        password.is_some(),
+    ) {
         return htmx_or_flash_redirect(
             &headers,
-            flash.error(seal_failure(&e)),
+            flash.error(crate::services::mcp_session::MCP_SECRET_NEEDS_RETYPING),
             &format!("/assets/manage/{asset_uuid}/edit"),
         );
     }
-
-    let sanitized_name = sanitize(&form.name);
-    let sanitized_description = sanitize_opt(form.description.clone());
-
     // Route of a SQL asset: the form carries the whole route. Checked
     // by the service the API uses; the revision moves when anything a
     // connection is routed by or trusts has changed.
@@ -2066,7 +2316,86 @@ pub async fn update_asset_web(
             None
         },
     );
+    // Refused before anything is announced: no line tells an edit that is
+    // not made.
+    if !effective_asset_type.is_sql()
+        && let Err(e) = crate::services::db_route::refuse_on_non_sql(&db_fields)
+    {
+        return htmx_or_flash_redirect(&headers, flash.error(e.to_string()), &edit_path);
+    }
+    let sanitized_name = sanitize(&form.name);
+    if effective_asset_type == AssetType::Mcp && !name_fits(&sanitized_name) {
+        return htmx_or_flash_redirect(&headers, flash.error(NAME_TOO_LONG), &edit_path);
+    }
+    // A forwarding asset gets its identity signing pair only when the vault
+    // can seal it: a private key never rests in clear in the database.
+    // Without a vault the open is refused until a key is sealed.
+    let minted = state.vault_client.is_some()
+        && crate::services::mcp_identity_key::ensure_identity_key(&mut connection_config);
+    // MCP identity forwarding turned on or off, or a pair made: audited
+    // before the write, with the fingerprint of the public key (never the
+    // seed).
+    let forwarding = crate::services::mcp_identity_key::forwarding_audit_details(
+        &asset_uuid.to_string(),
+        Some(&existing.connection_config),
+        &connection_config,
+        minted,
+    );
+
+    // An edit that brings no new secret needs no vault.
+    if let Err(e) = seal(
+        state.vault_client.as_deref(),
+        &mut connection_config,
+        &existing.connection_config,
+        (effective_asset_type, &asset_uuid),
+    )
+    .await
+    {
+        return htmx_or_flash_redirect(
+            &headers,
+            flash.error(seal_failure(&e)),
+            &format!("/assets/manage/{asset_uuid}/edit"),
+        );
+    }
+    if let Some(ref details) = forwarding
+        && let Err(e) = crate::services::mcp_identity_key::audit_forwarding_first(
+            &state,
+            &auth_user.uuid,
+            details,
+        )
+        .await
+    {
+        tracing::error!(error = %e, "asset not updated: identity forwarding audit not confirmed");
+        return htmx_or_flash_redirect(
+            &headers,
+            flash.error(super::AUDIT_REFUSED_MESSAGE),
+            &format!("/assets/manage/{asset_uuid}/edit"),
+        );
+    }
+
+    let sanitized_description = sanitize_opt(form.description.clone());
+
     let mut new_route_columns: Option<(String, Option<i32>, Option<String>, i32)> = None;
+    let mut conn = match state.db_pool.get().await {
+        Ok(conn) => conn,
+        Err(e) => {
+            tracing::error!(error = %e, "asset not updated: no database connection");
+            if let Some(details) = forwarding.as_ref() {
+                crate::services::mcp_identity_key::correct_forwarding(
+                    &state,
+                    &auth_user.uuid,
+                    details,
+                    "database_error",
+                )
+                .await;
+            }
+            return htmx_or_flash_redirect(
+                &headers,
+                flash.error("Database connection error. Please try again."),
+                &edit_path,
+            );
+        }
+    };
     if effective_asset_type.is_sql() {
         let gateway_id = match db_fields.db_gateway_asset_uuid.as_deref() {
             Some(named) => match crate::services::db_route::load_gateway(&mut conn, named).await {
@@ -2116,17 +2445,13 @@ pub async fn update_asset_web(
             resolved.route.tls_server_name().map(str::to_string),
             revision,
         ));
-    } else if let Err(e) = crate::services::db_route::refuse_on_non_sql(&db_fields) {
-        return htmx_or_flash_redirect(&headers, flash.error(e.to_string()), &edit_path);
     }
     // An SSH asset used as a gateway: when its address or its port
     // changes, the SQL assets behind it are re-versioned.
     let gateway_moved = existing.asset_type == AssetType::Ssh
         && (form.hostname.trim() != existing.hostname || form.port != existing.port);
 
-    let updated_username = form
-        .ssh_username
-        .as_deref()
+    let updated_username = account
         .map(|s| s.trim())
         .filter(|s| !s.is_empty())
         .unwrap_or(&existing.connection_username);
@@ -2146,12 +2471,67 @@ pub async fn update_asset_web(
         form.port,
         &connection_config,
     );
+    // Every edit of an MCP server is in the audit log first, with no
+    // connection held meanwhile: where the agents' calls go, whose identity
+    // goes with them, the secret Vauban signs in with.
+    let stamp = Utc::now();
+    let change = if mcp_upstream_moved {
+        Some(RuleChange::server_moved(
+            &crate::services::mcp_session::mcp_upstream_change_details(
+                &existing,
+                form.hostname.trim(),
+                form.port,
+                &connection_config,
+            ),
+            &auth_user.uuid,
+        ))
+    } else {
+        (effective_asset_type == AssetType::Mcp).then(|| {
+            let stamps = (existing.updated_at, stamp);
+            RuleChange::server_edited(asset_uuid, stamps, &auth_user.uuid)
+        })
+    };
+    if let Some(change) = &change {
+        drop(conn);
+        let refused = match change.announce(&state).await {
+            Err(said) => Some((said, "audit_not_confirmed")),
+            Ok(()) => None,
+        };
+        let again = match refused {
+            Some(refused) => Err(refused),
+            None => match state.db_pool.get().await {
+                Ok(conn) => Ok(conn),
+                Err(_) => {
+                    change.not_written(&state).await;
+                    Err((
+                        "Database connection error. Please try again.",
+                        "database_error",
+                    ))
+                }
+            },
+        };
+        conn = match again {
+            Ok(conn) => conn,
+            Err((said, reason)) => {
+                if let Some(details) = forwarding.as_ref() {
+                    crate::services::mcp_identity_key::correct_forwarding(
+                        &state,
+                        &auth_user.uuid,
+                        details,
+                        reason,
+                    )
+                    .await;
+                }
+                return htmx_or_flash_redirect(&headers, flash.error(said), &edit_path);
+            }
+        };
+    }
 
     // Written only over the row this request read and validated the
     // form against (`updated_at` is stamped by every edit and every
     // pin): a combination of keys is checked against that row, and must
     // not be stored over another one.
-    let result = diesel::update(
+    let mut result = diesel::update(
         a::assets
             .filter(a::uuid.eq(asset_uuid))
             .filter(a::updated_at.eq(existing.updated_at)),
@@ -2172,7 +2552,7 @@ pub async fn update_asset_web(
         )
         .expression()),
         a::connection_username.eq(updated_username),
-        a::updated_at.eq(Utc::now()),
+        a::updated_at.eq(stamp),
         a::updated_by_id.eq(actor_id),
         a::db_route_mode.eq(new_route_columns.as_ref().map(|c| c.0.clone())),
         a::ssh_gateway_asset_id.eq(new_route_columns.as_ref().and_then(|c| c.1)),
@@ -2181,34 +2561,67 @@ pub async fn update_asset_web(
     ))
     .execute(&mut conn)
     .await;
+    drop(conn);
 
+    // An audited MCP forwarding change that was not written is corrected; it
+    // is written, or not, with the change of server.
+    let mut lost = match &result {
+        Ok(0) => Some("asset_changed"),
+        Err(_) => Some("database_error"),
+        Ok(_) => None,
+    };
+    if let Some(change) = &change {
+        match &result {
+            Ok(0) => change.not_written(&state).await,
+            Err(e) => match change.write_failed(&state, e).await {
+                Fate::Made(()) => {
+                    lost = None;
+                    result = Ok(1);
+                }
+                Fate::Unknown => lost = Some(OUTCOME_UNKNOWN),
+                Fate::NotMade => {}
+            },
+            Ok(_) => {}
+        }
+    }
+    if let (Some(reason), Some(details)) = (lost, forwarding.as_ref()) {
+        crate::services::mcp_identity_key::correct_forwarding(
+            &state,
+            &auth_user.uuid,
+            details,
+            reason,
+        )
+        .await;
+    }
     match result {
         // No row: the asset was edited, pinned or deleted since it was
-        // read above. Nothing is written and nothing is audited.
+        // read above. Nothing is written; an MCP forwarding change
+        // audited above was corrected.
         Ok(0) => htmx_or_flash_redirect(
             &headers,
             flash.error(crate::models::asset::ASSET_CHANGED_MESSAGE),
             &format!("/assets/manage/{asset_uuid}/edit"),
         ),
         Ok(_) => {
-            crate::services::emit_audit(
-                &state,
-                crate::ipc::AuditEvent::new(
+            if change.is_none() {
+                let line = serde_json::json!({"asset": asset_uuid}).to_string();
+                let event = crate::ipc::AuditEvent::new(
                     shared::messages::AuditEventType::AssetUpdated,
-                    format!(r#"{{"asset":"{asset_uuid}"}}"#),
-                )
-                .user(auth_user.uuid.clone()),
-            );
+                    line,
+                );
+                crate::services::emit_audit(&state, event.user(auth_user.uuid.clone()));
+            }
             if mcp_upstream_moved {
                 crate::services::session_termination::end_visits_on_reconfigured_asset(
                     &state,
                     existing.id,
+                    actor_id,
                 )
                 .await;
             }
             if gateway_moved
                 && let Err(e) =
-                    crate::services::db_route::bump_dependents_of_gateway(&mut conn, existing.id)
+                    crate::services::db_route::bump_dependents_of_gateway_in(&state, existing.id)
                         .await
             {
                 tracing::error!(asset = %asset_uuid, error = %e, "route revision of dependent SQL assets not moved");
@@ -2223,7 +2636,6 @@ pub async fn update_asset_web(
             }
             crate::services::mcp_rule_prune::prune_after_asset_change(
                 &state,
-                &mut conn,
                 existing.id,
                 "asset_updated",
             )
@@ -2244,6 +2656,17 @@ pub async fn update_asset_web(
         ),
         Err(e) => {
             tracing::error!("Failed to update asset: {}", e);
+            if lost == Some(OUTCOME_UNKNOWN) {
+                if mcp_upstream_moved {
+                    // Moved or not: a visit whose server is another one ends.
+                    crate::services::mcp_recheck::notify_policy_changed(&state, actor_id).await;
+                }
+                return htmx_or_flash_redirect(
+                    &headers,
+                    flash.error(ASSET_CHANGE_UNKNOWN),
+                    &edit_path,
+                );
+            }
             htmx_or_flash_redirect(
                 &headers,
                 flash.error("Failed to update asset. Please try again."),
@@ -2420,6 +2843,39 @@ pub async fn delete_asset_web(
     ))
     .execute(&mut conn)
     .await;
+    // Given back before the visits of an MCP server are ended: each cut
+    // takes its own.
+    let kept = (asset_type_val != AssetType::Mcp).then_some(conn);
+    // Without its answer the deletion may have been made: the row says so,
+    // and the log names who asked for it.
+    let result = match result {
+        Err(e) if asset_type_val == AssetType::Mcp => {
+            let seen = || deletion_seen(&state, asset_id, now);
+            let lost = crate::services::mcp_lost_answer::answer_lost(&e);
+            match crate::services::mcp_lost_answer::fate("asset deletion", lost, seen).await {
+                Fate::Made(()) => Ok(1),
+                Fate::NotMade => Err(e),
+                Fate::Unknown => {
+                    let line = serde_json::json!({
+                        "asset": asset_uuid, "applied": null, "reason": OUTCOME_UNKNOWN,
+                    });
+                    let line = crate::ipc::AuditEvent::new(
+                        shared::messages::AuditEventType::AssetDeleted,
+                        line.to_string(),
+                    );
+                    let line = line.user(auth_user.uuid.clone());
+                    crate::services::audit::correct_apart(&state, line);
+                    crate::services::mcp_recheck::notify_policy_changed(&state, actor_id).await;
+                    return htmx_or_flash_redirect(
+                        &headers,
+                        flash.error(ASSET_CHANGE_UNKNOWN),
+                        "/assets/manage",
+                    );
+                }
+            }
+        }
+        answered => answered,
+    };
 
     match result {
         Ok(_) => {
@@ -2427,12 +2883,22 @@ pub async fn delete_asset_web(
             // the asset; then every open visit (live or suspended, any
             // protocol) is ended in the database AND in its proxy. A DB flip
             // alone leaves proxy-mcp relaying until the ticket expires.
-            if let Err(e) = crate::services::session_termination::terminate_open_sessions_on_asset(
-                &state,
-                asset_id,
-                crate::services::session_termination::REASON_ASSET_DELETED,
-            )
-            .await
+            if asset_type_val == AssetType::Mcp {
+                crate::services::rule_revoke::end_visits_on_asset(
+                    &state,
+                    asset_id,
+                    crate::services::session_termination::REASON_ASSET_DELETED,
+                    actor_id,
+                )
+                .await;
+            } else if let Err(e) =
+                crate::services::session_termination::terminate_open_sessions_on_asset(
+                    &state,
+                    asset_id,
+                    crate::services::session_termination::REASON_ASSET_DELETED,
+                    actor_id,
+                )
+                .await
             {
                 tracing::error!(
                     asset_id,
@@ -2441,37 +2907,48 @@ pub async fn delete_asset_web(
                 );
             }
 
-            // SFTP mandates that point at the asset: revoked, so the
-            // lists stop offering a secret vauban-access would refuse.
-            crate::services::sftp_mandate::revoke_for(
-                &state,
-                &mut conn,
-                None,
-                Some(asset_id),
-                &auth_user.uuid,
-            )
-            .await;
-            // The same for the SQL mandates of a SQL asset, with the
-            // tunnels they opened.
-            crate::services::db_mandate::revoke_for(
-                &state,
-                &mut conn,
-                None,
-                Some(asset_id),
-                &auth_user.uuid,
-            )
-            .await;
+            let cleaning = match kept {
+                Some(conn) => Ok(conn),
+                None => state.db_pool.get().await,
+            };
+            match cleaning {
+                Ok(mut conn) => {
+                    // SFTP mandates that point at the asset: revoked, so the
+                    // lists stop offering a secret vauban-access would refuse.
+                    crate::services::sftp_mandate::revoke_for(
+                        &state,
+                        &mut conn,
+                        None,
+                        Some(asset_id),
+                        &auth_user.uuid,
+                    )
+                    .await;
+                    // The same for the SQL mandates of a SQL asset, with the
+                    // tunnels they opened.
+                    crate::services::db_mandate::revoke_for(
+                        &state,
+                        &mut conn,
+                        None,
+                        Some(asset_id),
+                        &auth_user.uuid,
+                    )
+                    .await;
 
-            if let Err(err) = diesel::update(
-                ps::proxy_sessions
-                    .filter(ps::asset_id.eq(asset_id))
-                    .filter(ps::status.eq("pending")),
-            )
-            .set((ps::status.eq("orphaned"), ps::updated_at.eq(now)))
-            .execute(&mut conn)
-            .await
-            {
-                tracing::error!("Failed to orphan approvals after delete: {}", err);
+                    if let Err(err) = diesel::update(
+                        ps::proxy_sessions
+                            .filter(ps::asset_id.eq(asset_id))
+                            .filter(ps::status.eq("pending")),
+                    )
+                    .set((ps::status.eq("orphaned"), ps::updated_at.eq(now)))
+                    .execute(&mut conn)
+                    .await
+                    {
+                        tracing::error!("Failed to orphan approvals after delete: {}", err);
+                    }
+                }
+                Err(e) => {
+                    tracing::error!(asset_id, error = %e, "asset delete: mandates and approvals not cleaned; vauban-access refuses them");
+                }
             }
 
             if asset_type_val == AssetType::Mcp {
@@ -2483,14 +2960,18 @@ pub async fn delete_asset_web(
                 .await;
             }
 
-            crate::services::emit_audit(
-                &state,
-                crate::ipc::AuditEvent::new(
-                    shared::messages::AuditEventType::AssetDeleted,
-                    format!(r#"{{"asset":"{}"}}"#, asset_uuid),
-                )
-                .user(auth_user.uuid.clone()),
-            );
+            let line = crate::ipc::AuditEvent::new(
+                shared::messages::AuditEventType::AssetDeleted,
+                format!(r#"{{"asset":"{}"}}"#, asset_uuid),
+            )
+            .user(auth_user.uuid.clone());
+            if asset_type_val == AssetType::Mcp {
+                // The visits are ended: the audit may take its time, and is
+                // asked again when it refuses.
+                crate::services::audit::correct(&state, line).await;
+            } else {
+                crate::services::emit_audit(&state, line);
+            }
             htmx_or_flash_redirect(
                 &headers,
                 flash.success("Asset deleted successfully"),
@@ -2505,6 +2986,30 @@ pub async fn delete_asset_web(
     }
 }
 
+/// Whether the asset carries the deletion stamped `now`.
+async fn deletion_seen(
+    state: &AppState,
+    asset: i32,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<crate::services::mcp_lost_answer::Seen<()>, String> {
+    use crate::schema::assets::dsl as a;
+    use crate::services::mcp_lost_answer::Seen;
+    let mut conn = state.db_pool.get().await.map_err(|e| e.to_string())?;
+    let (gone, at): (bool, Option<chrono::DateTime<chrono::Utc>>) = a::assets
+        .filter(a::id.eq(asset))
+        .select((a::is_deleted, a::deleted_at))
+        .first(&mut conn)
+        .await
+        .map_err(|e| e.to_string())?;
+    // PostgreSQL keeps microseconds.
+    let own = at.map(|at| at.timestamp_micros()) == Some(now.timestamp_micros());
+    Ok(match gone {
+        true if own => Seen::Made(()),
+        true => Seen::Other,
+        false => Seen::Before,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     //! Source-level invariants on this admin-only module.
@@ -2512,6 +3017,30 @@ mod tests {
     //! Forbidden patterns are built from `format!` so the test cannot
     //! match its own assertion strings (lesson learned from the
     //! recording hydrator test suite, issue #29).
+
+    /// "Forward identity": only `on` turns it on; blank, a non-MCP asset
+    /// or a config that is not an object leave what is stored.
+    #[test]
+    fn forward_identity_answer_is_stored_for_mcp_assets_only() {
+        use super::apply_mcp_forward_identity;
+        use crate::models::asset::AssetType;
+        use serde_json::json;
+
+        let apply = |mut config: serde_json::Value, ty, raw| {
+            apply_mcp_forward_identity(&mut config, ty, raw);
+            config
+        };
+        let on = json!({"forward_identity_headers": true});
+        let off = json!({"forward_identity_headers": false});
+
+        assert_eq!(apply(json!({}), AssetType::Mcp, Some(" on ")), on);
+        assert_eq!(apply(on.clone(), AssetType::Mcp, Some("off")), off);
+        assert_eq!(apply(on.clone(), AssetType::Mcp, Some("yes")), off);
+        assert_eq!(apply(on.clone(), AssetType::Mcp, Some("  ")), on);
+        assert_eq!(apply(on.clone(), AssetType::Mcp, None), on);
+        assert_eq!(apply(json!({}), AssetType::Ssh, Some("on")), json!({}));
+        assert_eq!(apply(json!(null), AssetType::Mcp, Some("on")), json!(null));
+    }
 
     /// The admin "Manage Assets" zone must NEVER expose a code path
     /// that can open a session. This source-level test enforces the
@@ -2605,6 +3134,63 @@ mod tests {
             );
 
             cursor = absolute + needle.len();
+        }
+    }
+
+    /// An account is kept as typed for every type but MCP, which has none.
+    #[test]
+    fn an_mcp_asset_takes_no_submitted_account() {
+        use crate::models::asset::AssetType;
+        for kind in AssetType::ALL.iter().copied() {
+            let kept = (kind != AssetType::Mcp).then_some("deploy");
+            assert_eq!(
+                super::submitted_account(kind, Some("deploy")),
+                kept,
+                "{kind}"
+            );
+            assert_eq!(super::submitted_account(kind, None), None, "{kind}");
+        }
+    }
+
+    proptest::proptest! {
+        /// Whatever is posted, MCP takes nothing and every other type takes
+        /// exactly what was posted.
+        #[test]
+        fn submitted_account_is_all_or_nothing(
+            typed in proptest::option::of(".{0,40}"),
+            pick in 0usize..crate::models::asset::AssetType::ALL.len(),
+        ) {
+            use crate::models::asset::AssetType;
+            let kind = AssetType::ALL[pick];
+            let got = super::submitted_account(kind, typed.as_deref());
+            if kind == AssetType::Mcp {
+                proptest::prop_assert_eq!(got, None);
+            } else {
+                proptest::prop_assert_eq!(got, typed.as_deref());
+            }
+        }
+    }
+
+    /// Invariant: create and edit store the account through
+    /// `submitted_account`. The form field is read directly only for the
+    /// SSH key comment and the SQL role.
+    #[test]
+    fn the_account_is_stored_through_submitted_account_only() {
+        let src = include_str!("manage_assets.rs");
+        let prod = src.split("\nmod tests {").next().unwrap_or_default();
+        for (name, next) in [
+            ("pub async fn create_asset_web(", "\npub async fn "),
+            ("pub async fn update_asset_web(", "\npub async fn "),
+        ] {
+            let body = prod.split(name).nth(1).unwrap_or_default();
+            let body = body.split(next).next().unwrap_or_default();
+            let body: String = body.split_whitespace().collect();
+            assert_eq!(body.matches("submitted_account(").count(), 1, "{name}");
+            assert_eq!(
+                body.matches("form.ssh_username").count(),
+                3,
+                "{name}: the SSH key comment, the SQL role and submitted_account"
+            );
         }
     }
 }

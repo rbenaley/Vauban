@@ -233,6 +233,8 @@
                     <dt class="text-sm font-medium text-gray-500 dark:text-gray-400">Created</dt>
                     <dd class="mt-1 text-sm text-gray-900 dark:text-white">{{ session.created_at }}</dd>
                 </div>
+                {# An MCP visit counts neither bytes nor commands: its recording has its calls. #}
+                {% if session.session_type != "mcp" %}
                 <div>
                     <dt class="text-sm font-medium text-gray-500 dark:text-gray-400">Bytes Sent</dt>
                     <dd class="mt-1 text-sm text-gray-900 dark:text-white font-mono">{{ session.bytes_sent_display() }}</dd>
@@ -245,6 +247,26 @@
                     <dt class="text-sm font-medium text-gray-500 dark:text-gray-400">Commands Count</dt>
                     <dd class="mt-1 text-sm text-gray-900 dark:text-white font-mono">{{ session.commands_count }}</dd>
                 </div>
+                {% endif %}
+                {% if session.mcp_end.is_some() %}
+                {% let end = session.mcp_end.as_ref().unwrap() %}
+                <div class="sm:col-span-2" data-testid="mcp-end-reason">
+                    <dt class="text-sm font-medium text-gray-500 dark:text-gray-400">Why it ended</dt>
+                    <dd class="mt-1 text-sm text-gray-900 dark:text-white">{{ end.why }}</dd>
+                </div>
+                {% if end.by.is_some() %}
+                <div>
+                    <dt class="text-sm font-medium text-gray-500 dark:text-gray-400">Ended by</dt>
+                    <dd class="mt-1 text-sm text-gray-900 dark:text-white">{{ end.by.as_ref().unwrap() }}</dd>
+                </div>
+                {% endif %}
+                {% if end.decision_id.is_some() %}
+                <div class="sm:col-span-2">
+                    <dt class="text-sm font-medium text-gray-500 dark:text-gray-400">Decision</dt>
+                    <dd class="mt-1 text-sm text-gray-900 dark:text-white font-mono break-all">{{ end.decision_id.as_ref().unwrap() }}</dd>
+                </div>
+                {% endif %}
+                {% endif %}
             </dl>
         </div>
     </div>

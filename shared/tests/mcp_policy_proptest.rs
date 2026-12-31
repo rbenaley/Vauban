@@ -6,7 +6,7 @@ use shared::mcp_drift_iam::{
 };
 use shared::mcp_policy::{
     McpRuleToolColumns, effective_callable_tools, flatten_pg_text_array, intersect_allow_sets,
-    mcp_method_allowed, prune_rule_tools, rule_tools_outside, union_hitl_sets,
+    mcp_method_allowed, open_retry_sentence, prune_rule_tools, rule_tools_outside, union_hitl_sets,
 };
 
 fn tool_name() -> impl Strategy<Value = String> {
@@ -14,6 +14,30 @@ fn tool_name() -> impl Strategy<Value = String> {
 }
 
 proptest! {
+    /// Whatever a server makes a handshake fail with, the caller reads the
+    /// frozen sentence of the failure, never a word of the cause.
+    #[test]
+    fn a_failed_handshake_never_carries_the_cause(cause in "\\PC{0,60}", changed in any::<bool>()) {
+        let (start, says) = if changed {
+            ("MCP upstream certificate changed", "The MCP server does not present the certificate Vauban expects, so nothing was sent to it. Tell an administrator: they must check the server, then pin its new certificate.")
+        } else {
+            ("MCP upstream TLS failed", "The MCP server cannot be reached. Try again in a moment; if it lasts, tell an administrator.")
+        };
+        prop_assert_eq!(open_retry_sentence(&format!("{start}: {cause}")), Some(says));
+    }
+
+    /// Whatever the proxy answers, the caller reads one of the two frozen
+    /// sentences or nothing: never a word of the cause.
+    #[test]
+    fn a_retry_sentence_never_carries_the_cause(cause in "\\PC{0,60}", vault in any::<bool>()) {
+        let error = if vault { format!("x: the vault is unavailable, try again: {cause}") } else { cause };
+        let said = open_retry_sentence(&error);
+        prop_assert_eq!(said.is_some(), vault || error == "Upstream connection unavailable");
+        if let Some(said) = said {
+            prop_assert_eq!(said, "The Vauban vault is not answering. Try again in a moment; if it lasts, tell an administrator.");
+        }
+    }
+
     #[test]
     fn allow_intersection_is_subset_of_every_rule(sets in prop::collection::vec(prop::collection::btree_set(tool_name(), 0..6), 1..5)) {
         let effective = intersect_allow_sets(sets.iter());

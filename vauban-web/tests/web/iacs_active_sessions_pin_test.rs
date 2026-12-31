@@ -234,7 +234,7 @@ fn terminate_session_handler_dispatches_iacs_via_proxy_iacs_ipc_only() {
     );
     assert!(
         !block.contains("iacs_tunnel_registry"),
-        "Lot A: IACS terminate MUST NOT fall back to an in-process \
+        "IACS terminate MUST NOT fall back to an in-process \
          TunnelRegistry (sshd lives only in proxy-iacs)"
     );
 }

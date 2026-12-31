@@ -14,10 +14,13 @@ pub fn flatten_pg_text_array(raw: Option<Vec<Option<String>>>) -> BTreeSet<Strin
 
 /// JSON-RPC methods the PEP may relay. Anything else is refused before upstream.
 pub fn mcp_method_allowed(method: &str) -> bool {
-    matches!(
-        method,
-        "initialize" | "notifications/initialized" | "tools/list" | "tools/call"
-    )
+    const RELAYED: [&str; 4] = [
+        "initialize",
+        "notifications/initialized",
+        "tools/list",
+        "tools/call",
+    ];
+    RELAYED.contains(&method)
 }
 
 /// Intersection of per-rule Allow sets. An empty input is deny-all.
@@ -86,6 +89,12 @@ pub fn effective_callable_tools(
     let Some(catalog) = catalog else {
         return BTreeSet::new();
     };
+    // Catalogue names are read like rule names: trimmed, blanks dropped.
+    let catalog: BTreeSet<String> = catalog
+        .iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
     let mut effective: Option<BTreeSet<String>> = None;
     for (allow, hitl, plan) in rows {
         let set = mcp_rule_callable_tools(allow, hitl, plan).unwrap_or_default();
@@ -102,6 +111,96 @@ pub fn effective_callable_tools(
 /// Prefix of the vauban-access refusal when a rule names a tool that is not
 /// approved on its asset group. vauban-web shows the message as-is.
 pub const RULE_TOOLS_NOT_APPROVED: &str = "tool(s) not approved on this asset group";
+
+/// The vauban-access refusal of an edit made from an older version of the
+/// rule. vauban-web answers a conflict to it.
+pub const RULE_CHANGED_SINCE: &str =
+    "This access rule was changed since it was read: nothing was saved, try again";
+
+/// `McpSessionOpened.error` when the visit was ended while the proxy was
+/// opening it. vauban-web answers 409 to it, not an internal error.
+pub const OPEN_TERMINATED: &str = "Session terminated";
+
+/// `McpSessionOpened.error` when the proxy holds no connection to the MCP
+/// server for the visit.
+pub const OPEN_UPSTREAM_UNAVAILABLE: &str = "Upstream connection unavailable";
+
+/// What `McpSessionOpened.error` holds when the vault did not answer.
+pub const OPEN_VAULT_UNAVAILABLE: &str = "the vault is unavailable, try again";
+
+/// Start of `McpSessionOpened.error` when the TLS handshake with the MCP
+/// server failed or did not end: a server that starts, stops, or does not
+/// speak HTTPS.
+pub const OPEN_TLS_FAILED: &str = "MCP upstream TLS failed";
+
+/// Start of `McpSessionOpened.error` when the MCP server presented another
+/// certificate than the pinned one.
+pub const OPEN_CERTIFICATE_CHANGED: &str = "MCP upstream certificate changed";
+
+/// What the caller reads when an open failed on the MCP server or the
+/// vault, or `None` for any other refusal. `error` is
+/// `McpSessionOpened.error`; its detail stays in the logs.
+#[must_use]
+pub fn open_retry_sentence(error: &str) -> Option<&'static str> {
+    if error == OPEN_UPSTREAM_UNAVAILABLE || error.starts_with(OPEN_TLS_FAILED) {
+        Some(SERVER_UNREACHABLE)
+    } else if error.starts_with(OPEN_CERTIFICATE_CHANGED) {
+        Some(SERVER_CERTIFICATE_CHANGED)
+    } else if error.contains(OPEN_VAULT_UNAVAILABLE) {
+        Some(VAULT_NOT_ANSWERING)
+    } else {
+        None
+    }
+}
+
+/// An open refused because the MCP server does not take connections.
+pub const SERVER_UNREACHABLE: &str =
+    "The MCP server cannot be reached. Try again in a moment; if it lasts, tell an administrator.";
+
+/// An open refused because the MCP server is not the one an administrator
+/// pinned, or changed its key.
+pub const SERVER_CERTIFICATE_CHANGED: &str = "The MCP server does not present the certificate Vauban expects, so nothing was sent to it. Tell an administrator: they must check the server, then pin its new certificate.";
+
+/// An open given up because it lasted too long.
+pub const OPEN_TOO_SLOW: &str = "The visit took too long to open and was closed. Try again in a moment; if it lasts, tell an administrator.";
+
+/// A discovery answers the administrator within this many seconds, before
+/// the page's own limit (30 s) cuts it without a word.
+pub const DISCOVER_LIMIT_SECS: u64 = 18;
+
+/// `McpDiscovered.error`, shown as it is: the server did not answer in time.
+pub const DISCOVER_TOO_SLOW: &str = "The MCP server did not give its tool list in time. Nothing was saved. Try again in a moment; if it lasts, check the server.";
+
+/// `McpDiscovered.error`, shown as it is: the server answers in a protocol
+/// version Vauban does not speak.
+pub const DISCOVER_UNKNOWN_VERSION: &str = "The MCP server speaks a version of the protocol that Vauban does not know. Nothing was saved. Vauban speaks 2024-11-05 and 2025-03-26.";
+
+/// `McpDiscovered.error`, shown as it is: the server's list does not end or
+/// is over the limits.
+pub const DISCOVER_LIST_TOO_LARGE: &str = "The MCP server's tool list is too long for Vauban to read whole. Nothing was saved. Ask the server for fewer tools or shorter definitions.";
+
+/// The list fits, not with what the server says of itself.
+pub const DISCOVER_TEXT_TOO_LARGE: &str = "The MCP server's instructions and tool list are too long together for Vauban to read whole. Nothing was saved. Ask the server for shorter instructions.";
+
+/// What the administrator reads when a discovery failed for a reason they
+/// can act on, or `None`: `error` can hold text chosen by the server, so
+/// only a sentence of Vauban's own is ever shown.
+#[must_use]
+pub fn discover_sentence(error: &str) -> Option<&'static str> {
+    [
+        DISCOVER_TOO_SLOW,
+        DISCOVER_UNKNOWN_VERSION,
+        DISCOVER_LIST_TOO_LARGE,
+        DISCOVER_TEXT_TOO_LARGE,
+    ]
+    .into_iter()
+    .find(|s| *s == error)
+    .or_else(|| open_retry_sentence(error))
+}
+
+/// An open refused because the vault did not open the asset's secret.
+pub const VAULT_NOT_ANSWERING: &str =
+    "The Vauban vault is not answering. Try again in a moment; if it lasts, tell an administrator.";
 
 /// Tool names a rule names (any of its three columns) that `approved`
 /// does not contain. Blank entries are not names and are ignored.
@@ -146,6 +245,24 @@ pub fn prune_rule_tools(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn catalogue_and_rule_names_meet_after_trim() {
+        let rows = vec![(
+            Some(vec![Some(" echo ".into()), Some("list".into())]),
+            None,
+            None,
+        )];
+        let catalog: BTreeSet<String> = [" list", "echo\t", "  "]
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+        let got = effective_callable_tools(rows, Some(catalog));
+        assert_eq!(
+            got,
+            ["echo", "list"].iter().map(|s| (*s).to_string()).collect()
+        );
+    }
 
     #[test]
     fn unions_hitl_and_require_plan() {

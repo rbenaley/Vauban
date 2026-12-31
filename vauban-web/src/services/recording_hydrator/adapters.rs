@@ -6,19 +6,23 @@ use std::time::Duration;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use diesel::prelude::*;
-use diesel_async::RunQueryDsl;
+use diesel_async::{AsyncConnection, RunQueryDsl};
+use shared::messages::AuditEventType;
 use tokio::io::AsyncReadExt;
 use tracing::debug;
 use uuid::Uuid;
 use vauban_web_evidence::hydrator::{
-    self, FORMAT_FMP4_FLAT, HydratorDb, IntegrityBundle, MetaFd, MetaFdOutcome, MetaOpen, Notify,
-    PendingCandidate, RECORDING_HYDRATED_RETRY_SECS, SessionKind, recording_hydrated_json_payload,
+    self, FORMAT_FMP4_FLAT, FORMAT_MCP_JSONL, HydratorDb, IntegrityBundle, MetaFd, MetaFdOutcome,
+    MetaOpen, Notify, PendingCandidate, RECORDING_HYDRATED_RETRY_SECS, SessionKind,
+    recording_hydrated_json_payload,
 };
 
 use crate::db::DbPool;
-use crate::ipc::SupervisorClient;
+use crate::ipc::{AuditClient, AuditEvent, SupervisorClient};
 use crate::models::session::SessionType;
 use crate::services::broadcast::{BroadcastService, WsChannel, WsMessage};
+use crate::services::mcp_evidence;
+use crate::services::recording_hydrator::mcp_seal;
 
 pub fn session_kind_from_session_type(session_type: SessionType) -> SessionKind {
     match session_type {
@@ -34,12 +38,76 @@ pub fn session_kind_from_session_type(session_type: SessionType) -> SessionKind 
 
 pub struct DieselHydratorDb {
     pool: DbPool,
+    audit: Option<Arc<AuditClient>>,
 }
 
 impl DieselHydratorDb {
     pub fn new(pool: DbPool) -> Self {
-        Self { pool }
+        Self { pool, audit: None }
     }
+
+    /// Where an altered recording is reported.
+    #[must_use]
+    pub fn with_audit(mut self, audit: Option<Arc<AuditClient>>) -> Self {
+        self.audit = audit;
+        self
+    }
+
+    /// Keep the digests of an MCP recording. Returns its visit, and whether
+    /// digests already kept say something else.
+    async fn keep_mcp_seal(
+        &self,
+        conn: &mut diesel_async::AsyncPgConnection,
+        session_id: i32,
+        bundle: &IntegrityBundle,
+    ) -> Result<(Uuid, bool), String> {
+        use crate::schema::proxy_sessions::dsl;
+        let session: Uuid = dsl::proxy_sessions
+            .find(session_id)
+            .select(dsl::uuid)
+            .first(conn)
+            .await
+            .map_err(|e| format!("select uuid: {e}"))?;
+        let differs = mcp_evidence::keep(
+            conn,
+            session,
+            &bundle.blake3_hex,
+            bundle.replay_blake3.as_deref(),
+            mcp_evidence::SealedBy::File,
+        )
+        .await
+        .map_err(|e| format!("keep seal: {e}"))?;
+        Ok((session, differs))
+    }
+}
+
+/// Why a recording stays pending: each pass says its dispute again.
+const DISPUTED: &str = "its seals disagree, and the audit log does not hold it yet";
+
+/// Index a recording with `write`, unless its seals disagree and the audit
+/// log does not hold it: indexed, no later pass would say it.
+async fn finalize<F>(pool: &DbPool, session_id: i32, write: F) -> Result<usize, String>
+where
+    F: for<'a> FnOnce(
+            &'a mut diesel_async::AsyncPgConnection,
+        ) -> futures_util::future::BoxFuture<'a, QueryResult<usize>>
+        + Send,
+{
+    let mut conn = pool.get().await.map_err(|e| format!("pool: {e}"))?;
+    conn.transaction::<_, diesel::result::Error, _>(|conn| {
+        Box::pin(async move {
+            if mcp_evidence::unsaid_dispute(conn, session_id)
+                .await?
+                .is_some()
+            {
+                return Ok(None);
+            }
+            write(conn).await.map(Some)
+        })
+    })
+    .await
+    .map_err(|e| format!("update: {e}"))?
+    .ok_or_else(|| DISPUTED.to_string())
 }
 
 #[async_trait]
@@ -147,28 +215,61 @@ impl HydratorDb for DieselHydratorDb {
         bundle: &IntegrityBundle,
     ) -> Result<(), String> {
         use crate::schema::proxy_sessions::dsl;
-        let mut conn = self.pool.get().await.map_err(|e| format!("pool: {e}"))?;
+        let sealed = if bundle.format == FORMAT_MCP_JSONL {
+            let mut conn = self.pool.get().await.map_err(|e| format!("pool: {e}"))?;
+            Some(self.keep_mcp_seal(&mut conn, session_id, bundle).await?)
+        } else {
+            None
+        };
+        // Audit first: until the difference is on record, the recording stays
+        // pending and the next pass says it again. No connection is held.
+        if let Some((session, true)) = sealed
+            && !mcp_evidence::note_alteration(
+                &self.pool,
+                self.audit.clone(),
+                session,
+                mcp_evidence::SEAL,
+            )
+            .await
+        {
+            return Err(DISPUTED.into());
+        }
         let now: DateTime<Utc> = Utc::now();
-        let updated = diesel::update(
-            dsl::proxy_sessions
-                .filter(dsl::id.eq(session_id))
-                .filter(dsl::recording_finalized_at.is_null()),
-        )
-        .set((
-            dsl::recording_blake3.eq(&bundle.blake3_hex),
-            dsl::recording_size_bytes.eq(bundle.size_bytes),
-            dsl::recording_duration_ms.eq(bundle.duration_ms),
-            dsl::recording_event_count.eq(bundle.event_count),
-            dsl::recording_format.eq(&bundle.format),
-            dsl::recording_width.eq(bundle.width),
-            dsl::recording_height.eq(bundle.height),
-            dsl::recording_segment_count.eq(bundle.segment_count),
-            dsl::recording_codec.eq(bundle.codec.as_deref()),
-            dsl::recording_finalized_at.eq(now),
-        ))
-        .execute(&mut conn)
-        .await
-        .map_err(|e| format!("update: {e}"))?;
+        let bundle = bundle.clone();
+        let updated = finalize(&self.pool, session_id, move |conn| {
+            Box::pin(async move {
+                // The digest of the seal as it is now, not of the folder: the
+                // proxy's word may have replaced it since it was kept.
+                let seal = match sealed {
+                    Some((session, _)) => mcp_evidence::read(conn, session).await?,
+                    None => None,
+                };
+                let blake3 = seal.map_or(bundle.blake3_hex, |seal| seal.journal_blake3);
+                diesel::update(
+                    dsl::proxy_sessions
+                        .filter(dsl::id.eq(session_id))
+                        .filter(dsl::recording_finalized_at.is_null()),
+                )
+                .set((
+                    dsl::recording_blake3.eq(blake3),
+                    dsl::recording_size_bytes.eq(bundle.size_bytes),
+                    dsl::recording_duration_ms.eq(bundle.duration_ms),
+                    dsl::recording_event_count.eq(bundle.event_count),
+                    dsl::recording_format.eq(bundle.format),
+                    dsl::recording_width.eq(bundle.width),
+                    dsl::recording_height.eq(bundle.height),
+                    dsl::recording_segment_count.eq(bundle.segment_count),
+                    dsl::recording_codec.eq(bundle.codec),
+                    dsl::recording_finalized_at.eq(now),
+                    // Only ever set: a loss already noted stays.
+                    dsl::recording_lossy.eq(dsl::recording_lossy
+                        .or(bundle.incomplete.into_sql::<diesel::sql_types::Bool>())),
+                ))
+                .execute(conn)
+                .await
+            })
+        })
+        .await?;
         if updated == 0 {
             debug!(session_id, "hydrator: row already finalized concurrently");
         }
@@ -177,17 +278,36 @@ impl HydratorDb for DieselHydratorDb {
 
     async fn mark_finalized_corrupt(&self, session_id: i32) -> Result<(), String> {
         use crate::schema::proxy_sessions::dsl;
-        let mut conn = self.pool.get().await.map_err(|e| format!("pool: {e}"))?;
+        // Its folder says nothing any more: what it said before still counts.
+        let disputed = {
+            let mut conn = self.pool.get().await.map_err(|e| format!("pool: {e}"))?;
+            mcp_evidence::unsaid_dispute(&mut conn, session_id)
+                .await
+                .map_err(|e| format!("read seal: {e}"))?
+        };
+        if let Some(session) = disputed {
+            mcp_evidence::note_alteration(
+                &self.pool,
+                self.audit.clone(),
+                session,
+                mcp_evidence::SEAL,
+            )
+            .await;
+        }
         let now: DateTime<Utc> = Utc::now();
-        diesel::update(
-            dsl::proxy_sessions
-                .filter(dsl::id.eq(session_id))
-                .filter(dsl::recording_finalized_at.is_null()),
-        )
-        .set((dsl::recording_finalized_at.eq(now),))
-        .execute(&mut conn)
-        .await
-        .map_err(|e| format!("update: {e}"))?;
+        finalize(&self.pool, session_id, move |conn| {
+            Box::pin(async move {
+                diesel::update(
+                    dsl::proxy_sessions
+                        .filter(dsl::id.eq(session_id))
+                        .filter(dsl::recording_finalized_at.is_null()),
+                )
+                .set((dsl::recording_finalized_at.eq(now),))
+                .execute(conn)
+                .await
+            })
+        })
+        .await?;
         Ok(())
     }
 
@@ -213,12 +333,32 @@ impl HydratorDb for DieselHydratorDb {
 
 pub struct SupervisorMetaFd {
     supervisor: Arc<SupervisorClient>,
+    audit: Option<Arc<AuditClient>>,
 }
 
 impl SupervisorMetaFd {
-    pub fn new(supervisor: Arc<SupervisorClient>) -> Self {
-        Self { supervisor }
+    pub fn new(supervisor: Arc<SupervisorClient>, audit: Option<Arc<AuditClient>>) -> Self {
+        Self { supervisor, audit }
     }
+}
+
+/// At most `most` bytes of a `meta.json`. Bytes that are not text are read
+/// as such: the seal is then refused as corrupt, not looked at for ever.
+async fn bounded_meta(
+    file: impl tokio::io::AsyncRead + Unpin,
+    most: u64,
+) -> Result<MetaFdOutcome, String> {
+    let mut raw = Vec::new();
+    file.take(most.saturating_add(1))
+        .read_to_end(&mut raw)
+        .await
+        .map_err(|e| format!("read meta.json: {e}"))?;
+    if raw.len() as u64 > most {
+        return Ok(MetaFdOutcome::TooLarge);
+    }
+    Ok(MetaFdOutcome::Found(MetaOpen {
+        json: String::from_utf8_lossy(&raw).into_owned(),
+    }))
 }
 
 #[async_trait]
@@ -227,6 +367,7 @@ impl MetaFd for SupervisorMetaFd {
         &self,
         session_uuid: &Uuid,
         meta_relative: &str,
+        most_bytes: Option<u64>,
     ) -> Result<MetaFdOutcome, String> {
         let result = self
             .supervisor
@@ -234,22 +375,67 @@ impl MetaFd for SupervisorMetaFd {
             .await
             .map_err(|e| format!("supervisor: {e}"))?;
 
-        if !result.success {
-            return Ok(MetaFdOutcome::Missing);
-        }
-
-        let std_file = match result.file {
-            Some(f) => f,
-            None => return Ok(MetaFdOutcome::Missing),
+        let std_file = match result.file_if_any() {
+            Ok(Some(f)) => f,
+            Ok(None) => return Ok(MetaFdOutcome::Missing),
+            Err(e) => return Ok(MetaFdOutcome::Refused(e)),
         };
 
         let mut tokio_file = tokio::fs::File::from_std(std_file);
+        if let Some(most) = most_bytes {
+            return bounded_meta(tokio_file, most).await;
+        }
         let mut buf = String::new();
         tokio_file
             .read_to_string(&mut buf)
             .await
             .map_err(|e| format!("read meta.json: {e}"))?;
         Ok(MetaFdOutcome::Found(MetaOpen { json: buf }))
+    }
+
+    async fn seal_journal(
+        &self,
+        session_uuid: &Uuid,
+        meta_relative: &str,
+    ) -> Result<Option<IntegrityBundle>, String> {
+        let sid = session_uuid.to_string();
+        let open = async |relative: String| {
+            let result = self
+                .supervisor
+                .request_recording_file(&sid, &relative)
+                .await
+                .map_err(|e| format!("supervisor: {e}"))?;
+            result
+                .file_if_any()
+                .map_err(|e| format!("open {relative}: {e}"))
+        };
+        let dir = meta_relative.strip_suffix("meta.json").unwrap_or_default();
+        let path = format!("{dir}{}", mcp_seal::JOURNAL);
+        let Some(journal) = open(path.clone()).await? else {
+            return Ok(None);
+        };
+        let cast_path = format!("{dir}{}", mcp_seal::CAST);
+        let cast = open(cast_path.clone()).await?;
+        // Up to 256 MiB each: read off the async threads.
+        let seal = tokio::task::spawn_blocking(move || mcp_seal::read(journal, cast))
+            .await
+            .map_err(std::io::Error::other)
+            .flatten()
+            .map_err(|e| format!("read journal: {e}"))?;
+        // On record before the page shows a seal.
+        if self.audit.is_none() {
+            crate::services::audit::without_a_client()?;
+        }
+        if let Some(audit) = &self.audit {
+            let details = seal.details(&sid, &path, &cast_path).to_string();
+            audit
+                .emit_critical(
+                    AuditEvent::new(AuditEventType::McpRecordingFinalized, details).session(sid),
+                )
+                .await
+                .map_err(|e| format!("audit: {e}"))?;
+        }
+        Ok(Some(seal.bundle()))
     }
 }
 
@@ -266,12 +452,15 @@ impl BroadcastNotify {
 #[async_trait]
 impl Notify for BroadcastNotify {
     async fn recording_hydrated(&self, session_uuid: &Uuid) {
-        let payload = recording_hydrated_json_payload(session_uuid);
+        // UUID only; sent as an escaped signal like every reload signal.
+        let payload: serde_json::Value =
+            serde_json::from_str(&recording_hydrated_json_payload(session_uuid))
+                .unwrap_or_default();
         match self
             .broadcast
             .send(
                 &WsChannel::Notifications,
-                WsMessage::new("jit-notification", payload.clone()),
+                WsMessage::signal("jit-notification", &payload),
             )
             .await
         {
@@ -297,7 +486,7 @@ impl Notify for BroadcastNotify {
             if let Err(()) = b_retry
                 .send(
                     &WsChannel::Notifications,
-                    WsMessage::new("jit-notification", payload),
+                    WsMessage::signal("jit-notification", &payload),
                 )
                 .await
             {
@@ -320,10 +509,11 @@ pub fn build_recording_hydrator(
     storage_base: String,
     missing_meta_grace: Duration,
     broadcast: Option<BroadcastService>,
+    audit: Option<Arc<AuditClient>>,
 ) -> WebRecordingHydrator {
     hydrator::RecordingHydrator::new(
-        DieselHydratorDb::new(pool),
-        SupervisorMetaFd::new(supervisor),
+        DieselHydratorDb::new(pool).with_audit(audit.clone()),
+        SupervisorMetaFd::new(supervisor, audit),
         batch_size,
         storage_base,
         missing_meta_grace,
@@ -336,6 +526,25 @@ mod tests {
     use super::*;
     use std::time::Duration;
     use vauban_web_evidence::hydrator::recording_detail_ws_filter_matches;
+
+    /// Attack: a `meta.json` without end is not read whole; one at the limit
+    /// is, and bytes that are no text are no reason to come back for ever.
+    #[tokio::test]
+    async fn attack_a_huge_meta_json_is_refused_not_read_whole() {
+        let endless = bounded_meta(tokio::io::repeat(b'a'), 64).await;
+        assert!(matches!(endless, Ok(MetaFdOutcome::TooLarge)));
+        for (n, whole) in [(63, true), (64, true), (65, false)] {
+            let read = bounded_meta(&vec![b'a'; n][..], 64).await.unwrap();
+            match read {
+                MetaFdOutcome::Found(open) => assert!(whole && open.json.len() == n),
+                other => assert!(!whole && matches!(other, MetaFdOutcome::TooLarge)),
+            }
+        }
+        let MetaFdOutcome::Found(open) = bounded_meta(&b"{\xff\xfe}"[..], 64).await.unwrap() else {
+            panic!("read as text");
+        };
+        assert!(hydrator::parse_meta(SessionKind::Mcp, &open.json).is_err());
+    }
 
     fn fn_body(source: &str, signature: &str) -> String {
         let start = source
@@ -377,7 +586,7 @@ mod tests {
             .expect("subscriber must not be closed");
         assert!(payload.contains(r#"id="jit-notification""#));
         assert!(payload.contains("hx-swap-oob"));
-        assert!(payload.contains(r#""type":"recording_hydrated""#));
+        assert!(payload.contains("&quot;type&quot;:&quot;recording_hydrated&quot;"));
         assert!(payload.contains("11111111-2222-3333-4444-555555555555"));
     }
 

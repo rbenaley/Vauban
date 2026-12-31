@@ -43,7 +43,12 @@ pub struct MetaOpen {
 #[derive(Debug, Clone)]
 pub enum MetaFdOutcome {
     Found(MetaOpen),
+    /// There is no such file.
     Missing,
+    /// It could not be opened, and may well be there.
+    Refused(String),
+    /// It is larger than the most asked for, and was not read whole.
+    TooLarge,
 }
 
 #[async_trait]
@@ -66,7 +71,16 @@ pub trait MetaFd: Send + Sync {
         &self,
         session_uuid: &Uuid,
         meta_relative: &str,
+        most_bytes: Option<u64>,
     ) -> Result<MetaFdOutcome, String>;
+
+    /// The visit has no seal and none will come (its proxy died): seal
+    /// what its journal holds, as incomplete. `None`: no journal to seal.
+    async fn seal_journal(
+        &self,
+        session_uuid: &Uuid,
+        meta_relative: &str,
+    ) -> Result<Option<IntegrityBundle>, String>;
 }
 
 #[async_trait]

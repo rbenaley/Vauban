@@ -117,10 +117,86 @@ pub struct MandateState {
     /// Memorized JSON-RPC bodies for idempotent replay (no second upstream).
     #[serde(with = "mandate_results_serde")]
     pub results: HashMap<(String, String), Value>,
-    /// Step consumed pending upstream success — rolled back on failure.
+    /// The one step allowed and not settled yet: `(step_id, call_digest)`.
+    /// While it is set every other call is refused (`step_inflight`).
     pub inflight: Option<(String, String)>,
     /// Unix seconds; after this the mandate is dead (fail-closed).
     pub expires_at: f64,
+    /// Step whose call reached the upstream without a known result. The
+    /// mission stops there: nothing more runs under this approval, and only
+    /// a new Story + Contract (a new human approval) replaces it.
+    #[serde(default)]
+    pub interrupted: Option<String>,
+    /// The answered steps, oldest first: a plan may hold the same call
+    /// twice, and a replay gives the last answer.
+    #[serde(default)]
+    pub answered: Vec<String>,
+    /// The run of the step in flight: the name the caller gave this one
+    /// permission. A settle names it, so the settle of an earlier run of the
+    /// same call (sent twice, or late) never frees this one.
+    #[serde(default)]
+    pub inflight_run: String,
+}
+
+/// What happened to the call of the step in flight.
+#[derive(Debug, Clone, PartialEq)]
+pub enum StepOutcome {
+    /// The upstream answered: the body is kept for an idempotent replay.
+    Committed(Value),
+    /// The upstream answered that the call failed (`isError`, a JSON-RPC
+    /// error, an HTTP error). The body is kept for replay, and no step that
+    /// waits for this one ever runs: a purge never follows a failed backup.
+    Failed(Value),
+    /// The call never left Vauban: the step may run again.
+    NotSent,
+    /// The call left Vauban and its result is unknown (timeout after the
+    /// send, connection lost, unreadable answer, result not recorded).
+    Unknown,
+}
+
+pub const OUTCOME_COMMITTED: &str = "committed";
+pub const OUTCOME_FAILED: &str = "failed";
+pub const OUTCOME_NOT_SENT: &str = "not_sent";
+pub const OUTCOME_UNKNOWN: &str = "unknown";
+
+/// `data.reason` an agent gets when its sealed step left Vauban and the
+/// result is unknown: the mission is interrupted.
+pub const REASON_STEP_OUTCOME_UNKNOWN: &str = "step_outcome_unknown";
+/// CheckStep refusal once a mission is interrupted.
+pub const REASON_MISSION_INTERRUPTED: &str = "mission_interrupted";
+/// CheckStep refusal of a call that is no step of a mission whose steps are
+/// all done: the last one ended while the call was on its way. Not a drift,
+/// the access rule decides on the call again.
+pub const REASON_MISSION_DONE: &str = "mission_done";
+/// CheckStep refusal of a call sent under another mission than the one the
+/// visit has now. Not a drift: the call never knew this mission.
+pub const REASON_MISSION_CHANGED: &str = "mission_changed";
+
+impl StepOutcome {
+    /// Wire form of the outcome (`SettleMcpMandateStep.outcome`).
+    pub fn wire(&self) -> &'static str {
+        match self {
+            Self::Committed(_) => OUTCOME_COMMITTED,
+            Self::Failed(_) => OUTCOME_FAILED,
+            Self::NotSent => OUTCOME_NOT_SENT,
+            Self::Unknown => OUTCOME_UNKNOWN,
+        }
+    }
+
+    /// Read back a wire outcome; `None` for anything else.
+    pub fn from_wire(outcome: &str, result_json: &str) -> Option<Self> {
+        match outcome {
+            OUTCOME_COMMITTED => Some(Self::Committed(
+                serde_json::from_str(result_json).unwrap_or(Value::Null),
+            )),
+            OUTCOME_FAILED => Some(Self::Failed(
+                serde_json::from_str(result_json).unwrap_or(Value::Null),
+            )),
+            OUTCOME_NOT_SENT => Some(Self::NotSent),
+            OUTCOME_UNKNOWN => Some(Self::Unknown),
+            _ => None,
+        }
+    }
 }
 
 mod mandate_results_serde {
@@ -156,7 +232,9 @@ mod mandate_results_serde {
             fn visit_map<M: MapAccess<'de>>(self, mut acc: M) -> Result<Self::Value, M::Error> {
                 let mut out = HashMap::new();
                 while let Some((k, v)) = acc.next_entry::<String, Value>()? {
-                    let (a, b) = k.split_once(SEP).unwrap_or((k.as_str(), ""));
+                    // The digest never holds the separator; the id of a step,
+                    // which the agent chose, may.
+                    let (a, b) = k.rsplit_once(SEP).unwrap_or((k.as_str(), ""));
                     out.insert((a.to_string(), b.to_string()), v);
                 }
                 Ok(out)
@@ -182,9 +260,18 @@ pub enum CheckStepOutcome {
     },
 }
 
+/// The arguments a digest covers. A call without `arguments` (or with
+/// `null`) is a call with none: `{}`, as the schema check reads it.
+fn digested_args(args: Option<&Value>) -> Value {
+    match args {
+        None | Some(Value::Null) => Value::Object(Default::default()),
+        Some(v) => v.clone(),
+    }
+}
+
 /// BLAKE3 over domain || canonical JSON of args (raw Value, no redact).
 pub fn digest_args_raw(args: Option<&Value>) -> String {
-    let v = args.cloned().unwrap_or(Value::Null);
+    let v = digested_args(args);
     let mut hasher = blake3::Hasher::new();
     hasher.update(DOMAIN_HITL_ARGS);
     hasher.update(&serde_json::to_vec(&v).unwrap_or_default());
@@ -194,12 +281,44 @@ pub fn digest_args_raw(args: Option<&Value>) -> String {
 pub fn digest_call_body(tool: &str, args: Option<&Value>) -> String {
     let body = serde_json::json!({
         "name": tool,
-        "arguments": args.cloned().unwrap_or(Value::Null),
+        "arguments": digested_args(args),
     });
     let mut hasher = blake3::Hasher::new();
     hasher.update(DOMAIN_CALL_BODY);
     hasher.update(&serde_json::to_vec(&body).unwrap_or_default());
     hasher.finalize().to_hex().to_string()
+}
+
+/// The digests (arguments, call) a call of `tool` without arguments had
+/// before it was read as `{}`: over `null`. A mission stored by that
+/// version, or a peer still running it, holds these; the call is the same.
+fn null_args_digests(tool: &str) -> (String, String) {
+    let hash = |domain: &[u8], v: &Value| {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(domain);
+        hasher.update(&serde_json::to_vec(v).unwrap_or_default());
+        hasher.finalize().to_hex().to_string()
+    };
+    let body = serde_json::json!({ "name": tool, "arguments": null });
+    (
+        hash(DOMAIN_HITL_ARGS, &Value::Null),
+        hash(DOMAIN_CALL_BODY, &body),
+    )
+}
+
+/// `a` and `b` both name the call of `step_id` without arguments.
+fn same_call_without_args(mandate: &MandateState, step_id: &str, a: &str, b: &str) -> bool {
+    mandate
+        .steps
+        .iter()
+        .find(|s| s.step_id == step_id)
+        .is_some_and(|s| {
+            let names = [
+                digest_call_body(&s.operation, None),
+                null_args_digests(&s.operation).1,
+            ];
+            names.iter().any(|n| n == a) && names.iter().any(|n| n == b)
+        })
 }
 
 fn binding_digest(
@@ -328,8 +447,12 @@ pub fn story_to_json(story: &PlanStory) -> String {
 }
 
 pub fn parse_contract(raw: &Value) -> Result<Contract, String> {
-    let c: Contract =
-        serde_json::from_value(raw.clone()).map_err(|e| format!("invalid_contract: {e}"))?;
+    // Never the text of the agent: this reason is recorded in clear, where a
+    // refused call leaves only the digest of its arguments.
+    let c: Contract = serde_json::from_value(raw.clone()).map_err(|_| {
+        "invalid_contract: contract must be an object with approval=mission and steps, each with step_id, operation, intent and mode=literal"
+            .to_string()
+    })?;
     if c.steps.is_empty() {
         return Err("invalid_contract: empty steps".into());
     }
@@ -338,6 +461,14 @@ pub fn parse_contract(raw: &Value) -> Result<Contract, String> {
     }
     let mut seen = HashSet::new();
     for s in &c.steps {
+        // PostgreSQL holds no NUL: the mission could never be sealed, and
+        // the approver would be told to try again.
+        if [&s.step_id, &s.operation, &s.intent]
+            .iter()
+            .any(|text| text.contains('\0'))
+        {
+            return Err("invalid_contract: NUL character in a step".into());
+        }
         let id = s.step_id.trim();
         if id.is_empty() || !seen.insert(id.to_string()) {
             return Err("invalid_contract: bad or duplicate step_id".into());
@@ -353,10 +484,49 @@ pub fn parse_contract(raw: &Value) -> Result<Contract, String> {
             return Err("invalid_contract: only mode=literal enforced in v1".into());
         }
     }
+    check_order(&c)?;
     if matches!(c.approval, ApprovalKind::Step) {
         return Err("invalid_contract: approval=step not enforced in v1 (use mission)".into());
     }
     Ok(c)
+}
+
+/// The steps each step waits for, from `precedes` and `edges`.
+pub fn predecessors(contract: &Contract) -> HashMap<String, Vec<String>> {
+    let mut pred_map: HashMap<String, Vec<String>> = HashMap::new();
+    for s in &contract.steps {
+        pred_map.insert(s.step_id.clone(), s.precedes.clone());
+    }
+    for edge in &contract.edges {
+        pred_map
+            .entry(edge[1].clone())
+            .or_default()
+            .push(edge[0].clone());
+    }
+    pred_map
+}
+
+/// The order of a plan names only its own steps, and can be followed: an
+/// order that names another step was dropped in silence, and the approver
+/// believed in an order nothing enforced.
+fn check_order(contract: &Contract) -> Result<(), String> {
+    let ids: HashSet<&str> = contract.steps.iter().map(|s| s.step_id.as_str()).collect();
+    let mut waiting = predecessors(contract);
+    if waiting.iter().any(|(to, from)| {
+        !ids.contains(to.as_str()) || from.iter().any(|f| !ids.contains(f.as_str()))
+    }) {
+        return Err("invalid_contract: order names an unknown step_id".into());
+    }
+    // Take away the steps that can run until none is left.
+    while !waiting.is_empty() {
+        let before = waiting.len();
+        let blocked: HashSet<String> = waiting.keys().cloned().collect();
+        waiting.retain(|_, from| from.iter().any(|f| blocked.contains(f)));
+        if waiting.len() == before {
+            return Err("invalid_contract: steps wait for each other".into());
+        }
+    }
+    Ok(())
 }
 
 /// Seal a validated Contract into runtime MandateState.
@@ -370,16 +540,7 @@ pub fn seal_mandate(
     if mandate_id.is_empty() || session_id.is_empty() || asset_id.is_empty() {
         return Err("invalid_contract: empty seal identity".into());
     }
-    let mut pred_map: HashMap<String, Vec<String>> = HashMap::new();
-    for s in &contract.steps {
-        pred_map.insert(s.step_id.clone(), s.precedes.clone());
-    }
-    for edge in &contract.edges {
-        pred_map
-            .entry(edge[1].clone())
-            .or_default()
-            .push(edge[0].clone());
-    }
+    let pred_map = predecessors(contract);
 
     let mut steps = Vec::with_capacity(contract.steps.len());
     let mut binding_digests = Vec::new();
@@ -419,6 +580,9 @@ pub fn seal_mandate(
         results: HashMap::new(),
         inflight: None,
         expires_at: now + MISSION_TTL_DEFAULT_SECS,
+        interrupted: None,
+        answered: Vec::new(),
+        inflight_run: String::new(),
     })
 }
 
@@ -426,8 +590,10 @@ pub fn is_expired(mandate: &MandateState, now: f64) -> bool {
     now > mandate.expires_at
 }
 
+/// The mission is over: every step done, or interrupted.
 pub fn all_steps_done(mandate: &MandateState) -> bool {
-    mandate.steps.iter().all(|s| s.consumed) && mandate.inflight.is_none()
+    mandate.interrupted.is_some()
+        || (mandate.steps.iter().all(|s| s.consumed) && mandate.inflight.is_none())
 }
 
 /// PEP CheckStep applies only while the mission is in progress.
@@ -481,64 +647,175 @@ pub fn pep_treat_as_require_plan(require_plan: bool, mandate: Option<&MandateSta
     require_plan || mandate.is_some_and(pep_mandate_active)
 }
 
-/// Store memorized result after successful upstream; clear mandate when done.
+/// [`check_step`] for one named run of one mission: the step allowed is in
+/// flight under `run`, and [`settle_run`] settles that run only.
+pub fn check_run(
+    mandate: &mut MandateState,
+    mandate_id: &str,
+    run: &str,
+    tool: &str,
+    args: Option<&Value>,
+) -> CheckStepOutcome {
+    if mandate.mandate_id != mandate_id {
+        return CheckStepOutcome::Deny {
+            reason: REASON_MISSION_CHANGED,
+        };
+    }
+    let outcome = check_step(mandate, tool, args);
+    if matches!(outcome, CheckStepOutcome::Allow { .. }) {
+        mandate.inflight_run = run.to_string();
+    }
+    outcome
+}
+
+/// Settle one run of one mission ([`settle_step`]). No effect when the
+/// mission is another one, or when the step in flight is another run: a
+/// late answer never touches the next mission, and a settle delivered
+/// twice never frees the next run of the same call.
+pub fn settle_run(
+    mandate: &mut MandateState,
+    mandate_id: &str,
+    run: &str,
+    call_digest: &str,
+    outcome: StepOutcome,
+) -> bool {
+    if mandate.mandate_id != mandate_id || mandate.inflight_run != run {
+        return false;
+    }
+    settle_step(mandate, call_digest, outcome)
+}
+
+/// Settle the step in flight. Acts only when `call_digest` names it, so a
+/// late or foreign settle never touches another step. Returns `true` when
+/// the mission is now interrupted.
+pub fn settle_step(mandate: &mut MandateState, call_digest: &str, outcome: StepOutcome) -> bool {
+    let Some((step_id, digest)) = mandate.inflight.clone() else {
+        return false;
+    };
+    if digest != call_digest && !same_call_without_args(mandate, &step_id, &digest, call_digest) {
+        return false;
+    }
+    mandate.inflight = None;
+    mandate.inflight_run.clear();
+    match outcome {
+        StepOutcome::Committed(body) => {
+            mandate.answered.push(step_id.clone());
+            mandate.results.insert((step_id, digest), body);
+            false
+        }
+        StepOutcome::Failed(body) => {
+            // Steps that wait for this one can no longer run, so the plan
+            // cannot be carried out: only a new approval goes on.
+            let awaited = mandate
+                .steps
+                .iter()
+                .any(|s| !s.consumed && s.predecessors.contains(&step_id));
+            mandate.answered.push(step_id.clone());
+            mandate.results.insert((step_id.clone(), digest), body);
+            if awaited {
+                mandate.interrupted = Some(step_id);
+            }
+            awaited
+        }
+        StepOutcome::NotSent => {
+            if let Some(s) = mandate.steps.iter_mut().find(|s| s.step_id == step_id) {
+                s.consumed = false;
+            }
+            false
+        }
+        StepOutcome::Unknown => {
+            mandate.interrupted = Some(step_id);
+            true
+        }
+    }
+}
+
+/// The upstream answered the step in flight: keep its body for replay.
+/// No effect unless `(step_id, call_digest)` is the step in flight.
+/// Tests only: production settles through [`settle_step`].
+#[cfg(any(test, feature = "test-seams"))]
 pub fn commit_step_result(
     mandate: &mut MandateState,
     step_id: &str,
     call_digest: &str,
     body: Value,
 ) {
-    mandate
-        .results
-        .insert((step_id.to_string(), call_digest.to_string()), body);
     if mandate
         .inflight
         .as_ref()
         .is_some_and(|(s, d)| s == step_id && d == call_digest)
     {
-        mandate.inflight = None;
+        settle_step(mandate, call_digest, StepOutcome::Committed(body));
     }
 }
 
-/// Upstream failed after Allow — restore step so the agent can retry.
+/// The call of the step in flight never left Vauban: the step may run again.
+/// Tests only: production settles through [`settle_inflight`].
+#[cfg(test)]
 pub fn rollback_inflight(mandate: &mut MandateState) {
-    if let Some((step_id, _)) = mandate.inflight.take()
-        && let Some(s) = mandate.steps.iter_mut().find(|s| s.step_id == step_id)
-    {
-        s.consumed = false;
+    settle_inflight(mandate, StepOutcome::NotSent);
+}
+
+/// Settle whatever step is in flight (legacy `Commit` / `Rollback` verbs).
+pub fn settle_inflight(mandate: &mut MandateState, outcome: StepOutcome) -> bool {
+    match mandate.inflight.clone() {
+        Some((_, digest)) => settle_step(mandate, &digest, outcome),
+        None => false,
     }
 }
 
 /// Multiset + precedence CheckStep (literal only).
+///
+/// A plan may hold the same call twice (check, change, check again): a
+/// step still to run goes before the memorised answer of one that ran.
 pub fn check_step(
     mandate: &mut MandateState,
     tool: &str,
     args: Option<&Value>,
 ) -> CheckStepOutcome {
+    if mandate.interrupted.is_some() {
+        return CheckStepOutcome::Deny {
+            reason: REASON_MISSION_INTERRUPTED,
+        };
+    }
     let call_digest = digest_call_body(tool, args);
     let args_d = digest_args_raw(args);
+    let null = (args_d == digest_args_raw(None)).then(|| null_args_digests(tool));
+    let same_args = |s: &SealedStep| {
+        s.args_digest == args_d
+            || null
+                .as_ref()
+                .is_some_and(|(args, _)| &s.args_digest == args)
+    };
 
-    // Replay: same (step, body) already succeeded — cached body, no upstream.
-    for s in &mandate.steps {
-        if s.operation == tool
-            && s.args_digest == args_d
-            && let Some(cached) = mandate
-                .results
-                .get(&(s.step_id.clone(), call_digest.clone()))
-        {
-            return CheckStepOutcome::Replay {
-                step_id: s.step_id.clone(),
-                cached: cached.clone(),
-            };
+    // Same (step, body) already answered: the last answer, no upstream.
+    let same: Vec<&SealedStep> = mandate
+        .steps
+        .iter()
+        .filter(|s| s.operation == tool && same_args(s))
+        .collect();
+    let replay = same
+        .iter()
+        .filter_map(|s| {
+            let said = |digest: &String| mandate.results.get(&(s.step_id.clone(), digest.clone()));
+            let cached = said(&call_digest).or_else(|| said(&null.as_ref()?.1))?;
+            let rank = mandate.answered.iter().rposition(|a| a == &s.step_id);
+            Some((rank, s, cached))
+        })
+        .max_by_key(|(rank, ..)| *rank)
+        .map(|(_, s, cached)| CheckStepOutcome::Replay {
+            step_id: s.step_id.clone(),
+            cached: cached.clone(),
+        });
+    let to_run_again = same.iter().any(|s| !s.consumed);
+
+    // One step at a time: until the step in flight is settled, a later step
+    // could run before its predecessor succeeded, and a settle could land on
+    // the wrong step. Not a drift: the agent retries.
+    if mandate.inflight.is_some() {
+        if let Some(replay) = replay.filter(|_| !to_run_again) {
+            return replay;
         }
-    }
-
-    // Same body reserved but upstream not finished yet.
-    if mandate
-        .inflight
-        .as_ref()
-        .is_some_and(|(_, d)| d == &call_digest)
-    {
         return CheckStepOutcome::Deny {
             reason: "step_inflight",
         };
@@ -564,7 +841,7 @@ pub fn check_step(
                 reason: "mode_not_supported",
             };
         }
-        if s.args_digest != args_d {
+        if !same_args(s) {
             continue;
         }
         if s.predecessors.iter().all(|p| consumed.contains(p)) {
@@ -573,6 +850,14 @@ pub fn check_step(
     }
 
     if candidates.is_empty() {
+        if let Some(replay) = replay {
+            return replay;
+        }
+        if all_steps_done(mandate) {
+            return CheckStepOutcome::Deny {
+                reason: REASON_MISSION_DONE,
+            };
+        }
         // Wrong args for a declared operation → explicit drift deny.
         let op_declared = mandate
             .steps
@@ -604,6 +889,100 @@ pub fn check_step(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// Audit: a failed step counted as done and let the next one run.
+    #[test]
+    fn a_failed_step_unlocks_nothing() {
+        let body = json!({"result": {"isError": true}});
+        for (chained, over) in [(true, true), (false, false)] {
+            let mut contract = sample_contract();
+            if !chained {
+                contract.edges.clear();
+            }
+            let mut m = seal_mandate("M", "s", "a", &contract, 0.0).unwrap();
+            let first = json!({"message": "seal-1"});
+            let CheckStepOutcome::Allow { call_digest, .. } =
+                check_step(&mut m, "echo", Some(&first))
+            else {
+                panic!("the first step runs");
+            };
+            let outcome = StepOutcome::Failed(body.clone());
+            assert_eq!(settle_step(&mut m, &call_digest, outcome), over);
+            assert_eq!(all_steps_done(&m), over, "a new plan can replace it");
+            match check_step(&mut m, "get_time", Some(&json!({}))) {
+                CheckStepOutcome::Deny { reason } => {
+                    assert!(chained);
+                    assert_eq!(reason, REASON_MISSION_INTERRUPTED);
+                }
+                CheckStepOutcome::Allow { .. } => assert!(!chained, "free order goes on"),
+                CheckStepOutcome::Replay { .. } => panic!("never ran"),
+            }
+            if !chained {
+                // The failed step is not run again: its answer is repeated.
+                let again = check_step(&mut m, "echo", Some(&first));
+                assert!(matches!(again, CheckStepOutcome::Replay { cached, .. } if cached == body));
+            }
+        }
+    }
+
+    /// Audit: a link to a step the plan does not have was ignored, and the
+    /// order the approver read was not enforced.
+    #[test]
+    fn an_order_that_cannot_be_followed_is_refused() {
+        let plan = |edges: Value, precedes: Value| {
+            let step = |id: &str, precedes: Value| {
+                json!({"step_id": id, "operation": "echo", "intent": "Echo one message",
+                    "mode": "literal", "arguments": {}, "precedes": precedes})
+            };
+            parse_contract(&json!({"approval": "mission", "edges": edges,
+                "steps": [step("1", precedes), step("2", json!([]))]}))
+        };
+        assert!(plan(json!([["1", "2"]]), json!([])).is_ok());
+        assert!(plan(json!([]), json!(["2"])).is_ok());
+        for (edges, precedes) in [
+            (json!([["1", "3"]]), json!([])),
+            (json!([["backup", "2"]]), json!([])),
+            (json!([["1 ", "2"]]), json!([])),
+            (json!([]), json!(["9"])),
+        ] {
+            assert_eq!(
+                plan(edges, precedes).unwrap_err(),
+                "invalid_contract: order names an unknown step_id"
+            );
+        }
+        for (edges, precedes) in [
+            (json!([["1", "2"], ["2", "1"]]), json!([])),
+            (json!([["1", "1"]]), json!([])),
+            (json!([["1", "2"]]), json!(["2"])),
+        ] {
+            assert_eq!(
+                plan(edges, precedes).unwrap_err(),
+                "invalid_contract: steps wait for each other"
+            );
+        }
+    }
+
+    /// Audit: such a plan was listed, and no approval could ever seal it.
+    #[test]
+    fn attack_a_plan_with_a_nul_is_never_queued() {
+        let plan = |field: &str, text: &str| {
+            let mut step = json!({"step_id": "1", "operation": "echo",
+                "intent": "Echo one message", "mode": "literal", "arguments": {"a": "\0"}});
+            step[field] = json!(text);
+            parse_contract(&json!({"approval": "mission", "steps": [step]}))
+        };
+        for (field, good, bad) in [
+            ("step_id", "2", "2\0"),
+            ("operation", "run", "r\0un"),
+            ("intent", "Echo one\nmessage", "\0Echo one message"),
+        ] {
+            assert!(plan(field, good).is_ok(), "{field}");
+            assert_eq!(
+                plan(field, bad).unwrap_err(),
+                "invalid_contract: NUL character in a step"
+            );
+        }
+    }
 
     fn sample_contract() -> Contract {
         Contract {
@@ -690,6 +1069,162 @@ mod tests {
             CheckStepOutcome::Replay { cached, .. } => assert_eq!(cached, body),
             other => panic!("expected Replay, got {other:?}"),
         }
+    }
+
+    fn plan_of(tools: &[(&str, &str)], edges: &[[&str; 2]]) -> MandateState {
+        let steps: Vec<Value> = tools
+            .iter()
+            .map(|(id, op)| {
+                json!({"step_id": id, "operation": op, "arguments": {}, "mode": "literal",
+                       "intent": "Look, act, then look again"})
+            })
+            .collect();
+        let raw = json!({"approval": "mission", "steps": steps, "edges": edges});
+        seal_mandate("m1", "s", "a", &parse_contract(&raw).unwrap(), 0.0).unwrap()
+    }
+
+    /// Run `tool` and answer it with `body`.
+    fn run(m: &mut MandateState, tool: &str, body: &str) -> String {
+        match check_step(m, tool, None) {
+            CheckStepOutcome::Allow {
+                step_id,
+                call_digest,
+            } => {
+                settle_step(m, &call_digest, StepOutcome::Committed(json!(body)));
+                step_id
+            }
+            other => panic!("{tool}: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_call_without_arguments_is_the_step_with_none() {
+        for args in [None, Some(Value::Null), Some(json!({}))] {
+            let mut m = plan_of(&[("1", "get_time")], &[]);
+            let out = check_step(&mut m, "get_time", args.as_ref());
+            assert!(matches!(out, CheckStepOutcome::Allow { .. }), "{args:?}");
+            assert_eq!(digest_args_raw(args.as_ref()), digest_args_raw(None));
+            assert_eq!(
+                digest_call_body("t", args.as_ref()),
+                digest_call_body("t", None)
+            );
+        }
+        // A plan that leaves `arguments` out is the same plan.
+        let raw = json!({"approval": "mission", "steps": [{"step_id": "1",
+            "operation": "get_time", "intent": "Fetch the clock", "mode": "literal"}]});
+        let c = parse_contract(&raw).unwrap();
+        let mut m = seal_mandate("m1", "s", "a", &c, 0.0).unwrap();
+        assert_eq!(run(&mut m, "get_time", "now"), "1");
+        // Anything else is another call.
+        assert_ne!(digest_args_raw(Some(&json!([]))), digest_args_raw(None));
+        assert_ne!(
+            digest_args_raw(Some(&json!({"a": null}))),
+            digest_args_raw(None)
+        );
+    }
+
+    /// A mission stored by the version that hashed a call without
+    /// `arguments` over `null`, and a peer still running it: the digests
+    /// differ, the call does not. The legitimate call was a drift, and its
+    /// visit was cut.
+    #[test]
+    fn a_mission_of_the_version_before_still_runs_and_settles() {
+        // Frozen: what that version (fd98fe58) computed.
+        let old = null_args_digests("get_time");
+        assert_eq!(
+            (old.0.as_str(), old.1.as_str()),
+            (
+                "b08703c8875018b90cac397d63423a3ef0b66f8ef4c21a627dc8d35b88a72e8a",
+                "159de541822f83c28a49ebd284fd57bb9657e117c032b4a46a7ee65a1c58214e",
+            )
+        );
+        assert_ne!(old.0, digest_args_raw(None));
+        let stored = || {
+            let mut m = plan_of(&[("1", "get_time"), ("2", "other")], &[]);
+            m.steps[0].args_digest = null_args_digests("get_time").0;
+            m
+        };
+        let now = digest_call_body("get_time", None);
+        // The step runs; either version settles it, once.
+        for settled_as in [&now, &old.1] {
+            let mut m = stored();
+            let out = check_step(&mut m, "get_time", None);
+            assert!(matches!(out, CheckStepOutcome::Allow { .. }), "{out:?}");
+            let done = StepOutcome::Committed(json!("noon"));
+            // Another step's digest settles nothing.
+            settle_step(&mut m, &digest_call_body("other", None), done.clone());
+            assert!(m.inflight.is_some());
+            settle_step(&mut m, settled_as, done);
+            assert!(m.inflight.is_none());
+            let again = check_step(&mut m, "get_time", Some(&json!({})));
+            assert!(
+                matches!(again, CheckStepOutcome::Replay { .. }),
+                "{again:?}"
+            );
+        }
+        // In flight, or answered, when the version changed.
+        let mut m = stored();
+        m.steps[0].consumed = true;
+        m.inflight = Some(("1".into(), old.1.clone()));
+        settle_step(&mut m, &now, StepOutcome::Committed(json!("noon")));
+        assert_eq!(m.results.get(&("1".into(), old.1)), Some(&json!("noon")));
+        let again = check_step(&mut m, "get_time", None);
+        assert!(
+            matches!(again, CheckStepOutcome::Replay { .. }),
+            "{again:?}"
+        );
+        // Real arguments are still another call.
+        let out = check_step(&mut stored(), "get_time", Some(&json!({"tz": "UTC"})));
+        assert!(matches!(out, CheckStepOutcome::Deny { .. }), "{out:?}");
+    }
+
+    /// Check, change, check again: the second check runs, and what is said
+    /// again afterwards is the last answer.
+    #[test]
+    fn a_call_planned_twice_runs_twice() {
+        let edges = [["1", "2"], ["2", "3"]];
+        let mut m = plan_of(
+            &[("1", "status"), ("2", "restart"), ("3", "status")],
+            &edges,
+        );
+        let replay = |m: &mut MandateState| match check_step(m, "status", None) {
+            CheckStepOutcome::Replay { step_id, cached } => (step_id, cached),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(run(&mut m, "status", "old"), "1");
+        // Its second run waits for step 2: until then it is a retry.
+        assert_eq!(replay(&mut m), ("1".to_string(), json!("old")));
+        let CheckStepOutcome::Allow { call_digest, .. } = check_step(&mut m, "restart", None)
+        else {
+            panic!("the change runs");
+        };
+        // The old answer is not given while the change runs.
+        assert_eq!(
+            check_step(&mut m, "status", None),
+            CheckStepOutcome::Deny {
+                reason: "step_inflight"
+            }
+        );
+        settle_step(&mut m, &call_digest, StepOutcome::Committed(json!("done")));
+        let mut m: MandateState =
+            serde_json::from_str(&serde_json::to_string(&m).unwrap()).unwrap();
+        assert_eq!(run(&mut m, "status", "new"), "3");
+        assert!(all_steps_done(&m));
+        assert_eq!(replay(&mut m), ("3".to_string(), json!("new")));
+    }
+
+    /// A mission stored before the order of the answers was kept.
+    #[test]
+    fn a_mission_without_the_order_of_its_answers_still_replays() {
+        let mut m = plan_of(&[("1", "status"), ("2", "restart")], &[]);
+        run(&mut m, "status", "old");
+        let mut stored = serde_json::to_value(&m).unwrap();
+        stored.as_object_mut().unwrap().remove("answered");
+        let mut m: MandateState = serde_json::from_value(stored).unwrap();
+        assert!(matches!(
+            check_step(&mut m, "status", None),
+            CheckStepOutcome::Replay { cached, .. } if cached == json!("old")
+        ));
     }
 
     #[test]
@@ -1161,5 +1696,291 @@ mod tests {
             back.results.get(&("1".into(), "deadbeef".into())),
             Some(&json!({"ok": true}))
         );
+    }
+
+    /// Whatever the agent names its step, its kept answer is found again
+    /// once access has restarted: the call sent again is a replay, not a
+    /// step out of the contract.
+    #[test]
+    fn attack_a_step_id_holding_the_separator_keeps_its_answer() {
+        for id in ["a\u{1f}b", "\u{1f}", "a\u{1f}\u{1f}", "\u{1f}deadbeef"] {
+            let contract = parse_contract(&json!({
+                "approval": "mission",
+                "steps": [{
+                    "step_id": id,
+                    "intent": "Echo a sealed lab message now",
+                    "operation": "echo",
+                    "mode": "literal",
+                    "arguments": { "message": "hi" }
+                }]
+            }))
+            .unwrap();
+            let mut m = seal_mandate("m1", "s1", "a1", &contract, 1_000.0).unwrap();
+            let key = (m.steps[0].step_id.clone(), "deadbeef".to_string());
+            m.results.insert(key, json!({"ok": true}));
+            let stored = serde_json::to_string(&m).unwrap();
+            let back: MandateState = serde_json::from_str(&stored).unwrap();
+            assert_eq!(back.results, m.results, "{id:?}");
+        }
+    }
+
+    /// A stored mandate whose memorised results are not a map is refused
+    /// with an error that says what was expected, never read as empty.
+    #[test]
+    fn mandate_state_with_malformed_results_is_refused() {
+        let contract = parse_contract(&json!({
+            "approval": "mission",
+            "steps": [{
+                "step_id": "1",
+                "intent": "Echo a sealed lab message now",
+                "operation": "echo",
+                "mode": "literal",
+                "arguments": { "message": "hi" }
+            }]
+        }))
+        .unwrap();
+        let m = seal_mandate("m1", "s1", "a1", &contract, 1_000.0).unwrap();
+        let mut v = serde_json::to_value(&m).unwrap();
+        v["results"] = json!(["1", "deadbeef"]);
+        let err = serde_json::from_value::<MandateState>(v)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("map of step_id\\x1fdigest -> JSON"), "{err}");
+    }
+
+    /// Contract `backup` then `drop`, `drop` only after `backup`.
+    fn backup_then_drop() -> MandateState {
+        let c = Contract {
+            approval: ApprovalKind::Mission,
+            edges: vec![["1".into(), "2".into()]],
+            steps: vec![
+                ContractStep {
+                    step_id: "1".into(),
+                    operation: "backup".into(),
+                    intent: "Back up the production database".into(),
+                    mode: BindingMode::Literal,
+                    arguments: json!({"db": "prod"}),
+                    precedes: vec![],
+                },
+                ContractStep {
+                    step_id: "2".into(),
+                    operation: "drop".into(),
+                    intent: "Drop the production database after the backup".into(),
+                    mode: BindingMode::Literal,
+                    arguments: json!({"db": "prod"}),
+                    precedes: vec![],
+                },
+            ],
+        };
+        seal_mandate("m", "s", "a", &c, 1_000.0).unwrap()
+    }
+
+    fn allow(m: &mut MandateState, tool: &str) -> String {
+        match check_step(m, tool, Some(&json!({"db": "prod"}))) {
+            CheckStepOutcome::Allow { call_digest, .. } => call_digest,
+            other => panic!("{tool}: {other:?}"),
+        }
+    }
+
+    fn deny(m: &mut MandateState, tool: &str) -> &'static str {
+        match check_step(m, tool, Some(&json!({"db": "prod"}))) {
+            CheckStepOutcome::Deny { reason } => reason,
+            other => panic!("{tool}: {other:?}"),
+        }
+    }
+
+    /// The reported attack: `backup` and `drop` sent together. `drop` waits
+    /// while `backup` is in flight, and a failed `backup` cannot hand its
+    /// slot to `drop`.
+    #[test]
+    fn a_successor_waits_while_its_predecessor_is_in_flight() {
+        let mut m = backup_then_drop();
+        let backup = allow(&mut m, "backup");
+        assert_eq!(deny(&mut m, "drop"), "step_inflight");
+        assert!(!is_perimeter_drift("step_inflight"));
+        settle_step(&mut m, &backup, StepOutcome::NotSent);
+        assert_eq!(
+            deny(&mut m, "drop"),
+            "args_mismatch_or_precedence",
+            "backup never ran: drop is still out of order"
+        );
+        let backup = allow(&mut m, "backup");
+        settle_step(&mut m, &backup, StepOutcome::Committed(json!({"ok": 1})));
+        let drop = allow(&mut m, "drop");
+        settle_step(&mut m, &drop, StepOutcome::Committed(json!({"ok": 2})));
+        assert!(all_steps_done(&m));
+    }
+
+    /// A call that left Vauban with no known result is never sent again
+    /// under the same approval: the mission is interrupted.
+    #[test]
+    fn an_unknown_outcome_interrupts_the_mission() {
+        let mut m = backup_then_drop();
+        let backup = allow(&mut m, "backup");
+        assert!(settle_step(&mut m, &backup, StepOutcome::Unknown));
+        assert_eq!(m.interrupted.as_deref(), Some("1"));
+        assert!(m.inflight.is_none());
+        assert!(all_steps_done(&m) && !pep_mandate_active(&m));
+        assert_eq!(deny(&mut m, "backup"), REASON_MISSION_INTERRUPTED);
+        assert_eq!(deny(&mut m, "drop"), REASON_MISSION_INTERRUPTED);
+        assert!(!is_perimeter_drift(REASON_MISSION_INTERRUPTED));
+    }
+
+    #[test]
+    fn a_settle_for_another_call_changes_nothing() {
+        let mut m = backup_then_drop();
+        let backup = allow(&mut m, "backup");
+        let before = serde_json::to_value(&m).unwrap();
+        for outcome in [
+            StepOutcome::Committed(json!({})),
+            StepOutcome::NotSent,
+            StepOutcome::Unknown,
+        ] {
+            assert!(!settle_step(&mut m, "not-the-call", outcome));
+        }
+        assert_eq!(serde_json::to_value(&m).unwrap(), before);
+        commit_step_result(&mut m, "2", &backup, json!({}));
+        assert_eq!(serde_json::to_value(&m).unwrap(), before, "wrong step id");
+        settle_step(&mut m, &backup, StepOutcome::Committed(json!({"ok": 1})));
+        assert!(
+            !settle_step(&mut m, &backup, StepOutcome::Unknown),
+            "settled once"
+        );
+        assert!(m.interrupted.is_none());
+    }
+
+    #[test]
+    fn outcomes_round_trip_on_the_wire() {
+        for o in [
+            StepOutcome::Committed(json!({"result": 1})),
+            StepOutcome::Failed(json!({"error": 1})),
+            StepOutcome::NotSent,
+            StepOutcome::Unknown,
+        ] {
+            let body = match &o {
+                StepOutcome::Committed(v) | StepOutcome::Failed(v) => v.to_string(),
+                _ => String::new(),
+            };
+            assert_eq!(StepOutcome::from_wire(o.wire(), &body), Some(o));
+        }
+        assert_eq!(StepOutcome::from_wire("maybe", ""), None);
+        // A body access cannot read keeps the outcome: still a failure.
+        assert_eq!(
+            StepOutcome::from_wire("failed", "{"),
+            Some(StepOutcome::Failed(Value::Null))
+        );
+        assert_eq!(OUTCOME_FAILED, "failed");
+        assert_eq!(OUTCOME_COMMITTED, "committed");
+        assert_eq!(OUTCOME_NOT_SENT, "not_sent");
+        assert_eq!(OUTCOME_UNKNOWN, "unknown");
+    }
+
+    /// Rows written before `interrupted` existed still load.
+    #[test]
+    fn a_mandate_stored_before_interruption_existed_loads() {
+        let m = backup_then_drop();
+        let mut v = serde_json::to_value(&m).unwrap();
+        v.as_object_mut().unwrap().remove("interrupted");
+        let back: MandateState = serde_json::from_value(v).unwrap();
+        assert!(back.interrupted.is_none());
+    }
+
+    #[test]
+    fn legacy_settles_act_on_the_step_in_flight() {
+        let mut m = backup_then_drop();
+        rollback_inflight(&mut m);
+        assert!(
+            !settle_inflight(&mut m, StepOutcome::Unknown),
+            "nothing in flight"
+        );
+        allow(&mut m, "backup");
+        rollback_inflight(&mut m);
+        allow(&mut m, "backup");
+        assert!(settle_inflight(&mut m, StepOutcome::Unknown));
+    }
+
+    fn run_of(m: &mut MandateState, run: &str, tool: &str) -> String {
+        let id = m.mandate_id.clone();
+        match check_run(m, &id, run, tool, None) {
+            CheckStepOutcome::Allow { call_digest, .. } => call_digest,
+            other => panic!("{tool}: {other:?}"),
+        }
+    }
+
+    /// A settle delivered twice: the second one lands while the next run of
+    /// the same call is in flight, and frees nothing.
+    #[test]
+    fn a_settle_delivered_twice_never_frees_the_next_run() {
+        let mut m = plan_of(&[("1", "echo")], &[]);
+        let digest = run_of(&mut m, "r1", "echo");
+        let settle = |m: &mut MandateState, run: &str| {
+            settle_run(m, "m1", run, &digest, StepOutcome::NotSent)
+        };
+        settle(&mut m, "r1");
+        assert!(m.inflight.is_none(), "given back");
+        run_of(&mut m, "r2", "echo");
+        settle(&mut m, "r1");
+        assert_eq!(
+            m.inflight,
+            Some(("1".into(), digest.clone())),
+            "still in flight"
+        );
+        assert!(m.steps[0].consumed);
+        settle(&mut m, "r2");
+        assert!(m.inflight.is_none());
+    }
+
+    /// The answer of a mission that ended names it: the next mission, with
+    /// the same call in flight, is left alone.
+    #[test]
+    fn a_late_answer_never_touches_the_next_mission() {
+        let mut next = plan_of(&[("1", "echo")], &[]);
+        next.mandate_id = "m2".into();
+        let digest = run_of(&mut next, "r", "echo");
+        for outcome in [StepOutcome::Unknown, StepOutcome::NotSent] {
+            assert!(!settle_run(&mut next, "m1", "r", &digest, outcome));
+            assert!(next.inflight.is_some() && next.interrupted.is_none());
+        }
+        assert_eq!(
+            check_run(&mut next, "m1", "r2", "echo", None),
+            CheckStepOutcome::Deny {
+                reason: "mission_changed"
+            }
+        );
+    }
+
+    /// A call that arrives as the last step ends is no drift: the mission
+    /// is over, and a step of it is still answered from memory.
+    #[test]
+    fn a_call_after_the_last_step_is_no_drift() {
+        let mut m = plan_of(&[("1", "echo")], &[]);
+        run(&mut m, "echo", "said");
+        let CheckStepOutcome::Deny { reason } = check_step(&mut m, "other", None) else {
+            panic!("never planned");
+        };
+        assert_eq!(reason, "mission_done");
+        assert!(!is_perimeter_drift(reason) && !is_perimeter_drift("mission_changed"));
+        assert!(matches!(
+            check_step(&mut m, "echo", None),
+            CheckStepOutcome::Replay { .. }
+        ));
+    }
+
+    /// A mission stored before runs were named still loads, and settles.
+    #[test]
+    fn a_mission_stored_before_runs_were_named_loads() {
+        let mut m = plan_of(&[("1", "echo")], &[]);
+        let digest = run_of(&mut m, "", "echo");
+        let mut stored = serde_json::to_value(&m).unwrap();
+        stored.as_object_mut().unwrap().remove("inflight_run");
+        let mut m: MandateState = serde_json::from_value(stored).unwrap();
+        settle_run(
+            &mut m,
+            "m1",
+            "",
+            &digest,
+            StepOutcome::Committed(json!("ok")),
+        );
+        assert!(all_steps_done(&m));
     }
 }

@@ -17,13 +17,13 @@ use vauban_web::services::mcp_control;
 use crate::common::TestApp;
 use crate::fixtures::{create_admin_user, create_test_session_with_access, unique_name};
 
-struct Proxy {
-    state: vauban_web::AppState,
-    peer: IpcChannel,
+pub(crate) struct Proxy {
+    pub(crate) state: vauban_web::AppState,
+    pub(crate) peer: IpcChannel,
 }
 
 impl Proxy {
-    fn new(app: &TestApp) -> Self {
+    pub(crate) fn new(app: &TestApp) -> Self {
         let (web_side, peer) = IpcChannel::pair().unwrap();
         let client = ProxyMcpClient::new(web_side.read_fd(), web_side.write_fd()).unwrap();
         std::mem::forget(web_side);
@@ -180,6 +180,57 @@ async fn mcp_proxy_state_notify_updates_a_live_session() {
     assert_eq!(status_after_notify(app, sid, "active").await, "active");
 }
 
+/// The proxy ended a visit by itself (a client identity drift): web stores
+/// the end, the time and the reason; a repeat changes nothing, and a
+/// visit web already ended keeps its own end.
+#[tokio::test]
+#[serial]
+async fn mcp_proxy_termination_is_recorded_with_its_reason() {
+    let app = TestApp::spawn().await;
+    let p = Proxy::new(app);
+    let (sid, _) = seed_mcp_session(app, "active").await;
+    let long = format!("clientinfo_drift{}", "!".repeat(400));
+    p.peer
+        .send(&Message::McpSessionStateNotify {
+            session_id: sid.to_string(),
+            status: "terminated".into(),
+            reason: long,
+        })
+        .unwrap();
+    assert_eq!(
+        status_after_notify(app, sid, "terminated").await,
+        "terminated"
+    );
+    let row = load(app, sid).await;
+    let reason = row.termination_reason.clone().unwrap();
+    assert!(reason.starts_with("clientinfo_drift"));
+    assert_eq!(reason.chars().count(), 200, "the reason is bounded");
+    let ended_at = row.disconnected_at.expect("end time stored");
+
+    // Applied in full before the row is read.
+    let _ = mcp_control::apply_proxy_state_notify(
+        &p.state,
+        &sid.to_string(),
+        "terminated",
+        "missing_client_info",
+    )
+    .await;
+    let again = load(app, sid).await;
+    assert_eq!(again.termination_reason.as_deref(), Some(reason.as_str()));
+    assert_eq!(again.disconnected_at, Some(ended_at));
+
+    let (expired, _) = seed_mcp_session(app, "expired").await;
+    // Applied in full before the row is read.
+    let _ = mcp_control::apply_proxy_state_notify(
+        &p.state,
+        &expired.to_string(),
+        "terminated",
+        "clientinfo_drift",
+    )
+    .await;
+    assert_eq!(load(app, expired).await.status, "expired");
+}
+
 #[tokio::test]
 #[serial]
 async fn mcp_late_state_notify_never_revives_an_ended_session() {
@@ -188,14 +239,10 @@ async fn mcp_late_state_notify_never_revives_an_ended_session() {
     for ended in ["terminated", "expired", "failed"] {
         let (sid, _) = seed_mcp_session(app, ended).await;
         for status in ["active", "suspended"] {
-            p.peer
-                .send(&Message::McpSessionStateNotify {
-                    session_id: sid.to_string(),
-                    status: status.into(),
-                    reason: "late".into(),
-                })
-                .unwrap();
-            tokio::time::sleep(Duration::from_millis(150)).await;
+            // Applied in full before the row is read.
+            let _ =
+                mcp_control::apply_proxy_state_notify(&p.state, &sid.to_string(), status, "late")
+                    .await;
             assert_eq!(
                 load(app, sid).await.status,
                 ended,
@@ -237,6 +284,7 @@ async fn mcp_revocation_cuts_live_and_suspended_sessions_on_the_proxy() {
         owner,
         &owner_uuid.to_string(),
         "account_deleted",
+        None,
     )
     .await;
 

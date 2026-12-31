@@ -1187,6 +1187,63 @@ mod tests {
         assert_eq!(state.requests_denied, 1);
     }
 
+    /// SECURITY E2E: the doors MCP secrets had of their own are shut. Their
+    /// two domains are denied to every peer, on their real pipe, and the
+    /// retired messages get no answer.
+    #[test]
+    fn attack_the_former_mcp_doors_are_shut_for_every_peer() {
+        for peer in [
+            "web",
+            "auth",
+            "audit",
+            "proxy_ssh",
+            "proxy_rdp",
+            "proxy_mcp",
+            "proxy_db",
+        ] {
+            let (client, service) = IpcChannel::pair().unwrap();
+            let mut state = test_state();
+            for domain in ["mcp_credentials", "mcp_identity"] {
+                let enc = Message::VaultEncrypt {
+                    request_id: 1,
+                    domain: domain.to_string(),
+                    plaintext: SensitiveString::new("x".to_string()),
+                };
+                handle_peer_message(&service, &mut state, enc, peer).unwrap();
+                assert!(matches!(
+                    client.recv().unwrap(),
+                    Message::VaultEncryptResponse {
+                        ciphertext: None,
+                        error: Some(_),
+                        ..
+                    }
+                ));
+                let dec = Message::VaultDecrypt {
+                    request_id: 2,
+                    domain: domain.to_string(),
+                    ciphertext: "v1:AAAA".to_string(),
+                };
+                handle_peer_message(&service, &mut state, dec, peer).unwrap();
+                assert!(matches!(
+                    client.recv().unwrap(),
+                    Message::VaultDecryptResponse {
+                        plaintext: None,
+                        error: Some(_),
+                        ..
+                    }
+                ));
+            }
+            for retired in [
+                Message::RetiredVaultEncryptBound,
+                Message::RetiredVaultDecryptBound,
+            ] {
+                handle_peer_message(&service, &mut state, retired, peer).unwrap();
+            }
+            assert_eq!(state.requests_denied, 6, "{peer}");
+            assert_eq!(state.requests_processed, 0, "{peer}");
+        }
+    }
+
     /// auth may verify an MFA code but is REFUSED MfaGetSecret (no exfiltration
     /// of the raw TOTP secret).
     #[test]

@@ -8,6 +8,7 @@
 use crate::tunnel::TunnelTimeouts;
 use axum::body::Body;
 use axum::http::{HeaderValue, Request, StatusCode};
+use shared::byte_queue::{self, SendRefused};
 use shared::ipc::{IpcChannel, IpcError};
 use shared::messages::{MCP_PIPE_CHUNK_BYTES, Message};
 use shared::pipe_store::EXIT_CODE_RESPAWN;
@@ -16,12 +17,24 @@ use std::io::ErrorKind;
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{Semaphore, mpsc};
 use tower::ServiceExt;
 use tracing::{debug, info, warn};
 
+/// Web's default cap of relays in flight (`[mcp] relay_max_inflight`,
+/// emitted to the leaf as `VAUBAN_MCP_RELAY_MAX_INFLIGHT`).
 pub const RELAY_MAX_INFLIGHT: usize = 64;
+
+/// The relays the leaf holds for a web cap of `web_cap`: twice as many.
+/// Web frees a slot once its client is answered or gone, the leaf only
+/// once its task ends: a moment later for an answered relay, up to the
+/// leaf's relay timeout for one web gave up on. The margin of a whole web
+/// cap absorbs both, so a healthy web never meets a busy leaf: web
+/// answers `relay_busy` for its global and per-bearer caps, the leaf only
+/// when web keeps more relays open than it may.
+pub const fn leaf_relay_capacity(web_cap: usize) -> usize {
+    web_cap.saturating_mul(2)
+}
 
 /// Who delivered this hop-2 request. Missing on the router is fail-closed.
 #[derive(Clone, Debug)]
@@ -260,18 +273,18 @@ fn would_block(err: &IpcError) -> bool {
     matches!(err, IpcError::Io(e) if e.kind() == ErrorKind::WouldBlock)
 }
 
-/// What one poll of the data pipe should do.
+/// What one poll of a pipe of web (data or control) should do.
 ///
 /// Supervisor shutdown wins over a dead peer: exiting 0 keeps the
 /// supervisor from treating a graceful stop as [`EXIT_CODE_RESPAWN`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum DataLoopPoll {
+pub(crate) enum DataLoopPoll {
     Continue,
     Shutdown,
     Respawn,
 }
 
-fn classify_data_poll(shutdown_ready: bool, recv_is_terminal: bool) -> DataLoopPoll {
+pub(crate) fn classify_data_poll(shutdown_ready: bool, recv_is_terminal: bool) -> DataLoopPoll {
     if shutdown_ready {
         DataLoopPoll::Shutdown
     } else if recv_is_terminal {
@@ -281,7 +294,7 @@ fn classify_data_poll(shutdown_ready: bool, recv_is_terminal: bool) -> DataLoopP
     }
 }
 
-fn shutdown_is_ready(rx: &mut tokio::sync::broadcast::Receiver<()>) -> bool {
+pub(crate) fn shutdown_is_ready(rx: &mut tokio::sync::broadcast::Receiver<()>) -> bool {
     match rx.try_recv() {
         Ok(())
         | Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_))
@@ -293,21 +306,25 @@ fn shutdown_is_ready(rx: &mut tokio::sync::broadcast::Receiver<()>) -> bool {
 /// Limits for one data loop. Values come from the supervisor env.
 #[derive(Debug, Clone, Copy)]
 pub struct DataLoopConfig {
+    /// The leaf's relay slots: [`leaf_relay_capacity`] of web's cap.
     pub max_inflight: usize,
     pub max_tunnels: usize,
     pub max_tunnels_per_ip: usize,
     pub relay_timeout: Duration,
     pub tunnel: TunnelTimeouts,
+    /// Bytes one tunnel may hold that its serve task has not read.
+    pub tunnel_inbound_bytes: usize,
 }
 
 impl Default for DataLoopConfig {
     fn default() -> Self {
         Self {
-            max_inflight: RELAY_MAX_INFLIGHT,
+            max_inflight: leaf_relay_capacity(RELAY_MAX_INFLIGHT),
             max_tunnels: 256,
             max_tunnels_per_ip: 16,
             relay_timeout: Duration::from_secs(90),
             tunnel: TunnelTimeouts::default(),
+            tunnel_inbound_bytes: crate::tunnel::TUNNEL_INBOUND_BYTES,
         }
     }
 }
@@ -329,20 +346,29 @@ impl DataLoopConfig {
                 .map_or(fallback, |v| v as usize)
         };
         Self {
-            max_inflight: count("VAUBAN_MCP_RELAY_MAX_INFLIGHT", base.max_inflight),
+            max_inflight: leaf_relay_capacity(count(
+                "VAUBAN_MCP_RELAY_MAX_INFLIGHT",
+                RELAY_MAX_INFLIGHT,
+            )),
             max_tunnels: count("VAUBAN_MCP_MAX_TUNNELS", base.max_tunnels),
             max_tunnels_per_ip: count("VAUBAN_MCP_MAX_TUNNELS_PER_IP", base.max_tunnels_per_ip),
             relay_timeout: secs("VAUBAN_MCP_RELAY_TIMEOUT_SECS", base.relay_timeout),
             tunnel: TunnelTimeouts {
                 handshake: base.tunnel.handshake,
                 idle: secs("VAUBAN_MCP_TUNNEL_IDLE_SECS", base.tunnel.idle),
+                header_read: base.tunnel.header_read,
+                body_read: base.tunnel.body_read,
+                // A tunnel lives no longer than a visit may: the visit TTL
+                // the supervisor already emits.
+                max_life: secs("SESSION_TTL_SECONDS", base.tunnel.max_life),
             },
+            tunnel_inbound_bytes: base.tunnel_inbound_bytes,
         }
     }
 }
 
 struct LeafSlot {
-    inbound: mpsc::Sender<Vec<u8>>,
+    inbound: byte_queue::Sender,
     client_ip: String,
 }
 
@@ -370,8 +396,12 @@ impl TunnelTable {
         self.slots.len()
     }
 
+    /// Live tunnels counted under `client_ip`'s bucket (an IPv6 /64).
     pub(crate) fn per_ip(&self, client_ip: &str) -> usize {
-        self.per_ip.get(client_ip).copied().unwrap_or(0)
+        self.per_ip
+            .get(&shared::ip_bucket::ip_bucket(client_ip))
+            .copied()
+            .unwrap_or(0)
     }
 
     /// `Err(reason)` when another tunnel would exceed a cap.
@@ -385,8 +415,9 @@ impl TunnelTable {
         Ok(())
     }
 
-    pub fn insert(&mut self, tunnel_id: u64, inbound: mpsc::Sender<Vec<u8>>, client_ip: String) {
+    pub fn insert(&mut self, tunnel_id: u64, inbound: byte_queue::Sender, client_ip: String) {
         self.remove(tunnel_id);
+        let client_ip = shared::ip_bucket::ip_bucket(&client_ip);
         *self.per_ip.entry(client_ip.clone()).or_insert(0) += 1;
         self.slots
             .insert(tunnel_id, LeafSlot { inbound, client_ip });
@@ -424,12 +455,68 @@ impl TunnelTable {
         let slot = self.slots.get(&tunnel_id)?;
         let reason = match slot.inbound.try_send(data) {
             Ok(()) => return None,
-            Err(TrySendError::Full(_)) => "backpressure",
-            Err(TrySendError::Closed(_)) => "closed",
+            Err(SendRefused::Full) => "backpressure",
+            Err(SendRefused::Closed) => "closed",
         };
         self.remove(tunnel_id);
         Some(reason)
     }
+}
+
+/// Bytes one tunnel may have queued toward web and not yet written to the
+/// pipe. Beyond that its sender waits for the writer: a tunnel whose bytes
+/// web does not take slows itself, and the leaf holds at most this much
+/// per tunnel.
+pub const TUNNEL_OUTBOUND_CREDIT_BYTES: usize = 512 * 1024;
+const _: () = assert!(MCP_PIPE_CHUNK_BYTES <= TUNNEL_OUTBOUND_CREDIT_BYTES);
+
+/// A message for the pipe writer, with the tunnel credit it holds until
+/// it is written.
+type Outgoing = (Message, Option<tokio::sync::OwnedSemaphorePermit>);
+
+/// The one queue to the pipe writer: control and data stay in order.
+#[derive(Clone)]
+struct PipeTx(mpsc::UnboundedSender<Outgoing>);
+
+impl PipeTx {
+    fn send(&self, msg: Message) -> Result<(), ()> {
+        self.0.send((msg, None)).map_err(|_| ())
+    }
+
+    fn send_credited(
+        &self,
+        msg: Message,
+        credit: tokio::sync::OwnedSemaphorePermit,
+    ) -> Result<(), ()> {
+        self.0.send((msg, Some(credit))).map_err(|_| ())
+    }
+}
+
+/// Forward one tunnel's leaf bytes to web in pipe chunks, each holding
+/// its share of `credit` bytes until the writer has written it.
+async fn forward_tunnel_bytes(
+    tunnel_id: u64,
+    mut outbound: mpsc::Receiver<Vec<u8>>,
+    tx: PipeTx,
+    credit: usize,
+) -> Option<()> {
+    let credit = Arc::new(Semaphore::new(credit));
+    while let Some(data) = outbound.recv().await {
+        for piece in data.chunks(MCP_PIPE_CHUNK_BYTES) {
+            // The semaphore is never closed: an error cannot happen.
+            let permit = credit
+                .clone()
+                .acquire_many_owned(piece.len() as u32)
+                .await
+                .ok()?;
+            let msg = Message::McpTunnelData {
+                tunnel_id,
+                data: piece.to_vec(),
+            };
+            tx.send_credited(msg, permit).ok()?;
+        }
+    }
+    Some(())
 }
 
 /// Send `msg`. A message over `MAX_MESSAGE_SIZE` is dropped and
@@ -462,6 +549,22 @@ fn write_or_drop(
     }
 }
 
+/// Longest wait for the last messages when the data loop ends.
+const LAST_WRITES: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// The loop ends: what is queued is written, for [`LAST_WRITES`] at most.
+/// The open tunnels go first, each holds the queue open; so does a relay
+/// still under way, which nobody waits for.
+async fn last_writes(
+    tunnels: TunnelTable,
+    tx: PipeTx,
+    writer_done: tokio::sync::oneshot::Receiver<()>,
+) {
+    drop(tunnels);
+    drop(tx);
+    let _ = tokio::time::timeout(LAST_WRITES, writer_done).await;
+}
+
 /// Read the data pipe until supervisor shutdown or the peer closes.
 ///
 /// Shutdown returns success. An unexpected close returns
@@ -472,19 +575,31 @@ pub async fn data_ipc_loop(
     config: DataLoopConfig,
     mut shutdown_rx: tokio::sync::broadcast::Receiver<()>,
 ) -> ExitCode {
-    let (tx, mut rx) = mpsc::unbounded_channel::<Message>();
+    let (raw_tx, mut rx) = mpsc::unbounded_channel::<Outgoing>();
+    let tx = PipeTx(raw_tx);
     let (closed_tx, mut closed_rx) = mpsc::unbounded_channel::<(u64, &'static str)>();
     let writer = Arc::new(channel);
     let reader = Arc::clone(&writer);
     let writer_closed = closed_tx.clone();
-    let writer_task = tokio::spawn(async move {
-        while let Some(msg) = rx.recv().await {
-            if let Err(e) = write_or_drop(&writer, &msg, &writer_closed) {
-                warn!(error = %e, "MCP data pipe write failed; writer stopped");
-                return;
+    // A thread of its own: a write waits as long as web does not read, and
+    // must hold neither the runtime nor the end of the process.
+    let (written, writer_done) = tokio::sync::oneshot::channel::<()>();
+    let started = std::thread::Builder::new()
+        .name("mcp-data-writer".into())
+        .spawn(move || {
+            let _written = written;
+            // The credit a message holds is returned once it is written.
+            while let Some((msg, _credit)) = rx.blocking_recv() {
+                if let Err(e) = write_or_drop(&writer, &msg, &writer_closed) {
+                    warn!(error = %e, "MCP data pipe write failed; writer stopped");
+                    return;
+                }
             }
-        }
-    });
+        });
+    if let Err(e) = started {
+        warn!(error = %e, "MCP data pipe writer did not start, requesting respawn");
+        return ExitCode::from(EXIT_CODE_RESPAWN as u8);
+    }
     let permits = Arc::new(Semaphore::new(config.max_inflight.max(1)));
     let relay_timeout = config.relay_timeout;
     let mut assembler = RelayAssembler::default();
@@ -513,14 +628,12 @@ pub async fn data_ipc_loop(
         match classify_data_poll(shutdown_is_ready(&mut shutdown_rx), terminal) {
             DataLoopPoll::Shutdown => {
                 info!("MCP data pipe stopping for shutdown");
-                drop(tx);
-                let _ = writer_task.await;
+                last_writes(tunnels, tx, writer_done).await;
                 return ExitCode::SUCCESS;
             }
             DataLoopPoll::Respawn => {
                 info!("MCP data pipe closed, requesting respawn");
-                drop(tx);
-                let _ = writer_task.await;
+                last_writes(tunnels, tx, writer_done).await;
                 return ExitCode::from(EXIT_CODE_RESPAWN as u8);
             }
             DataLoopPoll::Continue => {}
@@ -544,23 +657,15 @@ pub async fn data_ipc_loop(
                     });
                     continue;
                 };
-                let (stream, mut ends) = crate::tunnel::PipeStream::pair();
+                let (stream, ends) = crate::tunnel::PipeStream::pair(config.tunnel_inbound_bytes);
                 tunnels.insert(tunnel_id, ends.inbound, client_ip.clone());
                 let router = router.clone();
-                let tx_bytes = tx.clone();
-                tokio::spawn(async move {
-                    while let Some(data) = ends.outbound.recv().await {
-                        for piece in data.chunks(MCP_PIPE_CHUNK_BYTES) {
-                            let msg = Message::McpTunnelData {
-                                tunnel_id,
-                                data: piece.to_vec(),
-                            };
-                            if tx_bytes.send(msg).is_err() {
-                                return;
-                            }
-                        }
-                    }
-                });
+                let sent = tokio::spawn(forward_tunnel_bytes(
+                    tunnel_id,
+                    ends.outbound,
+                    tx.clone(),
+                    TUNNEL_OUTBOUND_CREDIT_BYTES,
+                ));
                 let closed = closed_tx.clone();
                 let timeouts = config.tunnel;
                 tokio::spawn(async move {
@@ -571,6 +676,9 @@ pub async fn data_ipc_loop(
                     let reason =
                         crate::tunnel::serve_tunnel(identity, stream, router, ingress, timeouts)
                             .await;
+                    // Web closes the client on the word below: the last
+                    // bytes of the tunnel go before it.
+                    let _ = sent.await;
                     let _ = closed.send((tunnel_id, reason));
                 });
             }
@@ -588,9 +696,27 @@ pub async fn data_ipc_loop(
             }
             Ok(msg) => match assembler.push(&msg) {
                 Ok(Some(relay)) => {
-                    let permit = permits.clone().acquire_owned().await;
-                    let Ok(permit) = permit else {
-                        return ExitCode::from(EXIT_CODE_RESPAWN as u8);
+                    // The loop never waits for a slot: it also carries the
+                    // tunnels and every other relay. Past the cap a relay is
+                    // answered busy at once (the semaphore is never closed).
+                    let Ok(permit) = permits.clone().try_acquire_owned() else {
+                        warn!(
+                            relay_id = relay.relay_id,
+                            "MCP relay refused: every slot busy"
+                        );
+                        let busy = crate::relay_busy::body(
+                            serde_json::Value::Null,
+                            crate::relay_busy::RELAY_BUSY_SENTENCE,
+                        );
+                        send_response(
+                            &tx,
+                            relay.relay_id,
+                            crate::relay_busy::RELAY_BUSY_STATUS,
+                            "application/json".into(),
+                            None,
+                            busy.to_string().as_bytes(),
+                        );
+                        continue;
                     };
                     let router = router.clone();
                     let tx = tx.clone();
@@ -608,23 +734,20 @@ pub async fn data_ipc_loop(
                     });
                 }
             },
-            Err(e) if would_block(&e) => {
-                tokio::time::sleep(std::time::Duration::from_millis(2)).await;
-            }
-            Err(_) => {
-                info!("MCP data pipe closed, requesting respawn");
-                drop(tx);
-                let _ = writer_task.await;
-                return ExitCode::from(EXIT_CODE_RESPAWN as u8);
-            }
+            // Nothing to read yet: a pipe that is lost has ended the loop above.
+            Err(_) => tokio::time::sleep(std::time::Duration::from_millis(2)).await,
         }
     }
 }
 
+/// Longest answer sent to web: the longest a server may give, and what
+/// Vauban adds to it.
+const MAX_ANSWER_BYTES: usize = 2 * crate::upstream_http::MAX_UPSTREAM_BODY_BYTES;
+
 async fn serve_one(
     router: axum::Router,
     relay: AssembledRelay,
-    tx: mpsc::UnboundedSender<Message>,
+    tx: PipeTx,
     relay_timeout: std::time::Duration,
 ) {
     let relay_id = relay.relay_id;
@@ -661,25 +784,47 @@ async fn serve_one(
         .get("mcp-session-id")
         .and_then(|v| v.to_str().ok())
         .map(str::to_string);
-    let body = axum::body::to_bytes(
-        response.into_body(),
-        crate::upstream_http::MAX_UPSTREAM_BODY_BYTES,
-    )
-    .await
-    .unwrap_or_default();
+    // An answer too long to pass is said to be: an empty one would read as
+    // an answer.
+    let Ok(body) = axum::body::to_bytes(response.into_body(), MAX_ANSWER_BYTES).await else {
+        let _ = tx.send(Message::McpRelayAbort {
+            relay_id,
+            reason: "oversize".into(),
+        });
+        return;
+    };
     let http_status = if status == StatusCode::OK {
         200
     } else {
         status.as_u16()
     };
+    send_response(
+        &tx,
+        relay_id,
+        http_status,
+        content_type,
+        mcp_session_id,
+        &body,
+    );
+}
+
+/// Send one relay's answer to web: its head, then its body in chunks.
+fn send_response(
+    tx: &PipeTx,
+    relay_id: u64,
+    status: u16,
+    content_type: String,
+    mcp_session_id: Option<String>,
+    body: &[u8],
+) {
     let _ = tx.send(Message::McpRelayResponse {
         relay_id,
-        status: http_status,
+        status,
         content_type,
         mcp_session_id,
         body_len: body.len() as u32,
     });
-    let chunks = chunk_bytes(&body);
+    let chunks = chunk_bytes(body);
     let last_index = chunks.len().saturating_sub(1);
     for (seq, data) in chunks.into_iter().enumerate() {
         let _ = tx.send(Message::McpRelayBody {
@@ -696,6 +841,140 @@ mod tests {
     use super::*;
     use shared::messages::SensitiveString;
 
+    fn tunnel_bytes(m: &Outgoing) -> usize {
+        match &m.0 {
+            Message::McpTunnelData { data, .. } => data.len(),
+            _ => 0,
+        }
+    }
+
+    /// A tunnel queues at most its credit toward web; the next chunk
+    /// waits until the writer has written one.
+    #[tokio::test]
+    async fn a_tunnel_waits_for_its_credit() {
+        let (raw, mut rx) = mpsc::unbounded_channel::<Outgoing>();
+        let (out_tx, out_rx) = mpsc::channel(8);
+        tokio::spawn(forward_tunnel_bytes(7, out_rx, PipeTx(raw), 2048));
+        for _ in 0..3 {
+            out_tx.send(vec![0u8; 1024]).await.unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let first = rx.try_recv().expect("first chunk");
+        let second = rx.try_recv().expect("second chunk");
+        assert!(rx.try_recv().is_err(), "the third waits for credit");
+        drop(first);
+        let third = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+            .await
+            .expect("credit returned")
+            .unwrap();
+        assert_eq!(tunnel_bytes(&third), 1024);
+        assert!(matches!(
+            third.0,
+            Message::McpTunnelData { tunnel_id: 7, .. }
+        ));
+        drop(second);
+        drop(out_tx);
+    }
+
+    /// A tunnel whose pipe writer is gone stops forwarding instead of
+    /// queuing its bytes for nobody.
+    #[tokio::test]
+    async fn a_tunnel_stops_when_the_writer_is_gone() {
+        let (raw, rx) = mpsc::unbounded_channel::<Outgoing>();
+        drop(rx);
+        let (out_tx, out_rx) = mpsc::channel(8);
+        let task = tokio::spawn(forward_tunnel_bytes(7, out_rx, PipeTx(raw), 2048));
+        out_tx.send(vec![0u8; 16]).await.unwrap();
+        let ended = tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .expect("the forwarder ends")
+            .unwrap();
+        assert_eq!(ended, None);
+    }
+
+    /// Battle: 200 tunnels push while web reads nothing; the leaf holds at
+    /// most their credit, and they flow again once the writer writes.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn battle_two_hundred_tunnels_web_does_not_read() {
+        const CREDIT: usize = 4096;
+        let (raw, mut rx) = mpsc::unbounded_channel::<Outgoing>();
+        for id in 0..200u64 {
+            let (out_tx, out_rx) = mpsc::channel(4);
+            tokio::spawn(forward_tunnel_bytes(
+                id,
+                out_rx,
+                PipeTx(raw.clone()),
+                CREDIT,
+            ));
+            tokio::spawn(async move {
+                for _ in 0..64 {
+                    if out_tx.send(vec![1u8; 1024]).await.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+        drop(raw);
+        let mut held = Vec::new();
+        crate::test_support::wait_until("every tunnel fills its credit", || {
+            while let Ok(m) = rx.try_recv() {
+                held.push(m);
+            }
+            held.iter().map(tunnel_bytes).sum::<usize>() >= 200 * CREDIT
+        })
+        .await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        while let Ok(m) = rx.try_recv() {
+            held.push(m);
+        }
+        let queued: usize = held.iter().map(tunnel_bytes).sum();
+        assert_eq!(
+            queued,
+            200 * CREDIT,
+            "each tunnel filled its credit, no more"
+        );
+        drop(held);
+        let more = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("written chunks return credit");
+        assert!(more.is_some());
+    }
+
+    /// A tunnel lives no longer than a visit: the visit TTL the supervisor
+    /// emits, else eight hours.
+    #[test]
+    fn a_tunnel_max_life_follows_the_visit_ttl() {
+        let only_ttl =
+            DataLoopConfig::from_env(|k| (k == "SESSION_TTL_SECONDS").then(|| "3600".to_string()));
+        assert_eq!(only_ttl.tunnel.max_life, Duration::from_secs(3600));
+        let zero = DataLoopConfig::from_env(|k| (k == "SESSION_TTL_SECONDS").then(|| "0".into()));
+        assert_eq!(zero.tunnel.max_life, Duration::from_secs(28_800));
+        let none = DataLoopConfig::from_env(|_| None);
+        assert_eq!(none.tunnel.max_life, Duration::from_secs(28_800));
+        assert_eq!(none.tunnel.header_read, Duration::from_secs(10));
+        assert_eq!(none.tunnel.body_read, Duration::from_secs(10));
+    }
+
+    /// One IPv6 host owns a whole /64: its addresses share the leaf's
+    /// per-address cap; IPv4 and mapped IPv4 count as one address.
+    #[test]
+    fn ipv6_addresses_of_one_slash_64_share_the_leaf_cap() {
+        let mut table = TunnelTable::new(16, 2);
+        table.insert(1, byte_queue::channel(1).0, "2001:db8:1:2::1".into());
+        table.insert(2, byte_queue::channel(1).0, "2001:db8:1:2::ffff".into());
+        assert_eq!(
+            table.admit("2001:db8:1:2:abcd::9"),
+            Err("max_tunnels_per_ip")
+        );
+        assert_eq!(table.admit("2001:db8:1:3::1"), Ok(()));
+        table.insert(3, byte_queue::channel(1).0, "203.0.113.4".into());
+        table.insert(4, byte_queue::channel(1).0, "::ffff:203.0.113.4".into());
+        assert_eq!(table.admit("203.0.113.4"), Err("max_tunnels_per_ip"));
+        assert!(table.remove(1));
+        assert_eq!(table.admit("2001:db8:1:2::42"), Ok(()));
+        assert!(table.consistent());
+    }
+
     fn small_config() -> DataLoopConfig {
         DataLoopConfig {
             max_inflight: 4,
@@ -703,6 +982,7 @@ mod tests {
             max_tunnels_per_ip: 4,
             relay_timeout: Duration::from_secs(1),
             tunnel: TunnelTimeouts::default(),
+            tunnel_inbound_bytes: crate::tunnel::TUNNEL_INBOUND_BYTES,
         }
     }
 
@@ -754,7 +1034,10 @@ mod tests {
         .into_iter()
         .collect();
         let cfg = DataLoopConfig::from_env(|k| env.get(k).map(|v| v.to_string()));
-        assert_eq!(cfg.max_inflight, 7);
+        assert_eq!(cfg.max_inflight, 14, "twice web's cap");
+        assert_eq!(DataLoopConfig::default().max_inflight, 128);
+        assert_eq!(leaf_relay_capacity(1), 2);
+        assert_eq!(leaf_relay_capacity(usize::MAX), usize::MAX);
         assert_eq!(cfg.max_tunnels, 9);
         assert_eq!(cfg.max_tunnels_per_ip, 3);
         assert_eq!(cfg.relay_timeout, Duration::from_secs(41));
@@ -770,14 +1053,14 @@ mod tests {
     #[test]
     fn full_queue_closes_the_tunnel_with_backpressure() {
         let mut table = TunnelTable::new(4, 4);
-        let (tx, mut rx) = mpsc::channel(1);
+        let (tx, mut rx) = byte_queue::channel(1);
         table.insert(1, tx, "a".into());
         assert_eq!(table.deliver(1, b"one".to_vec()), None);
         assert_eq!(table.deliver(1, b"two".to_vec()), Some("backpressure"));
         assert!((table.len() == 0));
         assert_eq!(rx.try_recv().expect("first"), b"one");
         assert!(
-            rx.try_recv().is_err(),
+            rx.try_recv().is_none(),
             "the second chunk was not half-delivered"
         );
     }
@@ -785,7 +1068,7 @@ mod tests {
     #[test]
     fn ended_tunnel_reports_closed_on_delivery() {
         let mut table = TunnelTable::new(4, 4);
-        let (tx, rx) = mpsc::channel(4);
+        let (tx, rx) = byte_queue::channel(1024);
         table.insert(1, tx, "a".into());
         drop(rx);
         assert_eq!(table.deliver(1, b"x".to_vec()), Some("closed"));
@@ -796,11 +1079,11 @@ mod tests {
     fn admit_enforces_total_and_per_ip_caps() {
         let mut table = TunnelTable::new(3, 2);
         for (id, ip) in [(1, "a"), (2, "a")] {
-            table.insert(id, mpsc::channel(1).0, ip.into());
+            table.insert(id, byte_queue::channel(1).0, ip.into());
         }
         assert_eq!(table.admit("a"), Err("max_tunnels_per_ip"));
         assert_eq!(table.admit("b"), Ok(()));
-        table.insert(3, mpsc::channel(1).0, "b".into());
+        table.insert(3, byte_queue::channel(1).0, "b".into());
         assert_eq!(table.admit("c"), Err("max_tunnels"));
         assert!(table.remove(1));
         assert_eq!(table.admit("a"), Ok(()));
@@ -809,10 +1092,10 @@ mod tests {
     #[test]
     fn per_ip_counter_follows_insert_remove_and_backpressure() {
         let mut table = TunnelTable::new(8, 8);
-        let (tx, _rx) = mpsc::channel(1);
+        let (tx, _rx) = byte_queue::channel(1);
         table.insert(1, tx, "a".into());
-        table.insert(2, mpsc::channel(1).0, "a".into());
-        table.insert(3, mpsc::channel(1).0, "b".into());
+        table.insert(2, byte_queue::channel(1).0, "a".into());
+        table.insert(3, byte_queue::channel(1).0, "b".into());
         assert_eq!((table.per_ip("a"), table.per_ip("b")), (2, 1));
         assert!(table.remove(2));
         assert!(!table.remove(2), "a second remove must not decrement again");
@@ -827,8 +1110,8 @@ mod tests {
     #[test]
     fn reinserting_an_id_does_not_leak_the_old_ip() {
         let mut table = TunnelTable::new(8, 8);
-        table.insert(1, mpsc::channel(1).0, "a".into());
-        table.insert(1, mpsc::channel(1).0, "b".into());
+        table.insert(1, byte_queue::channel(1).0, "a".into());
+        table.insert(1, byte_queue::channel(1).0, "b".into());
         assert_eq!((table.per_ip("a"), table.per_ip("b")), (0, 1));
         assert!(table.consistent());
     }
@@ -883,10 +1166,10 @@ mod tests {
         let prod = src.split("mod tests").next().unwrap_or(src);
         assert!(prod.contains("write_or_drop(&writer, &msg, &writer_closed)"));
         assert!(!prod.contains("is_err() {\n                break;"));
-        assert!(prod.contains("TrySendError::Full"));
+        assert!(prod.contains("SendRefused::Full"));
         assert!(!prod.contains("let _ = inbound.try_send"));
-        let web = include_str!("../../vauban-web/src/ipc/proxy_mcp_data.rs");
-        assert!(web.contains("write_or_drop(&writer, &msg"));
+        let web = include_str!("../../vauban-web/src/ipc/mcp_pipe_writer.rs");
+        assert!(web.contains("write_or_drop(channel, msg"));
         assert!(!web.contains("writer.send(&msg).is_err()"));
         let tunnel = include_str!("tunnel.rs");
         assert!(tunnel.contains("tokio::time::timeout(timeouts.handshake, acceptor.accept("));
@@ -940,104 +1223,106 @@ mod tests {
     }
 
     proptest::proptest! {
-        #[test]
-        fn tunnel_table_size_equals_live_tunnels(ops in proptest::collection::vec(op(), 0..80)) {
-            let mut table = TunnelTable::new(8, 3);
-            let mut live: HashMap<u64, (mpsc::Receiver<Vec<u8>>, u8)> = HashMap::new();
-            // Leaf task ended, web not told yet: the slot is still held.
-            let mut ended: HashMap<u64, u8> = HashMap::new();
-            for op in ops {
-                match op {
-                    Op::Open(id, ip) => {
-                        let id = u64::from(id);
-                        if table.slots.contains_key(&id) {
-                            continue;
-                        }
-                        let ip_s = format!("ip{ip}");
-                        let same = live.values().filter(|(_, i)| *i == ip).count()
-                            + ended.values().filter(|i| **i == ip).count();
-                        let expect_ok = live.len() + ended.len() < 8 && same < 3;
-                        proptest::prop_assert_eq!(table.admit(&ip_s).is_ok(), expect_ok);
-                        if expect_ok {
-                            let (tx, rx) = mpsc::channel(TUNNEL_QUEUE_FOR_TEST);
-                            table.insert(id, tx, ip_s);
-                            live.insert(id, (rx, ip));
-                        }
-                    }
-                    Op::WebClose(id) => {
-                        let id = u64::from(id);
-                        let held = live.remove(&id).is_some() | ended.remove(&id).is_some();
-                        proptest::prop_assert_eq!(table.remove(id), held);
-                    }
-                    Op::LeafEnd(id) => {
-                        let id = u64::from(id);
-                        if let Some((_, ip)) = live.remove(&id) {
-                            ended.insert(id, ip);
-                        }
-                    }
-                    Op::Deliver(id) => {
-                        let id = u64::from(id);
-                        let got = table.deliver(id, vec![1]);
-                        if ended.remove(&id).is_some() {
-                            proptest::prop_assert_eq!(got, Some("closed"));
-                        } else if let Some((rx, _)) = live.get_mut(&id) {
-                            proptest::prop_assert_eq!(got, None);
-                            proptest::prop_assert!(rx.try_recv().is_ok());
-                        } else {
-                            proptest::prop_assert_eq!(got, None);
-                        }
-                    }
-                    Op::Flood(id) => {
-                        let id = u64::from(id);
-                        if live.contains_key(&id) {
-                            let mut reason = None;
-                            for _ in 0..=TUNNEL_QUEUE_FOR_TEST {
-                                reason = table.deliver(id, vec![2]);
-                                if reason.is_some() {
-                                    break;
-                                }
-                            }
-                            proptest::prop_assert_eq!(reason, Some("backpressure"));
-                            live.remove(&id);
-                        }
-                    }
-                }
-                proptest::prop_assert_eq!(table.len(), live.len() + ended.len());
-                proptest::prop_assert!(table.consistent());
-                for ip in 0u8..3 {
-                    let held = live.values().filter(|(_, i)| *i == ip).count()
-                        + ended.values().filter(|i| **i == ip).count();
-                    proptest::prop_assert_eq!(table.per_ip(&format!("ip{ip}")), held);
-                }
-                proptest::prop_assert_eq!(table.per_ip.values().sum::<usize>(), table.len());
-            }
-        }
+           #[test]
+           fn tunnel_table_size_equals_live_tunnels(ops in proptest::collection::vec(op(), 0..80)) {
+               let mut table = TunnelTable::new(8, 3);
+               let mut live: HashMap<u64, (byte_queue::Receiver, u8)> = HashMap::new();
+               // Leaf task ended, web not told yet: the slot is still held.
+               let mut ended: HashMap<u64, u8> = HashMap::new();
+               for op in ops {
+                   match op {
+                       Op::Open(id, ip) => {
+                           let id = u64::from(id);
+                           if table.slots.contains_key(&id) {
+                               continue;
+                           }
+                           let ip_s = format!("ip{ip}");
+                           let same = live.values().filter(|(_, i)| *i == ip).count()
+                               + ended.values().filter(|i| **i == ip).count();
+                           let expect_ok = live.len() + ended.len() < 8 && same < 3;
+                           proptest::prop_assert_eq!(table.admit(&ip_s).is_ok(), expect_ok);
+                           if expect_ok {
+                               let (tx, rx) = byte_queue::channel(
+    TUNNEL_QUEUE_FOR_TEST * (1 + byte_queue::FRAME_COST));
+                               table.insert(id, tx, ip_s);
+                               live.insert(id, (rx, ip));
+                           }
+                       }
+                       Op::WebClose(id) => {
+                           let id = u64::from(id);
+                           let held = live.remove(&id).is_some() | ended.remove(&id).is_some();
+                           proptest::prop_assert_eq!(table.remove(id), held);
+                       }
+                       Op::LeafEnd(id) => {
+                           let id = u64::from(id);
+                           if let Some((_, ip)) = live.remove(&id) {
+                               ended.insert(id, ip);
+                           }
+                       }
+                       Op::Deliver(id) => {
+                           let id = u64::from(id);
+                           let got = table.deliver(id, vec![1]);
+                           if ended.remove(&id).is_some() {
+                               proptest::prop_assert_eq!(got, Some("closed"));
+                           } else if let Some((rx, _)) = live.get_mut(&id) {
+                               proptest::prop_assert_eq!(got, None);
+                               proptest::prop_assert!(rx.try_recv().is_some());
+                           } else {
+                               proptest::prop_assert_eq!(got, None);
+                           }
+                       }
+                       Op::Flood(id) => {
+                           let id = u64::from(id);
+                           if live.contains_key(&id) {
+                               let mut reason = None;
+                               for _ in 0..=TUNNEL_QUEUE_FOR_TEST {
+                                   reason = table.deliver(id, vec![2]);
+                                   if reason.is_some() {
+                                       break;
+                                   }
+                               }
+                               proptest::prop_assert_eq!(reason, Some("backpressure"));
+                               live.remove(&id);
+                           }
+                       }
+                   }
+                   proptest::prop_assert_eq!(table.len(), live.len() + ended.len());
+                   proptest::prop_assert!(table.consistent());
+                   for ip in 0u8..3 {
+                       let held = live.values().filter(|(_, i)| *i == ip).count()
+                           + ended.values().filter(|i| **i == ip).count();
+                       proptest::prop_assert_eq!(table.per_ip(&format!("ip{ip}")), held);
+                   }
+                   proptest::prop_assert_eq!(table.per_ip.values().sum::<usize>(), table.len());
+               }
+           }
 
-        #[test]
-        fn burst_delivers_in_order_or_closes(burst in 0usize..80) {
-            let mut table = TunnelTable::new(1, 1);
-            let (tx, mut rx) = mpsc::channel(crate::tunnel::TUNNEL_INBOUND_QUEUE);
-            table.insert(1, tx, "a".into());
-            let mut closed_at = None;
-            for i in 0..burst {
-                if let Some(reason) = table.deliver(1, (i as u32).to_le_bytes().to_vec()) {
-                    proptest::prop_assert_eq!(reason, "backpressure");
-                    closed_at = Some(i);
-                    break;
-                }
-            }
-            let delivered = closed_at.unwrap_or(burst);
-            for i in 0..delivered {
-                let got = rx.try_recv().expect("queued chunk");
-                proptest::prop_assert_eq!(got, (i as u32).to_le_bytes().to_vec());
-            }
-            proptest::prop_assert_eq!(
-                closed_at.is_some(),
-                burst > crate::tunnel::TUNNEL_INBOUND_QUEUE
-            );
-            proptest::prop_assert_eq!(table.len() == 0, closed_at.is_some());
-        }
-    }
+           #[test]
+           fn burst_delivers_in_order_or_closes(burst in 0usize..80) {
+               let mut table = TunnelTable::new(1, 1);
+               const FITS: usize = 32;
+               let (tx, mut rx) = byte_queue::channel(FITS * (4 + byte_queue::FRAME_COST));
+               table.insert(1, tx, "a".into());
+               let mut closed_at = None;
+               for i in 0..burst {
+                   if let Some(reason) = table.deliver(1, (i as u32).to_le_bytes().to_vec()) {
+                       proptest::prop_assert_eq!(reason, "backpressure");
+                       closed_at = Some(i);
+                       break;
+                   }
+               }
+               let delivered = closed_at.unwrap_or(burst);
+               for i in 0..delivered {
+                   let got = rx.try_recv().expect("queued chunk");
+                   proptest::prop_assert_eq!(got, (i as u32).to_le_bytes().to_vec());
+               }
+               proptest::prop_assert_eq!(
+                   closed_at.is_some(),
+                   burst > FITS
+               );
+               proptest::prop_assert_eq!(table.len() == 0, closed_at.is_some());
+           }
+       }
 
     const TUNNEL_QUEUE_FOR_TEST: usize = 4;
 
@@ -1107,15 +1392,83 @@ mod tests {
         );
     }
 
+    /// An open tunnel, and a web that reads nothing any more: the end of the
+    /// loop waits for neither. The tunnels' ends of the queue go first, and
+    /// the wait for the last write is bounded.
+    #[tokio::test]
+    async fn e2e_an_open_tunnel_does_not_hold_the_end_of_the_data_loop() {
+        install_test_identity();
+        for reads in [true, false] {
+            let (leaf, peer) = IpcChannel::pair().expect("pair");
+            let (stop, rx) = tokio::sync::broadcast::channel(1);
+            let answer = "x".repeat(300 * 1024);
+            let router = axum::Router::new().fallback(move || {
+                let answer = answer.clone();
+                async move { answer }
+            });
+            let task = tokio::spawn(data_ipc_loop(leaf, router, small_config(), rx));
+            for id in 1..=3 {
+                peer.send(&open(id, "198.51.100.13")).expect("open");
+            }
+            if !reads {
+                // An answer larger than the pipe: its write waits for web.
+                peer.send(&Message::McpRelayRequest {
+                    relay_id: 1,
+                    client_ip: "198.51.100.13".into(),
+                    authorization: shared::messages::SensitiveString::new("x".into()),
+                    content_type: "application/json".into(),
+                    accept: String::new(),
+                    mcp_session_id: None,
+                    mcp_protocol_version: None,
+                    body_len: 0,
+                })
+                .expect("relay");
+            }
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            stop.send(()).expect("stop");
+            let begun = std::time::Instant::now();
+            let code = tokio::time::timeout(Duration::from_secs(5), task)
+                .await
+                .expect("the end of the loop waits for a tunnel")
+                .expect("task");
+            assert_eq!(code, ExitCode::SUCCESS);
+            let limit = if reads {
+                LAST_WRITES / 2
+            } else {
+                LAST_WRITES * 2
+            };
+            assert!(begun.elapsed() < limit, "{reads}: {:?}", begun.elapsed());
+        }
+    }
+
+    /// Web is gone: the loop ends to be started again, even with a tunnel
+    /// open, and does not go on without the pipe.
+    #[tokio::test]
+    async fn a_closed_data_pipe_ends_the_proxy_with_its_tunnels() {
+        install_test_identity();
+        let (leaf, peer) = IpcChannel::pair().expect("pair");
+        let (_stop, rx) = tokio::sync::broadcast::channel(1);
+        peer.send(&open(1, "198.51.100.13")).expect("open");
+        let task = tokio::spawn(data_ipc_loop(leaf, axum::Router::new(), small_config(), rx));
+        tokio::task::yield_now().await;
+        drop(peer);
+        let code = tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("the loop ends")
+            .expect("task");
+        assert_eq!(code, ExitCode::from(EXIT_CODE_RESPAWN as u8));
+    }
+
     /// A reader that never drains: the frames are queued before the loop
     /// starts, so on this single-threaded runtime the serve task cannot
-    /// run until the whole burst is delivered. Frame 33 overflows.
+    /// run until the whole burst is delivered. The last frame overflows.
     #[tokio::test]
     async fn e2e_stalled_reader_closes_with_backpressure_exactly_once() {
         install_test_identity();
         let (leaf, peer) = IpcChannel::pair().expect("pair");
         peer.send(&open(7, "198.51.100.12")).expect("open");
-        for _ in 0..=crate::tunnel::TUNNEL_INBOUND_QUEUE {
+        const FITS: usize = 32;
+        for _ in 0..=FITS {
             peer.send(&Message::McpTunnelData {
                 tunnel_id: 7,
                 data: vec![0x16; 64],
@@ -1125,6 +1478,7 @@ mod tests {
         let (_tx, rx) = tokio::sync::broadcast::channel(1);
         let config = DataLoopConfig {
             max_tunnels_per_ip: 1,
+            tunnel_inbound_bytes: FITS * (64 + byte_queue::FRAME_COST),
             ..small_config()
         };
         tokio::spawn(data_ipc_loop(leaf, axum::Router::new(), config, rx));
@@ -1143,6 +1497,197 @@ mod tests {
             !after.iter().any(|(_, r)| r.starts_with("max_tunnels")),
             "the slot came back: {after:?}"
         );
+    }
+
+    /// The far end of a tunnel as web relays it: its bytes to the client,
+    /// then the reason of its close.
+    async fn relay_as_web(
+        peer: Arc<IpcChannel>,
+        id: u64,
+        io: tokio::io::DuplexStream,
+    ) -> (usize, String) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (mut from_client, mut to_client) = tokio::io::split(io);
+        let up = Arc::clone(&peer);
+        let upward = tokio::spawn(async move {
+            let mut buf = vec![0u8; 16 * 1024];
+            while let Ok(n) = from_client.read(&mut buf).await {
+                if n == 0 {
+                    return;
+                }
+                let msg = Message::McpTunnelData {
+                    tunnel_id: id,
+                    data: buf[..n].to_vec(),
+                };
+                let up = Arc::clone(&up);
+                let _ = tokio::task::spawn_blocking(move || up.send(&msg)).await;
+            }
+        });
+        let mut bytes = 0;
+        loop {
+            match peer.try_recv() {
+                Ok(Message::McpTunnelData { data, .. }) => {
+                    bytes += data.len();
+                    let _ = to_client.write_all(&data).await;
+                }
+                Ok(Message::McpTunnelClose { reason, .. }) => {
+                    let _ = to_client.shutdown().await;
+                    upward.abort();
+                    return (bytes, reason);
+                }
+                Ok(_) => {}
+                Err(e) if would_block(&e) => tokio::time::sleep(Duration::from_millis(1)).await,
+                Err(e) => return (bytes, e.to_string()),
+            }
+        }
+    }
+
+    /// Accepts whatever identity the test process installed.
+    #[derive(Debug)]
+    struct AnyIdentity;
+    impl tokio_rustls::rustls::client::danger::ServerCertVerifier for AnyIdentity {
+        fn verify_server_cert(
+            &self,
+            _: &tokio_rustls::rustls::pki_types::CertificateDer<'_>,
+            _: &[tokio_rustls::rustls::pki_types::CertificateDer<'_>],
+            _: &tokio_rustls::rustls::pki_types::ServerName<'_>,
+            _: &[u8],
+            _: tokio_rustls::rustls::pki_types::UnixTime,
+        ) -> Result<
+            tokio_rustls::rustls::client::danger::ServerCertVerified,
+            tokio_rustls::rustls::Error,
+        > {
+            Ok(tokio_rustls::rustls::client::danger::ServerCertVerified::assertion())
+        }
+        fn verify_tls12_signature(
+            &self,
+            _: &[u8],
+            _: &tokio_rustls::rustls::pki_types::CertificateDer<'_>,
+            _: &tokio_rustls::rustls::DigitallySignedStruct,
+        ) -> Result<
+            tokio_rustls::rustls::client::danger::HandshakeSignatureValid,
+            tokio_rustls::rustls::Error,
+        > {
+            Ok(tokio_rustls::rustls::client::danger::HandshakeSignatureValid::assertion())
+        }
+        fn verify_tls13_signature(
+            &self,
+            _: &[u8],
+            _: &tokio_rustls::rustls::pki_types::CertificateDer<'_>,
+            _: &tokio_rustls::rustls::DigitallySignedStruct,
+        ) -> Result<
+            tokio_rustls::rustls::client::danger::HandshakeSignatureValid,
+            tokio_rustls::rustls::Error,
+        > {
+            Ok(tokio_rustls::rustls::client::danger::HandshakeSignatureValid::assertion())
+        }
+        fn supported_verify_schemes(&self) -> Vec<tokio_rustls::rustls::SignatureScheme> {
+            tokio_rustls::rustls::crypto::aws_lc_rs::default_provider()
+                .signature_verification_algorithms
+                .supported_schemes()
+        }
+    }
+
+    /// The longest request and the longest answer cross the whole tunnel,
+    /// and the tunnel is said closed after its last byte.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn e2e_a_request_and_an_answer_of_one_mebibyte_cross_the_tunnel() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        const MIB: usize = crate::upstream_http::MAX_UPSTREAM_BODY_BYTES;
+        install_test_identity();
+        let (leaf, peer) = IpcChannel::pair().expect("pair");
+        let (_tx, rx) = tokio::sync::broadcast::channel(1);
+        let router = axum::Router::new()
+            .route(
+                "/mcp",
+                axum::routing::post(|body: axum::body::Bytes| async move {
+                    assert_eq!(body.len(), MIB);
+                    body
+                }),
+            )
+            .layer(axum::extract::DefaultBodyLimit::max(MIB));
+        tokio::spawn(data_ipc_loop(leaf, router, small_config(), rx));
+        let peer = Arc::new(peer);
+        peer.send(&open(5, "198.51.100.13")).expect("open");
+        let (client, web) = tokio::io::duplex(1 << 16);
+        let relay = tokio::spawn(relay_as_web(peer, 5, web));
+        let config = tokio_rustls::rustls::ClientConfig::builder_with_provider(Arc::new(
+            tokio_rustls::rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(AnyIdentity))
+        .with_no_client_auth();
+        let mut tls = tokio_rustls::TlsConnector::from(Arc::new(config))
+            .connect("vauban-proxy-mcp.internal".try_into().unwrap(), client)
+            .await
+            .expect("handshake");
+        let head = format!(
+            "POST /mcp HTTP/1.1\r\nhost: x\r\nconnection: close\r\ncontent-length: {MIB}\r\n\r\n"
+        );
+        tls.write_all(head.as_bytes()).await.unwrap();
+        tls.write_all(&vec![b'q'; MIB]).await.unwrap();
+        tls.flush().await.unwrap();
+        let mut got = Vec::new();
+        tokio::time::timeout(Duration::from_secs(20), tls.read_to_end(&mut got))
+            .await
+            .expect("answered")
+            .expect("not cut");
+        assert!(
+            got.starts_with(b"HTTP/1.1 200"),
+            "{}",
+            String::from_utf8_lossy(&got[..got.len().min(200)])
+        );
+        assert!(got.len() > MIB && got.ends_with(b"qqqq"), "{}", got.len());
+        let (sent, reason) = relay.await.unwrap();
+        assert!(sent > MIB);
+        assert_eq!(reason, crate::tunnel::TUNNEL_CLOSED_DONE);
+    }
+
+    /// An answer over what a relay carries is refused as such.
+    #[tokio::test]
+    async fn limit_an_answer_too_long_for_the_relay_is_an_abort() {
+        let (raw, mut rx) = mpsc::unbounded_channel::<Outgoing>();
+        let router = |bytes: usize| {
+            axum::Router::new().route(
+                "/mcp",
+                axum::routing::post(move || async move { vec![b'a'; bytes] }),
+            )
+        };
+        let relay = |relay_id| AssembledRelay {
+            relay_id,
+            client_ip: "203.0.113.4".into(),
+            authorization: "Bearer vbw_x".into(),
+            content_type: "application/json".into(),
+            accept: "application/json".into(),
+            mcp_session_id: None,
+            mcp_protocol_version: None,
+            body: b"{}".to_vec(),
+        };
+        let wait = Duration::from_secs(5);
+        serve_one(
+            router(MAX_ANSWER_BYTES + 1),
+            relay(1),
+            PipeTx(raw.clone()),
+            wait,
+        )
+        .await;
+        let (msg, _) = rx.try_recv().unwrap();
+        assert!(
+            matches!(&msg, Message::McpRelayAbort { relay_id: 1, reason } if reason == "oversize"),
+            "{msg:?}"
+        );
+        serve_one(router(MAX_ANSWER_BYTES), relay(2), PipeTx(raw), wait).await;
+        let mut bytes = 0;
+        while let Ok((msg, _)) = rx.try_recv() {
+            match msg {
+                Message::McpRelayResponse { status, .. } => assert_eq!(status, 200),
+                Message::McpRelayBody { data, .. } => bytes += data.len(),
+                other => panic!("{other:?}"),
+            }
+        }
+        assert_eq!(bytes, MAX_ANSWER_BYTES);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1196,6 +1741,291 @@ mod tests {
         }
         let extra = closes(&peer, 1, Duration::from_millis(300)).await;
         assert!(extra.is_empty(), "no duplicate close: {extra:?}");
+    }
+
+    /// The direct relay through the real loop, on the one ordered queue
+    /// the tunnels share: a request and its body in, the router's answer
+    /// out in order; a router slower than the relay timeout is aborted.
+    #[tokio::test]
+    async fn a_relayed_request_is_answered_through_the_loop() {
+        let router = axum::Router::new().route(
+            "/mcp",
+            axum::routing::post(|body: axum::body::Bytes| async move {
+                if body.as_ref() == b"slow" {
+                    tokio::time::sleep(Duration::from_secs(3)).await;
+                }
+                ([("mcp-session-id", "sess-1")], body)
+            }),
+        );
+        let (leaf, peer) = IpcChannel::pair().expect("pair");
+        let (_tx, rx) = tokio::sync::broadcast::channel(1);
+        tokio::spawn(data_ipc_loop(leaf, router, small_config(), rx));
+        peer.send(&request(1, "Bearer vbw_relay", 5)).unwrap();
+        peer.send(&chunk(1, 0, true, b"hello")).unwrap();
+        peer.send(&request(2, "Bearer vbw_relay", 4)).unwrap();
+        peer.send(&chunk(2, 0, true, b"slow")).unwrap();
+        let mut got = Vec::new();
+        crate::test_support::wait_until("three answers", || {
+            while let Ok(m) = peer.try_recv() {
+                got.push(m);
+            }
+            got.len() >= 3
+        })
+        .await;
+        assert!(
+            matches!(&got[0], Message::McpRelayResponse { relay_id: 1, status: 200, mcp_session_id: Some(s), body_len: 5, .. } if s == "sess-1"),
+            "{got:?}"
+        );
+        assert!(
+            matches!(&got[1], Message::McpRelayBody { relay_id: 1, seq: 0, last: true, data } if data == b"hello"),
+            "{got:?}"
+        );
+        assert!(
+            matches!(&got[2], Message::McpRelayAbort { relay_id: 2, reason } if reason == "timeout"),
+            "{got:?}"
+        );
+    }
+
+    /// Battle (M3): every relay slot is held by a request that does not
+    /// end. The next relay is answered busy at once (the loop never waits
+    /// for a slot, it also carries the tunnels and every other relay), the
+    /// one after it too, and the held relays still end.
+    #[tokio::test]
+    async fn battle_full_relay_slots_answer_busy_without_stalling_the_loop() {
+        let (release_tx, release_rx) = tokio::sync::watch::channel(false);
+        let router = axum::Router::new().route(
+            "/mcp",
+            axum::routing::post(move |body: axum::body::Bytes| {
+                let mut release = release_rx.clone();
+                async move {
+                    let _ = release.wait_for(|r| *r).await;
+                    body
+                }
+            }),
+        );
+        let config = DataLoopConfig {
+            max_inflight: 2,
+            relay_timeout: Duration::from_secs(30),
+            ..small_config()
+        };
+        let (leaf, peer) = IpcChannel::pair().expect("pair");
+        let (_tx, rx) = tokio::sync::broadcast::channel(1);
+        tokio::spawn(data_ipc_loop(leaf, router, config, rx));
+        // The loop reads in order: the first two take both slots (their
+        // router waits) before the third is read.
+        for id in 1..=3u64 {
+            peer.send(&request(id, "Bearer vbw_relay", 1)).unwrap();
+            peer.send(&chunk(id, 0, true, b"x")).unwrap();
+        }
+        let mut got = Vec::new();
+        crate::test_support::wait_until("the busy answer", || {
+            while let Ok(m) = peer.try_recv() {
+                got.push(m);
+            }
+            got.len() >= 2
+        })
+        .await;
+        assert!(
+            matches!(
+                &got[0],
+                Message::McpRelayResponse {
+                    relay_id: 3,
+                    status: 503,
+                    ..
+                }
+            ),
+            "{got:?}"
+        );
+        let Message::McpRelayBody {
+            relay_id: 3, data, ..
+        } = &got[1]
+        else {
+            panic!("{got:?}");
+        };
+        let busy: serde_json::Value = serde_json::from_slice(data).unwrap();
+        assert_eq!(busy["id"], serde_json::Value::Null);
+        assert_eq!(busy["error"]["code"], crate::rpc_codes::RATE_LIMITED);
+        assert_eq!(busy["error"]["data"]["reason"], "relay_busy");
+        assert!(busy["error"]["data"]["message"].is_string(), "{busy}");
+        // The loop still reads while the slots stay held.
+        peer.send(&request(4, "Bearer vbw_relay", 1)).unwrap();
+        peer.send(&chunk(4, 0, true, b"x")).unwrap();
+        crate::test_support::wait_until("the next busy answer", || {
+            while let Ok(m) = peer.try_recv() {
+                got.push(m);
+            }
+            got.iter().any(|m| {
+                matches!(
+                    m,
+                    Message::McpRelayResponse {
+                        relay_id: 4,
+                        status: 503,
+                        ..
+                    }
+                )
+            })
+        })
+        .await;
+        release_tx.send(true).unwrap();
+        crate::test_support::wait_until("the held relays end", || {
+            while let Ok(m) = peer.try_recv() {
+                got.push(m);
+            }
+            [1, 2].iter().all(|id| {
+                got.iter().any(|m| {
+                    matches!(m, Message::McpRelayResponse { relay_id, status: 200, .. } if relay_id == id)
+                })
+            })
+        })
+        .await;
+    }
+
+    /// The leaf configured as the supervisor emits it for a web cap of
+    /// `web_cap` relays in flight.
+    fn leaf_for_web_cap(web_cap: usize) -> DataLoopConfig {
+        let cap = web_cap.to_string();
+        DataLoopConfig {
+            relay_timeout: Duration::from_secs(30),
+            ..DataLoopConfig::from_env(|k| {
+                (k == "VAUBAN_MCP_RELAY_MAX_INFLIGHT").then(|| cap.clone())
+            })
+        }
+    }
+
+    /// The status of each relay answered, by relay id.
+    fn statuses(got: &[Message]) -> HashMap<u64, u16> {
+        got.iter()
+            .filter_map(|m| match m {
+                Message::McpRelayResponse {
+                    relay_id, status, ..
+                } => Some((*relay_id, *status)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Battle (M3, leaf behind web): web keeps exactly its cap of relays
+    /// in flight, sending the next one the moment one is answered. Web
+    /// frees its slot once it reads the answer; the leaf frees its own
+    /// only when its task ends, a moment later. Over two thousand relays
+    /// the leaf never answers busy: only web answers `relay_busy` for its
+    /// caps.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn battle_web_at_its_cap_never_meets_a_busy_leaf() {
+        let router = axum::Router::new().route(
+            "/mcp",
+            axum::routing::post(|body: axum::body::Bytes| async move { body }),
+        );
+        let web_cap = 2;
+        let (leaf, peer) = IpcChannel::pair().expect("pair");
+        let (_tx, rx) = tokio::sync::broadcast::channel(1);
+        tokio::spawn(data_ipc_loop(leaf, router, leaf_for_web_cap(web_cap), rx));
+        let total = 2_000u64;
+        let mut next = 1u64;
+        let send = |id: u64| {
+            peer.send(&request(id, "Bearer vbw_steady", 1)).unwrap();
+            peer.send(&chunk(id, 0, true, b"x")).unwrap();
+        };
+        while next <= web_cap as u64 {
+            send(next);
+            next += 1;
+        }
+        let mut answered = 0u64;
+        let mut busy = Vec::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+        while answered < total {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "{answered} answered"
+            );
+            match peer.try_recv() {
+                Ok(Message::McpRelayResponse {
+                    relay_id, status, ..
+                }) => {
+                    if status != 200 {
+                        busy.push(relay_id);
+                    }
+                }
+                Ok(Message::McpRelayBody { last: true, .. }) => {
+                    answered += 1;
+                    if next <= total {
+                        send(next);
+                        next += 1;
+                    }
+                }
+                Ok(_) => {}
+                Err(e) if would_block(&e) => tokio::task::yield_now().await,
+                Err(e) => panic!("{e}"),
+            }
+        }
+        assert!(busy.is_empty(), "the leaf answered busy: {busy:?}");
+    }
+
+    /// Battle (M3, leaf behind web): web's clients gave up on as many
+    /// relays as web's cap, so web freed their slots while the leaf still
+    /// runs them; web then relays its cap of new requests. Every one is
+    /// served: the leaf holds more than web's cap, and answers busy only
+    /// past twice its cap, when web itself misbehaves.
+    #[tokio::test]
+    async fn battle_relays_web_gave_up_on_never_make_the_leaf_busy() {
+        let (release_tx, release_rx) = tokio::sync::watch::channel(false);
+        let router = axum::Router::new().route(
+            "/mcp",
+            axum::routing::post(move |body: axum::body::Bytes| {
+                let mut release = release_rx.clone();
+                async move {
+                    if body.as_ref() == b"h" {
+                        let _ = release.wait_for(|r| *r).await;
+                    }
+                    body
+                }
+            }),
+        );
+        let web_cap = 3u64;
+        let (leaf, peer) = IpcChannel::pair().expect("pair");
+        let (_tx, rx) = tokio::sync::broadcast::channel(1);
+        tokio::spawn(data_ipc_loop(
+            leaf,
+            router,
+            leaf_for_web_cap(web_cap as usize),
+            rx,
+        ));
+        // Abandoned by web: still held at the leaf.
+        for id in 1..=web_cap {
+            peer.send(&request(id, "Bearer vbw_gone", 1)).unwrap();
+            peer.send(&chunk(id, 0, true, b"h")).unwrap();
+        }
+        // Web's cap of fresh relays.
+        for id in web_cap + 1..=2 * web_cap {
+            peer.send(&request(id, "Bearer vbw_new", 1)).unwrap();
+            peer.send(&chunk(id, 0, true, b"f")).unwrap();
+        }
+        let mut got = Vec::new();
+        crate::test_support::wait_until("the fresh relays are answered", || {
+            while let Ok(m) = peer.try_recv() {
+                got.push(m);
+            }
+            let st = statuses(&got);
+            (web_cap + 1..=2 * web_cap).all(|id| st.contains_key(&id))
+        })
+        .await;
+        let st = statuses(&got);
+        for id in web_cap + 1..=2 * web_cap {
+            assert_eq!(st[&id], 200, "relay {id}: {got:?}");
+        }
+        // Past twice web's cap, web itself misbehaves: the leaf says so.
+        for id in 2 * web_cap + 1..=4 * web_cap + 1 {
+            peer.send(&request(id, "Bearer vbw_flood", 1)).unwrap();
+            peer.send(&chunk(id, 0, true, b"h")).unwrap();
+        }
+        crate::test_support::wait_until("the leaf's busy answer", || {
+            while let Ok(m) = peer.try_recv() {
+                got.push(m);
+            }
+            statuses(&got).values().any(|s| *s == 503)
+        })
+        .await;
+        release_tx.send(true).unwrap();
     }
 
     fn request(id: u64, auth: &str, body_len: u32) -> Message {

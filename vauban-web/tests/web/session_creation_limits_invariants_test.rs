@@ -52,13 +52,13 @@ fn mcp_hop1_enforces_limits_before_insert() {
         .find("pub async fn open_mcp_session")
         .expect("open_mcp_session");
     let body = &src[start..];
-    let end = body.find("\nfn hop1_metadata").expect("hop1_metadata");
+    let end = body.find("\n}\n").expect("end of open_mcp_session");
     let body = &body[..end];
     let enforce = body.find("enforce_session_creation").unwrap_or_else(|| {
         panic!("open_mcp_session: must call enforce_session_creation (VAU-012, INV-12-1)")
     });
     let insert = body
-        .find("diesel::insert_into(crate::schema::proxy_sessions::table)")
+        .find("insert_opening_visit(&state, &mut conn")
         .expect("open_mcp_session INSERT");
     assert!(
         enforce < insert,
@@ -82,7 +82,7 @@ fn mcp_connect_enforces_limits_before_insert() {
         panic!("connect_mcp: must call enforce_session_creation (VAU-012, INV-12-1)")
     });
     let insert = body
-        .find("diesel::insert_into(crate::schema::proxy_sessions::table)")
+        .find("insert_opening_visit(&state, &mut conn")
         .expect("connect_mcp INSERT");
     assert!(
         enforce < insert,

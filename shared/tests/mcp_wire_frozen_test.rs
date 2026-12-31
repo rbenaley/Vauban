@@ -62,9 +62,10 @@ fn mcp_messages() -> Vec<(&'static str, Message, u8, &'static str)> {
                 transport: "d".into(),
                 require_seal: true,
                 recording_open_unix: 5,
+                user_name: "n".into(),
             },
             40,
-            "280101017301610175016b0165070707070707070707070707070707070707070707070707070707070707070701010174027b7d020301780168fbbb01010170010109016a04010801640105",
+            "280101017301610175016b0165070707070707070707070707070707070707070707070707070707070707070701010174027b7d020301780168fbbb01010170010109016a04010801640105016e",
         ),
         (
             "McpSessionOpened",
@@ -149,9 +150,10 @@ fn mcp_messages() -> Vec<(&'static str, Message, u8, &'static str)> {
                 plan_story_json: "y".into(),
                 mandate_id: "m".into(),
                 sealed_digest: "d".into(),
+                arguments_view: "a".into(),
             },
             47,
-            "2f017301700174016201650175016b01630179016d0164",
+            "2f017301700174016201650175016b01630179016d01640161",
         ),
         (
             "McpSessionStateNotify",
@@ -309,6 +311,96 @@ fn mcp_messages() -> Vec<(&'static str, Message, u8, &'static str)> {
             121,
             "7901730161017401660167027b7d",
         ),
+        (
+            "McpSessionCards",
+            Message::McpSessionCards {
+                session_id: "s".into(),
+                part: 1,
+                parts: 2,
+                chunk: "{".into(),
+            },
+            148,
+            "9401730102017b",
+        ),
+        (
+            "McpToolDefinitionDriftAck",
+            Message::McpToolDefinitionDriftAck {
+                asset_id: "a".into(),
+                tool: "t".into(),
+                live_fp: "g".into(),
+                approved_fp: "p".into(),
+            },
+            149,
+            "950161017401670170",
+        ),
+        (
+            "McpServerUnverifiable",
+            Message::McpServerUnverifiable {
+                session_id: "s".into(),
+                asset_id: "a".into(),
+                detail: "d".into(),
+            },
+            150,
+            "96017301610164",
+        ),
+        (
+            "McpSessionSigningKey",
+            Message::McpSessionSigningKey {
+                session_id: "s".into(),
+                key_blob: vec![1, 2],
+                public_key: "p".into(),
+            },
+            151,
+            "9701730201020170",
+        ),
+        // Retired: the slots keep the later indices where they are.
+        (
+            "RetiredVaultEncryptBound",
+            Message::RetiredVaultEncryptBound,
+            152,
+            "98",
+        ),
+        (
+            "RetiredVaultDecryptBound",
+            Message::RetiredVaultDecryptBound,
+            153,
+            "99",
+        ),
+        (
+            "McpRecordingSealed",
+            Message::McpRecordingSealed {
+                session_id: "s".into(),
+                journal_blake3: "j".into(),
+                replay_blake3: "r".into(),
+            },
+            154,
+            "9a0173016a0172",
+        ),
+        (
+            "McpHitlOutcome",
+            Message::McpHitlOutcome {
+                request_id: 7,
+                session_id: "s".into(),
+                pending_id: "p".into(),
+                outcome: "denied".into(),
+                reason: "expired".into(),
+                still_pending: true,
+            },
+            155,
+            // index, id, "s", "p", "denied", "expired", true
+            "9b07017301700664656e696564076578706972656401",
+        ),
+        (
+            "McpDiscoverIdentity",
+            Message::McpDiscoverIdentity {
+                session_id: "s".into(),
+                user_name: "n".into(),
+                key_blob: vec![1, 2],
+                public_key: "p".into(),
+            },
+            156,
+            "9c0173016e0201020170",
+        ),
     ]
 }
 
@@ -357,6 +449,8 @@ fn mcp_access_request_indices_are_frozen() {
                 tool: "t".into(),
                 arguments_json: "{}".into(),
                 now_unix: 1.5,
+                mandate_id: "m".into(),
+                run_id: "r".into(),
             },
             53,
         ),
@@ -381,6 +475,18 @@ fn mcp_access_request_indices_are_frozen() {
                 session_id: "s".into(),
             },
             56,
+        ),
+        (
+            "SettleMcpMandateStep",
+            AccessRequest::SettleMcpMandateStep {
+                session_id: "s".into(),
+                call_digest: "d".into(),
+                outcome: "unknown".into(),
+                result_json: String::new(),
+                mandate_id: "m".into(),
+                run_id: "r".into(),
+            },
+            71,
         ),
     ];
     for (name, req, index) in cases {
@@ -479,6 +585,53 @@ fn mcp_rule_tools_prune_wire_is_frozen() {
     }
 }
 
+/// The refusal vauban-web turns into a 409: a mixed-version pair that
+/// disagreed on it would answer an internal error.
+#[test]
+fn the_refusal_of_a_visit_ended_while_opening_is_frozen() {
+    assert_eq!(shared::mcp_policy::OPEN_TERMINATED, "Session terminated");
+}
+
+/// How a sealed step's call ended, as the proxy settles it with access
+/// (`SettleMcpMandateStep.outcome`): the strings and the bytes, literal.
+#[test]
+fn mcp_mandate_settle_outcomes_are_frozen() {
+    #[cfg(feature = "mcp-mandate")]
+    {
+        use shared::mcp_mandate::{
+            OUTCOME_COMMITTED, OUTCOME_FAILED, OUTCOME_NOT_SENT, OUTCOME_UNKNOWN,
+        };
+        assert_eq!(OUTCOME_COMMITTED, "committed");
+        assert_eq!(OUTCOME_FAILED, "failed");
+        assert_eq!(OUTCOME_NOT_SENT, "not_sent");
+        assert_eq!(OUTCOME_UNKNOWN, "unknown");
+    }
+    let cases = [
+        (
+            "committed",
+            r#"{"ok":1}"#,
+            "470173016409636f6d6d6974746564087b226f6b223a317d016d0172",
+        ),
+        ("not_sent", "", "4701730164086e6f745f73656e7400016d0172"),
+        ("unknown", "", "470173016407756e6b6e6f776e00016d0172"),
+    ];
+    for (outcome, result_json, golden) in cases {
+        let bytes = assert_frozen(
+            "SettleMcpMandateStep",
+            &AccessRequest::SettleMcpMandateStep {
+                session_id: "s".into(),
+                call_digest: "d".into(),
+                outcome: outcome.into(),
+                result_json: result_json.into(),
+                mandate_id: "m".into(),
+                run_id: "r".into(),
+            },
+            71,
+        );
+        assert_eq!(hex(&bytes), golden, "{outcome}: field layout moved");
+    }
+}
+
 #[test]
 fn mcp_audit_event_type_indices_are_frozen() {
     use AuditEventType::*;
@@ -501,6 +654,7 @@ fn mcp_audit_event_type_indices_are_frozen() {
         (McpContestationResolved, 73),
         (McpToolCallUpstreamFailed, 79),
         (McpToolDefinitionDrift, 80),
+        (McpContestationClaimChanged, 93),
     ];
     for (ev, index) in cases {
         assert_eq!(encode(&ev), vec![index], "{ev:?}: WORM index moved");

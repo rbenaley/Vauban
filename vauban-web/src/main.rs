@@ -445,6 +445,18 @@ fn init_vault_client() -> Option<Arc<VaultCryptoClient>> {
     }
 }
 
+/// The link to the MCP proxy, or none when MCP is off or vauban-web has no
+/// audit client. Off, no proxy runs and nobody reads the pipe. Without
+/// audit, an MCP action whose audit line must come first would run and leave
+/// no trace. Without the link no MCP visit opens; the other protocols are
+/// not concerned.
+fn mcp_link<T>(proxy_mcp: Option<T>, enabled: bool, audited: bool) -> Option<T> {
+    if proxy_mcp.is_some() && enabled && !audited {
+        tracing::error!("MCP stays off: vauban-web has no audit client");
+    }
+    proxy_mcp.filter(|_| enabled && audited)
+}
+
 /// Initialize the audit client if running under supervisor.
 ///
 /// Returns `Some(Arc<AuditClient>)` if `VAUBAN_AUDIT_IPC_READ` and
@@ -892,13 +904,13 @@ async fn async_main() -> Result<bool, Box<dyn std::error::Error>> {
         tracing::info!("RDP proxy IPC processing task started");
     }
 
-    // Create IACS proxy client if running under supervisor (Lot 3:
-    // per-asset target resolution). IPC processing starts after
+    // Create IACS proxy client if running under supervisor
+    // (per-asset target resolution). IPC processing starts after
     // `AppState` is built so tunnel-close can enqueue hydration.
     // Boot Snapshot resync runs AFTER the IPC pump is started (below).
     let proxy_iacs = init_iacs_proxy_client();
 
-    // Create MCP proxy client if running under supervisor (Lot 1a).
+    // Create MCP proxy client if running under supervisor.
     // IPC pump starts after AppState so McpProxyReady can reap leftover rows.
     let proxy_mcp = init_mcp_proxy_client();
     let proxy_db = init_db_proxy_client(config.ssh.database.enabled);
@@ -920,6 +932,7 @@ async fn async_main() -> Result<bool, Box<dyn std::error::Error>> {
     // Create audit client if running under supervisor and spawn its ack/nack
     // reader. Emissions flow through `services::audit::emit_audit{,_critical}`.
     let audit_client = init_audit_client();
+    vauban_web::services::audit::mcp_needs_the_audit(true);
     if let Some(ref client) = audit_client {
         let client_clone = Arc::clone(client);
         spawn_ipc_pump(
@@ -1026,7 +1039,7 @@ async fn async_main() -> Result<bool, Box<dyn std::error::Error>> {
         ssh_proxy: ssh_proxy.clone(),
         rdp_proxy: rdp_proxy.clone(),
         proxy_iacs,
-        proxy_mcp: proxy_mcp.clone(),
+        proxy_mcp: mcp_link(proxy_mcp, config.mcp.enabled, audit_client.is_some()),
         proxy_db: proxy_db.clone(),
         supervisor: supervisor_client.clone(),
         vault_client,
@@ -1085,8 +1098,16 @@ async fn async_main() -> Result<bool, Box<dyn std::error::Error>> {
         spawn_ipc_pump(
             "mcp_proxy",
             async move {
-                vauban_web::services::mcp_recheck::terminate_live_mcp_on_proxy_restart(&reap_state)
-                    .await;
+                // Beside the pump: a slow database does not keep the answers
+                // of the first opens waiting, and those visits are not cut.
+                let boot_state = reap_state.clone();
+                let since = client_clone.linked_at();
+                tokio::spawn(async move {
+                    // First: such a visit ends for its drift, not for the restart.
+                    vauban_web::services::mcp_drift::finish_left_over_sanctions(&boot_state).await;
+                    vauban_web::services::mcp_recheck::reap_left_over_visits(&boot_state, since)
+                        .await;
+                });
                 let result = client_clone.process_incoming().await;
                 vauban_web::services::mcp_recheck::terminate_live_mcp_on_proxy_restart(&reap_state)
                     .await;
@@ -1096,6 +1117,7 @@ async fn async_main() -> Result<bool, Box<dyn std::error::Error>> {
         );
         tracing::info!("MCP proxy IPC processing task started");
     }
+    vauban_web::services::mcp_recheck::settle_when_off(&app_state);
 
     // SQL proxy pipe: its state ("ready") and its reports. Exactly one
     // reader. When the pipe ends the service is unavailable again and
@@ -1155,7 +1177,7 @@ async fn async_main() -> Result<bool, Box<dyn std::error::Error>> {
     }
 
     // ========================================================================
-    // IACS tunnel boot resync via Snapshot IPC (Lot B)
+    // IACS tunnel boot resync via Snapshot IPC
     // ========================================================================
     // Must run AFTER the proxy_iacs pump is spawned so
     // `snapshot_tunnels` can receive `IacsTunnelSnapshotResponse`.
@@ -1226,6 +1248,8 @@ async fn async_main() -> Result<bool, Box<dyn std::error::Error>> {
     vauban_web::services::policy_recheck::spawn_policy_recheck(app_state.clone());
     if config.mcp.enabled {
         vauban_web::services::mcp_recheck::spawn_recheck(app_state.clone());
+        // Drift mails left due by a restart or a failed send.
+        vauban_web::services::mcp_drift_mail::spawn_sweep(app_state.clone());
     }
 
     // Recording integrity hydrator (issue #29 / UX-28 v1.4):
@@ -1262,6 +1286,7 @@ async fn async_main() -> Result<bool, Box<dyn std::error::Error>> {
             config.recording.storage_path.clone(),
             missing_meta_grace,
             app_state.broadcast.clone(),
+            app_state.audit_client.clone(),
         ));
         // Daily reconciliation: SAFETY NET, runs once a day.
         vauban_web::tasks::start_daily_reconciliation(
@@ -1274,6 +1299,7 @@ async fn async_main() -> Result<bool, Box<dyn std::error::Error>> {
             cron_tz,
             config.recording.hydration_daily_cron_hour,
             app_state.broadcast.clone(),
+            app_state.audit_client.clone(),
         );
     } else if config.recording.hydration_enabled {
         tracing::info!(
@@ -1954,6 +1980,10 @@ async fn create_app(state: AppState) -> Result<Router, AppError> {
                     post(handlers::web::contestation_claim_web),
                 )
                 .route(
+                    "/contestations/{uuid}/take-over",
+                    post(handlers::web::contestation_take_over_web),
+                )
+                .route(
                     "/contestations/{uuid}/uphold",
                     post(handlers::web::contestation_uphold_web),
                 )
@@ -2218,6 +2248,10 @@ async fn create_app(state: AppState) -> Result<Router, AppError> {
         .route(
             "/{uuid}/approve-mcp-tools",
             post(handlers::web::approve_mcp_tools_web),
+        )
+        .route(
+            "/{uuid}/disapprove-mcp-tool",
+            post(handlers::web::disapprove_mcp_tool_web),
         )
         .route_layer(axum::middleware::from_fn(
             middleware::require_assets_manage::require_assets_manage,
@@ -2715,6 +2749,12 @@ async fn create_app(state: AppState) -> Result<Router, AppError> {
     let http_app = web_routes
         .layer(cors)
         .merge(api_routes)
+        // Innermost: what runs to its end is the action on MCP itself, once
+        // the caller is known and allowed in.
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            middleware::run_to_end::run_to_end,
+        ))
         .layer(common_layers.layer(TimeoutLayer::with_status_code(
             axum::http::StatusCode::REQUEST_TIMEOUT,
             std::time::Duration::from_secs(30),
@@ -3235,6 +3275,37 @@ mod tests {
         assert!(result.is_ok(), "Must serve asciinema init JS");
         let response = result.unwrap();
         assert_eq!(response.status(), axum::http::StatusCode::OK);
+    }
+}
+
+#[cfg(test)]
+mod mcp_audit_boot_tests {
+    use super::mcp_link;
+
+    /// Attack: an audit channel that is missing or unreadable at boot does
+    /// not leave MCP running without a trace.
+    #[test]
+    fn attack_mcp_without_an_audit_client_stays_off() {
+        assert_eq!(mcp_link(Some("link"), true, false), None);
+        assert_eq!(mcp_link(Some("link"), true, true), Some("link"));
+        assert_eq!(mcp_link(None::<&str>, true, true), None);
+        let boot = include_str!("main.rs");
+        let state = boot
+            .split("let app_state = AppState {")
+            .nth(1)
+            .and_then(|s| s.split("};").next())
+            .unwrap();
+        assert!(state.contains(
+            "proxy_mcp: mcp_link(proxy_mcp, config.mcp.enabled, audit_client.is_some())"
+        ));
+    }
+
+    /// Attack: with MCP off no proxy runs. web holds no link to it, so
+    /// nothing a client sends can wait for a reader that never comes.
+    #[test]
+    fn attack_mcp_that_is_off_has_no_link() {
+        assert_eq!(mcp_link(Some("link"), false, true), None);
+        assert_eq!(mcp_link(Some("link"), false, false), None);
     }
 }
 

@@ -8,9 +8,9 @@ use diesel_async::scoped_futures::ScopedFutureExt;
 use shared::mcp_policy::{McpRuleToolColumns, effective_callable_tools};
 use shared::messages::{
     AccessCheckResult, AccessCheckResultEntry, AccessRequest, AccessResponse, AccessRuleData,
-    AccessRuleInfo, AccessibleGroupEntry, ApprovalDecisionKind, ApprovalDenyReason, AssetGroupInfo,
-    DEFAULT_IPC_PAGE_LIMIT, GroupOption, IpcPage, IpcPageParams, MAX_IPC_PAGE_LIMIT,
-    VaubanGroupInfo,
+    AccessRuleInfo, AccessibleGroupEntry, AnnouncedRule, ApprovalDecisionKind, ApprovalDenyReason,
+    AssetGroupInfo, DEFAULT_IPC_PAGE_LIMIT, GroupOption, IpcPage, IpcPageParams,
+    MAX_IPC_PAGE_LIMIT, VaubanGroupInfo,
 };
 use shared::session_token::{
     SessionToken, SessionTokenParams, TOKEN_TTL_SECONDS_MCP, TokenIssuerKey,
@@ -21,6 +21,7 @@ use tracing::{info, warn};
 use uuid::Uuid;
 
 use crate::db::{DbConnection, DbPool};
+use crate::mcp_rule_delete::{Going, delete_announced};
 use crate::mcp_rule_tools::{RuleToolsError, lock_rule_tools, validate_rule_tools};
 use crate::schema::{
     access_rules, approval_audit_log, asset_asset_groups, asset_groups, assets, proxy_sessions,
@@ -127,9 +128,10 @@ pub async fn handle_access_request(pool: &DbPool, request: AccessRequest) -> Acc
             uuid,
             data,
             actor_uuid,
-        } => handle_update_access_rule(&mut conn, &uuid, data, actor_uuid.as_deref()).await,
-        AccessRequest::DeleteAccessRule { uuid } => {
-            handle_delete_access_rule(&mut conn, &uuid).await
+            held,
+        } => handle_update_access_rule(&mut conn, &uuid, data, actor_uuid.as_deref(), held).await,
+        AccessRequest::DeleteAccessRule { uuid, announced } => {
+            handle_delete_access_rule(&mut conn, &uuid, announced).await
         }
 
         AccessRequest::CreateVaubanGroup { name, description } => {
@@ -147,8 +149,8 @@ pub async fn handle_access_request(pool: &DbPool, request: AccessRequest) -> Acc
             name,
             description,
         } => handle_update_vauban_group(&mut conn, &uuid, &name, description.as_deref()).await,
-        AccessRequest::DeleteVaubanGroup { uuid } => {
-            handle_delete_vauban_group(&mut conn, &uuid).await
+        AccessRequest::DeleteVaubanGroup { uuid, announced } => {
+            handle_delete_vauban_group(&mut conn, &uuid, &announced).await
         }
 
         AccessRequest::AddGroupMember { group_id, user_id } => {
@@ -209,8 +211,8 @@ pub async fn handle_access_request(pool: &DbPool, request: AccessRequest) -> Acc
             )
             .await
         }
-        AccessRequest::DeleteAssetGroup { uuid } => {
-            handle_delete_asset_group(&mut conn, &uuid).await
+        AccessRequest::DeleteAssetGroup { uuid, announced } => {
+            handle_delete_asset_group(&mut conn, &uuid, &announced).await
         }
 
         AccessRequest::ListUserGroupOptions { page } => {
@@ -651,14 +653,25 @@ pub async fn handle_access_request(pool: &DbPool, request: AccessRequest) -> Acc
             asset_uuid,
         } => match compute_mcp_effective_tools(&mut conn, &user_uuid, &asset_uuid).await {
             Ok(tools) => AccessResponse::McpEffectiveTools { tools },
-            Err(e) => {
+            Err(ToolsError::Gone(e)) => {
                 warn!(
                     user_uuid = %user_uuid,
                     asset_uuid = %asset_uuid,
                     error = %e,
-                    "ComputeMcpEffectiveTools failed — empty (fail-closed)"
+                    "ComputeMcpEffectiveTools: no such user or asset — no tool"
                 );
                 AccessResponse::McpEffectiveTools { tools: Vec::new() }
+            }
+            // The database did not answer: "no tool" would read as a right
+            // withdrawn. The caller hears that access could not tell.
+            Err(ToolsError::Database(e)) => {
+                tracing::error!(
+                    user_uuid = %user_uuid,
+                    asset_uuid = %asset_uuid,
+                    error = %e,
+                    "ComputeMcpEffectiveTools: the database did not answer"
+                );
+                AccessResponse::Error(format!("MCP tools not read: {e}"))
             }
         },
 
@@ -666,7 +679,8 @@ pub async fn handle_access_request(pool: &DbPool, request: AccessRequest) -> Acc
         | AccessRequest::CheckStepAuthorized { .. }
         | AccessRequest::CommitMcpMandateStep { .. }
         | AccessRequest::RollbackMcpMandateStep { .. }
-        | AccessRequest::ClearMcpMandate { .. } => {
+        | AccessRequest::ClearMcpMandate { .. }
+        | AccessRequest::SettleMcpMandateStep { .. } => {
             crate::mcp_pdp::handle(Some(pool), request).await
         }
 
@@ -999,22 +1013,27 @@ async fn decide_observe(conn: &mut DbConnection, session: ObservedSession<'_>) -
     }
 }
 
-/// SECURITY: mint a cryptographic session token after re-running the
-/// instance-level access check. This is the issuer side of the
-/// session-token gate that the supervisor and the protocol proxies
-/// later verify before opening sockets and upstream sessions.
-///
-/// Fail-closed semantics: every error path collapses to
-/// [`AccessResponse::SessionTokenDenied`]. The variant is intentionally
-/// indistinguishable from a policy-denied reply so a probe cannot
-/// fingerprint whether the issue is policy, DB, or minter.
+/// Why the tools of a user on an MCP server were not computed.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum ToolsError {
+    /// No such live user or asset: no tool.
+    #[error("{0}")]
+    Gone(String),
+    /// The database did not answer: nothing is known.
+    #[error("{0}")]
+    Database(String),
+}
+
+/// The tools a user may call on an MCP server, by its access rules.
 pub(crate) async fn compute_mcp_effective_tools(
     conn: &mut DbConnection,
     user_uuid: &str,
     asset_uuid: &str,
-) -> Result<Vec<String>, String> {
-    let user_uuid = Uuid::parse_str(user_uuid).map_err(|e| format!("bad user uuid: {e}"))?;
-    let asset_uuid = Uuid::parse_str(asset_uuid).map_err(|e| format!("bad asset uuid: {e}"))?;
+) -> Result<Vec<String>, ToolsError> {
+    let user_uuid =
+        Uuid::parse_str(user_uuid).map_err(|e| ToolsError::Gone(format!("bad user uuid: {e}")))?;
+    let asset_uuid = Uuid::parse_str(asset_uuid)
+        .map_err(|e| ToolsError::Gone(format!("bad asset uuid: {e}")))?;
 
     let user_id: i32 = users::table
         .filter(users::uuid.eq(user_uuid))
@@ -1024,8 +1043,8 @@ pub(crate) async fn compute_mcp_effective_tools(
         .first::<i32>(conn)
         .await
         .optional()
-        .map_err(|e| format!("user lookup: {e}"))?
-        .ok_or_else(|| "user not found".to_string())?;
+        .map_err(|e| ToolsError::Database(format!("user lookup: {e}")))?
+        .ok_or_else(|| ToolsError::Gone("user not found".to_string()))?;
 
     let (asset_id, connection_config): (i32, serde_json::Value) = assets::table
         .filter(assets::uuid.eq(asset_uuid))
@@ -1034,8 +1053,8 @@ pub(crate) async fn compute_mcp_effective_tools(
         .first::<(i32, serde_json::Value)>(conn)
         .await
         .optional()
-        .map_err(|e| format!("asset lookup: {e}"))?
-        .ok_or_else(|| "asset not found".to_string())?;
+        .map_err(|e| ToolsError::Database(format!("asset lookup: {e}")))?
+        .ok_or_else(|| ToolsError::Gone("asset not found".to_string()))?;
 
     let catalog: Option<BTreeSet<String>> = connection_config
         .get("allowed_tools")
@@ -1047,7 +1066,7 @@ pub(crate) async fn compute_mcp_effective_tools(
         .select(user_groups::group_id)
         .load::<i32>(conn)
         .await
-        .map_err(|e| format!("user groups: {e}"))?;
+        .map_err(|e| ToolsError::Database(format!("user groups: {e}")))?;
     if group_ids.is_empty() {
         return Ok(Vec::new());
     }
@@ -1057,7 +1076,7 @@ pub(crate) async fn compute_mcp_effective_tools(
         .select(asset_asset_groups::asset_group_id)
         .load::<i32>(conn)
         .await
-        .map_err(|e| format!("asset groups: {e}"))?;
+        .map_err(|e| ToolsError::Database(format!("asset groups: {e}")))?;
 
     let virtual_id = crate::virtual_group::virtual_asset_group_id();
     if virtual_id != crate::virtual_group::UNINITIALIZED_VIRTUAL_ID
@@ -1092,7 +1111,7 @@ pub(crate) async fn compute_mcp_effective_tools(
         ))
         .load(conn)
         .await
-        .map_err(|e| format!("access rules: {e}"))?;
+        .map_err(|e| ToolsError::Database(format!("access rules: {e}")))?;
 
     Ok(effective_callable_tools(rows, catalog)
         .into_iter()
@@ -1187,6 +1206,15 @@ pub(crate) async fn caller_manages_assets(
         .unwrap_or(false)
 }
 
+/// SECURITY: mint a cryptographic session token after re-running the
+/// instance-level access check. This is the issuer side of the
+/// session-token gate that the supervisor and the protocol proxies
+/// later verify before opening sockets and upstream sessions.
+///
+/// Fail-closed semantics: every error path collapses to
+/// [`AccessResponse::SessionTokenDenied`]. The variant is intentionally
+/// indistinguishable from a policy-denied reply so a probe cannot
+/// fingerprint whether the issue is policy, DB, or minter.
 pub async fn handle_issue_session_token(
     pool: &DbPool,
     key: &TokenIssuerKey,
@@ -1471,7 +1499,11 @@ async fn load_access_rule_by_uuid(
         .select(access_rule_columns!())
         .first(conn)
         .await
-        .map_err(|e| format!("Access rule not found: {}", e))?;
+        .map_err(|e| match e {
+            diesel::result::Error::NotFound => format!("Access rule not found: {e}"),
+            // Said missing, a rule that is there would be told deleted.
+            e => format!("Access rule could not be read: {e}"),
+        })?;
 
     Ok(to_access_rule_info(row))
 }
@@ -1667,6 +1699,27 @@ fn escape_sql_array_literal(s: &str) -> String {
     format!("'{sanitised}'")
 }
 
+/// The shortest duration of the rules that grant an access. On an MCP rule a
+/// limit of zero or less is no limit: it neither ends the visits at once nor
+/// hides the duration of another rule.
+fn shortest_duration(protocol: &str, durations: impl Iterator<Item = Option<i32>>) -> Option<i32> {
+    durations
+        .flatten()
+        .filter(|secs| protocol != "mcp" || *secs > 0)
+        .min()
+}
+
+#[cfg(test)]
+#[test]
+fn a_zero_duration_on_an_mcp_rule_hides_no_other() {
+    let of = |protocol: &str, all: &[Option<i32>]| shortest_duration(protocol, all.iter().copied());
+    assert_eq!(of("mcp", &[Some(0), Some(600), None]), Some(600));
+    assert_eq!(of("mcp", &[Some(-1), Some(0)]), None);
+    assert_eq!(of("mcp", &[Some(1), Some(600)]), Some(1));
+    assert_eq!(of("mcp", &[]), None);
+    assert_eq!(of("ssh", &[Some(0), Some(600)]), Some(0));
+}
+
 async fn handle_check_access(
     conn: &mut DbConnection,
     user_id: i32,
@@ -1709,7 +1762,8 @@ async fn handle_check_access(
         Ok(rules) => {
             let require_mfa = rules.iter().any(|(mfa, _, _)| *mfa);
             let require_approval = rules.iter().any(|(_, just, _)| *just);
-            let max_session_duration = rules.iter().filter_map(|(_, _, dur)| *dur).min();
+            let max_session_duration =
+                shortest_duration(protocol, rules.iter().map(|(_, _, dur)| *dur));
 
             info!(
                 user_id,
@@ -1809,10 +1863,10 @@ async fn handle_check_access_multi(
                             allowed: true,
                             require_mfa: combined.iter().any(|(mfa, _, _)| *mfa),
                             require_approval: combined.iter().any(|(_, just, _)| *just),
-                            max_session_duration: combined
-                                .iter()
-                                .filter_map(|(_, _, dur)| *dur)
-                                .min(),
+                            max_session_duration: shortest_duration(
+                                protocol,
+                                combined.iter().map(|(_, _, dur)| *dur),
+                            ),
                         }
                     } else {
                         AccessCheckResult {
@@ -1863,6 +1917,13 @@ pub(crate) async fn handle_check_access_by_uuid(
             max_session_duration: None,
         })
     };
+    // The database did not answer: still no access. An MCP visit hears that
+    // access could not tell, never that its right was withdrawn; the other
+    // protocols hear a denial.
+    let unread = |what: &str| match protocol {
+        "mcp" => AccessResponse::Error(format!("access not read: {what}")),
+        _ => denied(),
+    };
 
     let user_uuid_parsed = match Uuid::parse_str(user_uuid) {
         Ok(u) => u,
@@ -1896,7 +1957,7 @@ pub(crate) async fn handle_check_access_by_uuid(
         }
         Err(e) => {
             warn!(user_uuid, error = %e, "CheckAccessByUuid: db error resolving user");
-            return denied();
+            return unread("resolving user");
         }
     };
 
@@ -1917,7 +1978,7 @@ pub(crate) async fn handle_check_access_by_uuid(
         }
         Err(e) => {
             warn!(asset_uuid, error = %e, "CheckAccessByUuid: db error resolving asset");
-            return denied();
+            return unread("resolving asset");
         }
     };
 
@@ -1949,7 +2010,7 @@ pub(crate) async fn handle_check_access_by_uuid(
                 asset_uuid, asset_id, error = %e,
                 "CheckAccessByUuid: db error loading asset groups"
             );
-            return denied();
+            return unread("loading asset groups");
         }
     };
 
@@ -1980,7 +2041,7 @@ pub(crate) async fn handle_check_access_by_uuid(
         AccessResponse::AccessCheckedMulti(entries) => entries,
         AccessResponse::Error(e) => {
             warn!(user_uuid, asset_uuid, protocol, error = %e, "CheckAccessByUuid: multi-check error");
-            return denied();
+            return unread("checking the rules");
         }
         _ => {
             warn!(
@@ -2021,7 +2082,8 @@ pub(crate) async fn handle_check_access_by_uuid(
 
     let require_mfa = granting.iter().any(|r| r.require_mfa);
     let require_approval = granting.iter().any(|r| r.require_approval);
-    let max_session_duration = granting.iter().filter_map(|r| r.max_session_duration).min();
+    let max_session_duration =
+        shortest_duration(protocol, granting.iter().map(|r| r.max_session_duration));
 
     info!(
         user_uuid,
@@ -2256,10 +2318,7 @@ async fn handle_list_access_rules(conn: &mut DbConnection, page: IpcPageParams) 
                 rows.truncate(base_limit as usize);
             }
             let infos: Vec<AccessRuleInfo> = rows.into_iter().map(to_access_rule_info).collect();
-            AccessResponse::AccessRulePage(IpcPage {
-                items: infos,
-                has_more,
-            })
+            AccessResponse::AccessRulePage(shared::ipc::page_that_fits(infos, has_more))
         }
         Err(e) => AccessResponse::Error(format!("Failed to list access rules: {}", e)),
     }
@@ -2270,6 +2329,7 @@ async fn handle_update_access_rule(
     uuid_str: &str,
     data: AccessRuleData,
     actor_uuid: Option<&str>,
+    held: Option<String>,
 ) -> AccessResponse {
     let rule_uuid = match parse_uuid(uuid_str) {
         Ok(u) => u,
@@ -2297,6 +2357,27 @@ async fn handle_update_access_rule(
         .transaction::<usize, RuleToolsError, _>(|conn| {
             async move {
                 lock_rule_tools(conn).await?;
+                // Locked: the version read is the one written over. Without a
+                // version, the caller read a rule without MCP: one that has
+                // it now would lose it.
+                let now_is: Option<(chrono::DateTime<Utc>, Vec<Option<String>>)> =
+                    access_rules::table
+                        .filter(access_rules::uuid.eq(rule_uuid))
+                        .select((access_rules::updated_at, access_rules::allowed_protocols))
+                        .for_update()
+                        .first(conn)
+                        .await
+                        .optional()?;
+                let changed = now_is.is_some_and(|(at, protocols)| match &held {
+                    Some(held) => at.to_rfc3339() != *held,
+                    None => {
+                        protocols.iter().flatten().any(|p| p == "mcp")
+                            && !data.allowed_protocols.iter().any(|p| p == "mcp")
+                    }
+                });
+                if changed {
+                    return Err(RuleToolsError::Changed);
+                }
                 validate_rule_tools(conn, data.asset_group_id, &tool_cols).await?;
                 let (allow, hitl, plan) = tool_cols.clone();
                 Ok(
@@ -2330,7 +2411,7 @@ async fn handle_update_access_rule(
         .await;
 
     match affected {
-        Err(e @ RuleToolsError::NotApproved(_)) => {
+        Err(e @ (RuleToolsError::NotApproved(_) | RuleToolsError::Changed)) => {
             warn!(uuid = %uuid_str, refusal = %e, "Access rule update refused");
             AccessResponse::AccessRule(Err(e.to_string()))
         }
@@ -2346,21 +2427,23 @@ async fn handle_update_access_rule(
     }
 }
 
-async fn handle_delete_access_rule(conn: &mut DbConnection, uuid_str: &str) -> AccessResponse {
+async fn handle_delete_access_rule(
+    conn: &mut DbConnection,
+    uuid_str: &str,
+    announced: Option<AnnouncedRule>,
+) -> AccessResponse {
     let rule_uuid = match parse_uuid(uuid_str) {
         Ok(u) => u,
         Err(e) => return AccessResponse::Deleted(Err(e)),
     };
 
-    match diesel::delete(access_rules::table.filter(access_rules::uuid.eq(rule_uuid)))
-        .execute(conn)
-        .await
-    {
+    match delete_announced(conn, Going::Rule(rule_uuid), announced.as_slice()).await {
         Ok(0) => AccessResponse::Deleted(Err(format!("Access rule {} not found", uuid_str))),
         Ok(_) => {
             info!(uuid = %uuid_str, "Access rule deleted");
             AccessResponse::Deleted(Ok(()))
         }
+        Err(e @ RuleToolsError::Changed) => AccessResponse::Deleted(Err(e.to_string())),
         Err(e) => AccessResponse::Deleted(Err(format!("Failed to delete access rule: {}", e))),
     }
 }
@@ -2639,7 +2722,11 @@ async fn handle_update_vauban_group(
     }
 }
 
-async fn handle_delete_vauban_group(conn: &mut DbConnection, uuid_str: &str) -> AccessResponse {
+async fn handle_delete_vauban_group(
+    conn: &mut DbConnection,
+    uuid_str: &str,
+    announced: &[AnnouncedRule],
+) -> AccessResponse {
     let group_uuid = match parse_uuid(uuid_str) {
         Ok(u) => u,
         Err(e) => return AccessResponse::Deleted(Err(e)),
@@ -2682,15 +2769,13 @@ async fn handle_delete_vauban_group(conn: &mut DbConnection, uuid_str: &str) -> 
         )));
     }
 
-    match diesel::delete(vauban_groups::table.filter(vauban_groups::uuid.eq(group_uuid)))
-        .execute(conn)
-        .await
-    {
+    match delete_announced(conn, Going::UserGroup(group_uuid), announced).await {
         Ok(0) => AccessResponse::Deleted(Err(format!("Group {} not found", uuid_str))),
         Ok(_) => {
             info!(uuid = %uuid_str, "Vauban group deleted");
             AccessResponse::Deleted(Ok(()))
         }
+        Err(e @ RuleToolsError::Changed) => AccessResponse::Deleted(Err(e.to_string())),
         Err(e) => AccessResponse::Deleted(Err(format!("Failed to delete group: {}", e))),
     }
 }
@@ -3178,21 +3263,23 @@ async fn handle_update_asset_group(
     }
 }
 
-async fn handle_delete_asset_group(conn: &mut DbConnection, uuid_str: &str) -> AccessResponse {
+async fn handle_delete_asset_group(
+    conn: &mut DbConnection,
+    uuid_str: &str,
+    announced: &[AnnouncedRule],
+) -> AccessResponse {
     let group_uuid = match parse_uuid(uuid_str) {
         Ok(u) => u,
         Err(e) => return AccessResponse::Deleted(Err(e)),
     };
 
-    match diesel::delete(asset_groups::table.filter(asset_groups::uuid.eq(group_uuid)))
-        .execute(conn)
-        .await
-    {
+    match delete_announced(conn, Going::AssetGroup(group_uuid), announced).await {
         Ok(0) => AccessResponse::Deleted(Err(format!("Asset group {} not found", uuid_str))),
         Ok(_) => {
             info!(uuid = %uuid_str, "Asset group deleted");
             AccessResponse::Deleted(Ok(()))
         }
+        Err(e @ RuleToolsError::Changed) => AccessResponse::Deleted(Err(e.to_string())),
         Err(e) => AccessResponse::Deleted(Err(format!("Failed to delete asset group: {}", e))),
     }
 }
@@ -4076,19 +4163,21 @@ mod normalize_ipc_page_proptests {
 #[cfg(test)]
 mod tests {
     use super::{
-        OBSERVABLE_SESSION_TYPES, handle_access_request, handle_issue_diagnostic_token,
-        handle_issue_session_token,
+        OBSERVABLE_SESSION_TYPES, ToolsError, compute_mcp_effective_tools, handle_access_request,
+        handle_check_access_by_uuid, handle_issue_diagnostic_token, handle_issue_session_token,
     };
     use crate::db::DbPool;
-    use crate::schema::{access_rules, asset_groups, users};
+    use crate::schema::{access_rules, asset_groups, users, vauban_groups};
+    use chrono::Utc;
     use diesel::prelude::*;
     use diesel_async::pooled_connection::AsyncDieselConnectionManager;
     use diesel_async::pooled_connection::deadpool::Pool;
     use diesel_async::{AsyncPgConnection, RunQueryDsl};
+    use shared::messages::AnnouncedRule;
     use shared::messages::{
-        AccessRequest, AccessResponse, AccessRuleData, AccessRuleInfo, AccessibleGroupEntry,
-        AssetGroupInfo, DEFAULT_IPC_PAGE_LIMIT, IpcPage, IpcPageParams, MAX_IPC_PAGE_LIMIT,
-        VaubanGroupInfo,
+        AccessCheckResult, AccessRequest, AccessResponse, AccessRuleData, AccessRuleInfo,
+        AccessibleGroupEntry, AssetGroupInfo, DEFAULT_IPC_PAGE_LIMIT, IpcPage, IpcPageParams,
+        MAX_IPC_PAGE_LIMIT, VaubanGroupInfo,
     };
     use shared::session_token::{SessionTokenParams, TokenIssuerKey};
     use std::sync::Arc;
@@ -4370,6 +4459,36 @@ mod tests {
         ids
     }
 
+    /// Paging with a small and with a large page reads the same rows,
+    /// this test's own among them. Tests running alongside add and delete
+    /// rows of the same table, and offset paging over a table that changes
+    /// may skip or repeat a row: the reads are compared once the table
+    /// held still across them (before, both pagings, after). A paging bug
+    /// differs on every try.
+    async fn assert_paging_complete<K, F, Fut>(collect: F, own: &[K])
+    where
+        K: Ord + std::fmt::Debug,
+        F: Fn(u32) -> Fut,
+        Fut: std::future::Future<Output = Vec<K>>,
+    {
+        let mut last = None;
+        for _ in 0..50 {
+            let before = collect(256).await;
+            let small = collect(50).await;
+            let large = collect(256).await;
+            let after = collect(256).await;
+            if before == after && small == large && large == before {
+                for key in own {
+                    assert!(large.contains(key), "{key:?} missing from the paging");
+                }
+                return;
+            }
+            last = Some((before, small, large, after));
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        panic!("paging never matched: (before, 50, 256, after) = {last:?}");
+    }
+
     use std::collections::HashSet;
     use std::sync::OnceLock;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -4520,9 +4639,10 @@ mod tests {
     }
 
     async fn insert_test_user(pool: &DbPool, username: &str) -> i32 {
+        use diesel::OptionalExtension;
         let mut conn = pool.get().await.unwrap();
         let email = format!("{username}@test.local");
-        diesel::insert_into(users::table)
+        let inserted = diesel::insert_into(users::table)
             .values((
                 users::username.eq(username),
                 users::email.eq(&email),
@@ -4531,17 +4651,62 @@ mod tests {
                 users::is_staff.eq(false),
                 users::is_active.eq(true),
             ))
-            .on_conflict(users::username)
-            .do_update()
-            .set(users::username.eq(users::username))
+            // No conflict target: every unique index arbitrates, so a
+            // test inserting the same name at the same time (the unique
+            // index is on `lower(username)`) makes this a no-op instead
+            // of a unique violation.
+            .on_conflict_do_nothing()
             .returning(users::id)
             .get_result::<i32>(&mut conn)
             .await
-            .unwrap()
+            .optional()
+            .unwrap();
+        match inserted {
+            Some(id) => id,
+            None => users::table
+                .filter(
+                    diesel::dsl::sql::<diesel::sql_types::Bool>("lower(username) = lower(")
+                        .bind::<diesel::sql_types::Text, _>(username)
+                        .sql(")"),
+                )
+                .select(users::id)
+                .first::<i32>(&mut conn)
+                .await
+                .unwrap(),
+        }
     }
 
     async fn ensure_test_user(pool: &DbPool) -> i32 {
         insert_test_user(pool, "access_test_user").await
+    }
+
+    /// Tests insert the shared user at the same time, in any case: each
+    /// gets the one row, never a unique violation.
+    #[tokio::test]
+    async fn battle_test_users_inserted_at_once_share_one_row() {
+        let pool = test_pool().await;
+        let name = unique_name("u_race");
+        let spellings = [
+            name.clone(),
+            name.to_uppercase(),
+            name.clone(),
+            name.to_uppercase(),
+        ];
+        let mut joins = Vec::new();
+        for _ in 0..4 {
+            for spelling in &spellings {
+                let pool = pool.clone();
+                let spelling = spelling.clone();
+                joins.push(tokio::spawn(async move {
+                    insert_test_user(&pool, &spelling).await
+                }));
+            }
+        }
+        let mut ids = HashSet::new();
+        for j in joins {
+            ids.insert(j.await.expect("no unique violation"));
+        }
+        assert_eq!(ids.len(), 1, "one row for every spelling: {ids:?}");
     }
 
     async fn create_test_vauban_group(pool: &DbPool, name: &str) -> VaubanGroupInfo {
@@ -4618,34 +4783,203 @@ mod tests {
         }
     }
 
-    async fn cleanup_rule(pool: &DbPool, uuid: &str) {
-        handle_access_request(
-            pool,
-            AccessRequest::DeleteAccessRule {
+    /// The MCP rules that go with a rule or a group, in their version: what
+    /// a deletion announces.
+    async fn announced_with(pool: &DbPool, uuid: &str) -> Vec<AnnouncedRule> {
+        let mut conn = pool.get().await.unwrap();
+        let of = Uuid::parse_str(uuid).unwrap();
+        let rules: Vec<(Uuid, chrono::DateTime<Utc>, Vec<Option<String>>)> = access_rules::table
+            .filter(
+                access_rules::uuid
+                    .eq(of)
+                    .or(access_rules::user_group_id.eq_any(
+                        vauban_groups::table
+                            .filter(vauban_groups::uuid.eq(of))
+                            .select(vauban_groups::id),
+                    ))
+                    .or(access_rules::asset_group_id.eq_any(
+                        asset_groups::table
+                            .filter(asset_groups::uuid.eq(of))
+                            .select(asset_groups::id),
+                    )),
+            )
+            .select((
+                access_rules::uuid,
+                access_rules::updated_at,
+                access_rules::allowed_protocols,
+            ))
+            .load(&mut conn)
+            .await
+            .unwrap();
+        rules
+            .into_iter()
+            .filter(|(_, _, protocols)| protocols.iter().flatten().any(|p| p == "mcp"))
+            .map(|(uuid, at, _)| AnnouncedRule {
                 uuid: uuid.to_string(),
-            },
-        )
-        .await;
+                updated_at: at.to_rfc3339(),
+            })
+            .collect()
+    }
+
+    /// Asks one deletion; the refusal in words.
+    async fn deleted(pool: &DbPool, asked: AccessRequest) -> Result<(), String> {
+        match handle_access_request(pool, asked).await {
+            AccessResponse::Deleted(answer) => answer,
+            other => panic!("Expected Deleted, got {other:?}"),
+        }
+    }
+
+    /// A rule left behind by a cleanup would be met by the next tests.
+    fn assert_gone(answer: Result<(), String>) {
+        assert_ne!(
+            answer.err().as_deref(),
+            Some(shared::mcp_policy::RULE_CHANGED_SINCE)
+        );
+    }
+
+    async fn cleanup_rule(pool: &DbPool, uuid: &str) {
+        let announced = announced_with(pool, uuid).await.pop();
+        let uuid = uuid.to_string();
+        assert_gone(deleted(pool, AccessRequest::DeleteAccessRule { uuid, announced }).await);
     }
 
     async fn cleanup_vauban_group(pool: &DbPool, uuid: &str) {
-        handle_access_request(
-            pool,
-            AccessRequest::DeleteVaubanGroup {
-                uuid: uuid.to_string(),
-            },
-        )
-        .await;
+        let announced = announced_with(pool, uuid).await;
+        let uuid = uuid.to_string();
+        assert_gone(deleted(pool, AccessRequest::DeleteVaubanGroup { uuid, announced }).await);
     }
 
     async fn cleanup_asset_group(pool: &DbPool, uuid: &str) {
-        handle_access_request(
-            pool,
-            AccessRequest::DeleteAssetGroup {
-                uuid: uuid.to_string(),
+        let announced = announced_with(pool, uuid).await;
+        let uuid = uuid.to_string();
+        assert_gone(deleted(pool, AccessRequest::DeleteAssetGroup { uuid, announced }).await);
+    }
+
+    // ==================== Deletions of MCP rules ====================
+
+    /// The deletion of a rule or of one of its groups, `what`.
+    fn deletion(what: &str, uuid: &str, announced: Vec<AnnouncedRule>) -> AccessRequest {
+        let uuid = uuid.to_string();
+        match what {
+            "rule" => AccessRequest::DeleteAccessRule {
+                uuid,
+                announced: announced.into_iter().next(),
             },
-        )
-        .await;
+            "user group" => AccessRequest::DeleteVaubanGroup { uuid, announced },
+            _ => AccessRequest::DeleteAssetGroup { uuid, announced },
+        }
+    }
+
+    async fn rule_is_there(pool: &DbPool, uuid: &str) -> bool {
+        let mut conn = pool.get().await.unwrap();
+        diesel::select(diesel::dsl::exists(
+            access_rules::table.filter(access_rules::uuid.eq(Uuid::parse_str(uuid).unwrap())),
+        ))
+        .get_result(&mut conn)
+        .await
+        .unwrap()
+    }
+
+    /// Attack: an MCP rule goes, alone or with its group, and the audit log
+    /// said nothing of it, or announced another version. Everything stays.
+    /// Announced as it is, it goes; a rule without MCP needs no announcement.
+    #[tokio::test]
+    async fn attack_no_unannounced_mcp_rule_is_deleted() {
+        let pool = test_pool().await;
+        for what in ["rule", "user group", "asset group"] {
+            for protocol in ["mcp", "ssh"] {
+                let ug = create_test_vauban_group(&pool, &unique_name("del_ug")).await;
+                let ag = create_test_asset_group(&pool, &unique_name("del_ag")).await;
+                let name = unique_name("del_rule");
+                let rule = create_test_rule(&pool, &name, ug.id, ag.id, vec![protocol]).await;
+                let going = match what {
+                    "rule" => &rule.uuid,
+                    "user group" => &ug.uuid,
+                    _ => &ag.uuid,
+                };
+                if protocol == "mcp" {
+                    let old = AnnouncedRule {
+                        uuid: rule.uuid.clone(),
+                        updated_at: (Utc::now() - chrono::Duration::days(1)).to_rfc3339(),
+                    };
+                    let other = AnnouncedRule {
+                        uuid: Uuid::new_v4().to_string(),
+                        updated_at: rule.updated_at.clone(),
+                    };
+                    for announced in [vec![], vec![old], vec![other]] {
+                        let refused = deleted(&pool, deletion(what, going, announced)).await;
+                        assert_eq!(
+                            refused.unwrap_err(),
+                            shared::mcp_policy::RULE_CHANGED_SINCE,
+                            "{what}"
+                        );
+                        assert!(rule_is_there(&pool, &rule.uuid).await, "{what}");
+                    }
+                }
+                let announced = announced_with(&pool, going).await;
+                assert_eq!(announced.len(), usize::from(protocol == "mcp"), "{what}");
+                deleted(&pool, deletion(what, going, announced))
+                    .await
+                    .unwrap();
+                assert!(!rule_is_there(&pool, &rule.uuid).await, "{what}");
+                cleanup_vauban_group(&pool, &ug.uuid).await;
+                cleanup_asset_group(&pool, &ag.uuid).await;
+            }
+        }
+    }
+
+    /// Battle: a group is deleted, announced with the rules it had, while an
+    /// MCP rule is added to it. Whoever is first, no rule goes unannounced:
+    /// the group stays with it, or it is refused with the group gone.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn battle_an_mcp_rule_added_while_its_group_is_deleted_is_never_lost() {
+        let pool = test_pool().await;
+        for what in ["user group", "asset group"] {
+            for turn in 0..20 {
+                let ug = create_test_vauban_group(&pool, &unique_name("race_ug")).await;
+                let ag = create_test_asset_group(&pool, &unique_name("race_ag")).await;
+                let going = if what == "user group" {
+                    ug.uuid.clone()
+                } else {
+                    ag.uuid.clone()
+                };
+                let data = AccessRuleData {
+                    name: unique_name("race_rule"),
+                    description: None,
+                    user_group_id: ug.id,
+                    asset_group_id: ag.id,
+                    allowed_protocols: vec!["mcp".into()],
+                    valid_from: None,
+                    valid_until: None,
+                    require_mfa: false,
+                    require_approval: false,
+                    max_session_duration: None,
+                    is_active: true,
+                    priority: 0,
+                    mcp_allowed_tools: None,
+                    mcp_hitl_tools: None,
+                    mcp_require_plan_tools: None,
+                    mcp_drift_iam: "suspend_group".into(),
+                };
+                let actor_uuid = None;
+                let add = AccessRequest::CreateAccessRule { data, actor_uuid };
+                let (added, gone) = tokio::join!(
+                    handle_access_request(&pool, add),
+                    deleted(&pool, deletion(what, &going, Vec::new()))
+                );
+                let AccessResponse::AccessRule(added) = added else {
+                    panic!("{added:?}");
+                };
+                assert_ne!(added.is_ok(), gone.is_ok(), "{what} {turn}: one of the two");
+                if let Ok(rule) = added {
+                    assert!(rule_is_there(&pool, &rule.uuid).await, "{what} {turn}");
+                    let why = gone.unwrap_err();
+                    assert_eq!(why, shared::mcp_policy::RULE_CHANGED_SINCE);
+                }
+                cleanup_vauban_group(&pool, &ug.uuid).await;
+                cleanup_asset_group(&pool, &ag.uuid).await;
+            }
+        }
     }
 
     // ==================== Vauban Groups CRUD ====================
@@ -4717,9 +5051,11 @@ mod tests {
         let pool = test_pool().await;
         let g1 = create_test_vauban_group(&pool, &unique_name("vg_eq_a")).await;
         let g2 = create_test_vauban_group(&pool, &unique_name("vg_eq_b")).await;
-        let ids_1 = collect_vauban_group_ids_paged(&pool, 50).await;
-        let ids_256 = collect_vauban_group_ids_paged(&pool, 256).await;
-        assert_eq!(ids_1, ids_256);
+        assert_paging_complete(
+            |limit| collect_vauban_group_ids_paged(&pool, limit),
+            &[g1.id, g2.id],
+        )
+        .await;
         cleanup_vauban_group(&pool, &g1.uuid).await;
         cleanup_vauban_group(&pool, &g2.uuid).await;
     }
@@ -4734,6 +5070,7 @@ mod tests {
             &pool,
             AccessRequest::DeleteVaubanGroup {
                 uuid: group.uuid.clone(),
+                announced: Vec::new(),
             },
         )
         .await;
@@ -4993,12 +5330,11 @@ mod tests {
         let pool = test_pool().await;
         let g1 = create_test_asset_group(&pool, &unique_name("ag_page_eq_a")).await;
         let g2 = create_test_asset_group(&pool, &unique_name("ag_page_eq_b")).await;
-        let ids_1 = collect_asset_group_ids_paged(&pool, 50).await;
-        let ids_256 = collect_asset_group_ids_paged(&pool, 256).await;
-        assert_eq!(
-            ids_1, ids_256,
-            "paginating with limit 1 vs 256 should yield the same id set"
-        );
+        assert_paging_complete(
+            |limit| collect_asset_group_ids_paged(&pool, limit),
+            &[g1.id, g2.id],
+        )
+        .await;
         cleanup_asset_group(&pool, &g1.uuid).await;
         cleanup_asset_group(&pool, &g2.uuid).await;
     }
@@ -5168,6 +5504,7 @@ mod tests {
                 uuid: info.uuid.clone(),
                 data: updated,
                 actor_uuid: Some(editor_uuid.to_string()),
+                held: None,
             },
         )
         .await;
@@ -5197,6 +5534,206 @@ mod tests {
         cleanup_vauban_group(&pool, &ug.uuid).await;
     }
 
+    /// The version of a rule cannot be read (its row is held longer than the
+    /// database waits): the edit is refused with the cause, nothing is saved.
+    #[tokio::test]
+    async fn attack_an_edit_whose_version_cannot_be_read_saves_nothing() {
+        let pool = test_pool().await;
+        let ug = create_test_vauban_group(&pool, &unique_name("ar_held_ug")).await;
+        let ag = create_test_asset_group(&pool, &unique_name("ar_held_ag")).await;
+        let data = AccessRuleData {
+            name: unique_name("ar_held"),
+            description: None,
+            user_group_id: ug.id,
+            asset_group_id: ag.id,
+            allowed_protocols: vec!["mcp".to_string()],
+            valid_from: None,
+            valid_until: None,
+            require_mfa: false,
+            require_approval: true,
+            max_session_duration: None,
+            is_active: true,
+            priority: 7,
+            mcp_allowed_tools: None,
+            mcp_hitl_tools: None,
+            mcp_require_plan_tools: None,
+            mcp_drift_iam: "suspend_group".into(),
+        };
+        let create = AccessRequest::CreateAccessRule {
+            data: data.clone(),
+            actor_uuid: None,
+        };
+        let AccessResponse::AccessRule(Ok(rule)) = handle_access_request(&pool, create).await
+        else {
+            panic!("not created");
+        };
+        let url = std::env::var("DATABASE_URL").unwrap_or_else(|_| {
+            "postgresql://vauban_test:vauban_test@localhost/vauban_test".to_string()
+        });
+        let hurried = format!("{url}?options=-cstatement_timeout%3D1000");
+        let hurried = crate::db::create_pool_sandboxed(&hurried, 1).unwrap();
+        let mut holder = pool.get().await.unwrap();
+        diesel::sql_query("BEGIN")
+            .execute(&mut holder)
+            .await
+            .unwrap();
+        diesel::sql_query("SELECT 1 FROM access_rules WHERE uuid = $1 FOR UPDATE")
+            .bind::<diesel::sql_types::Uuid, _>(Uuid::parse_str(&rule.uuid).unwrap())
+            .execute(&mut holder)
+            .await
+            .unwrap();
+        let edit = AccessRequest::UpdateAccessRule {
+            uuid: rule.uuid.clone(),
+            data: AccessRuleData {
+                require_approval: false,
+                priority: 1,
+                ..data
+            },
+            actor_uuid: None,
+            held: Some(rule.updated_at.clone()),
+        };
+        let answer = handle_access_request(&hurried, edit).await;
+        diesel::sql_query("ROLLBACK")
+            .execute(&mut holder)
+            .await
+            .unwrap();
+        drop(holder);
+        match answer {
+            AccessResponse::AccessRule(Err(e)) => assert!(e.contains("statement timeout"), "{e}"),
+            other => panic!("{other:?}"),
+        }
+        let get = AccessRequest::GetAccessRule {
+            uuid: rule.uuid.clone(),
+        };
+        let AccessResponse::AccessRule(Ok(kept)) = handle_access_request(&pool, get).await else {
+            panic!("not read");
+        };
+        assert!(kept.require_approval && kept.priority == 7);
+        assert_eq!(kept.updated_at, rule.updated_at);
+        cleanup_rule(&pool, &rule.uuid).await;
+        cleanup_asset_group(&pool, &ag.uuid).await;
+        cleanup_vauban_group(&pool, &ug.uuid).await;
+    }
+
+    /// Battle: edits made from one version at the same time: one is
+    /// written, the others change nothing and say why. Without a version,
+    /// MCP is never taken from a rule that grants it, and a rule of the
+    /// other protocols is written each time.
+    #[tokio::test]
+    async fn battle_two_edits_of_one_version_keep_one() {
+        let pool = test_pool().await;
+        let ug = create_test_vauban_group(&pool, &unique_name("ar_cas_ug")).await;
+        let ag = create_test_asset_group(&pool, &unique_name("ar_cas_ag")).await;
+        let data = AccessRuleData {
+            name: unique_name("ar_cas"),
+            description: None,
+            user_group_id: ug.id,
+            asset_group_id: ag.id,
+            allowed_protocols: vec!["mcp".to_string()],
+            valid_from: None,
+            valid_until: None,
+            require_mfa: false,
+            require_approval: false,
+            max_session_duration: None,
+            is_active: true,
+            priority: 0,
+            mcp_allowed_tools: None,
+            mcp_hitl_tools: None,
+            mcp_require_plan_tools: None,
+            mcp_drift_iam: "suspend_group".into(),
+        };
+        let create = AccessRequest::CreateAccessRule {
+            data: data.clone(),
+            actor_uuid: None,
+        };
+        let AccessResponse::AccessRule(Ok(rule)) = handle_access_request(&pool, create).await
+        else {
+            panic!("not created");
+        };
+        let edit = |priority: i32, held: Option<String>| {
+            handle_access_request(
+                &pool,
+                AccessRequest::UpdateAccessRule {
+                    uuid: rule.uuid.clone(),
+                    data: AccessRuleData {
+                        priority,
+                        ..data.clone()
+                    },
+                    actor_uuid: None,
+                    held,
+                },
+            )
+        };
+        let held = || Some(rule.updated_at.clone());
+        let answers: [AccessResponse; 4] = tokio::join!(
+            edit(1, held()),
+            edit(2, held()),
+            edit(3, held()),
+            edit(4, held())
+        )
+        .into();
+        let written: Vec<i32> = answers
+            .iter()
+            .filter_map(|a| match a {
+                AccessResponse::AccessRule(Ok(info)) => Some(info.priority),
+                AccessResponse::AccessRule(Err(e)) => {
+                    assert_eq!(e, shared::mcp_policy::RULE_CHANGED_SINCE);
+                    None
+                }
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(written.len(), 1, "{answers:?}");
+        let get = AccessRequest::GetAccessRule {
+            uuid: rule.uuid.clone(),
+        };
+        let AccessResponse::AccessRule(Ok(kept)) = handle_access_request(&pool, get).await else {
+            panic!("not read");
+        };
+        assert_eq!(kept.priority, written[0]);
+        let ssh = AccessRuleData {
+            allowed_protocols: vec!["ssh".to_string()],
+            ..data.clone()
+        };
+        let blind = AccessRequest::UpdateAccessRule {
+            uuid: rule.uuid.clone(),
+            data: ssh.clone(),
+            actor_uuid: None,
+            held: None,
+        };
+        assert!(matches!(
+            handle_access_request(&pool, blind).await,
+            AccessResponse::AccessRule(Err(e)) if e == shared::mcp_policy::RULE_CHANGED_SINCE
+        ));
+        {
+            let mut conn = pool.get().await.unwrap();
+            diesel::update(access_rules::table)
+                .filter(access_rules::uuid.eq(Uuid::parse_str(&rule.uuid).unwrap()))
+                .set(access_rules::allowed_protocols.eq(vec![Some("ssh")]))
+                .execute(&mut conn)
+                .await
+                .unwrap();
+        }
+        for priority in [5, 6] {
+            let edit = AccessRequest::UpdateAccessRule {
+                uuid: rule.uuid.clone(),
+                data: AccessRuleData {
+                    priority,
+                    ..ssh.clone()
+                },
+                actor_uuid: None,
+                held: None,
+            };
+            assert!(matches!(
+                handle_access_request(&pool, edit).await,
+                AccessResponse::AccessRule(Ok(info)) if info.priority == priority
+            ));
+        }
+        cleanup_rule(&pool, &rule.uuid).await;
+        cleanup_asset_group(&pool, &ag.uuid).await;
+        cleanup_vauban_group(&pool, &ug.uuid).await;
+    }
+
     #[tokio::test]
     async fn test_list_access_rules() {
         let pool = test_pool().await;
@@ -5221,9 +5758,11 @@ mod tests {
             create_test_rule(&pool, &unique_name("rule_eq_a"), ug.id, ag1.id, vec!["ssh"]).await;
         let r2 =
             create_test_rule(&pool, &unique_name("rule_eq_b"), ug.id, ag2.id, vec!["rdp"]).await;
-        let uuids_1 = collect_access_rule_uuids_paged(&pool, 50).await;
-        let uuids_256 = collect_access_rule_uuids_paged(&pool, 256).await;
-        assert_eq!(uuids_1, uuids_256);
+        assert_paging_complete(
+            |limit| collect_access_rule_uuids_paged(&pool, limit),
+            &[r1.uuid.clone(), r2.uuid.clone()],
+        )
+        .await;
         cleanup_rule(&pool, &r1.uuid).await;
         cleanup_rule(&pool, &r2.uuid).await;
         cleanup_asset_group(&pool, &ag1.uuid).await;
@@ -5331,7 +5870,8 @@ mod tests {
     #[tokio::test]
     async fn test_list_user_groups_pagination_equivalence() {
         let pool = test_pool().await;
-        let user_id = ensure_test_user(&pool).await;
+        // A user of its own: other tests add the shared one to groups.
+        let user_id = insert_test_user(&pool, &unique_name("u_ug_eq")).await;
         let g1 = create_test_vauban_group(&pool, &unique_name("vg_ug_eq_a")).await;
         let g2 = create_test_vauban_group(&pool, &unique_name("vg_ug_eq_b")).await;
         handle_access_request(
@@ -5523,7 +6063,8 @@ mod tests {
     #[tokio::test]
     async fn test_list_accessible_groups_pagination_equivalence() {
         let pool = test_pool().await;
-        let user_id = ensure_test_user(&pool).await;
+        // A user of its own: other tests add the shared one to groups.
+        let user_id = insert_test_user(&pool, &unique_name("u_lag_eq")).await;
         let ug_name = unique_name("ug_lag_eq");
         let ag_name = unique_name("ag_lag_eq");
         let ug = create_test_vauban_group(&pool, &ug_name).await;
@@ -5590,9 +6131,11 @@ mod tests {
     async fn test_list_user_group_options_pagination_equivalence() {
         let pool = test_pool().await;
         let _g = create_test_vauban_group(&pool, &unique_name("vg_opt_eq")).await;
-        let ids_1 = collect_user_group_option_ids_paged(&pool, 50).await;
-        let ids_256 = collect_user_group_option_ids_paged(&pool, 256).await;
-        assert_eq!(ids_1, ids_256);
+        assert_paging_complete(
+            |limit| collect_user_group_option_ids_paged(&pool, limit),
+            &[_g.id],
+        )
+        .await;
         cleanup_vauban_group(&pool, &_g.uuid).await;
     }
 
@@ -5600,9 +6143,11 @@ mod tests {
     async fn test_list_asset_group_options_pagination_equivalence() {
         let pool = test_pool().await;
         let _g = create_test_asset_group(&pool, &unique_name("ag_opt_eq")).await;
-        let ids_1 = collect_asset_group_option_ids_paged(&pool, 50).await;
-        let ids_256 = collect_asset_group_option_ids_paged(&pool, 256).await;
-        assert_eq!(ids_1, ids_256);
+        assert_paging_complete(
+            |limit| collect_asset_group_option_ids_paged(&pool, limit),
+            &[_g.id],
+        )
+        .await;
         cleanup_asset_group(&pool, &_g.uuid).await;
     }
 
@@ -8150,11 +8695,176 @@ mod tests {
         cleanup_vauban_group(&pool, &ug.uuid).await;
     }
 
+    /// A database that does not answer is no withdrawn right: access says
+    /// that it could not tell, and never "no" nor "no tool".
+    #[tokio::test]
+    async fn attack_a_database_failure_is_not_a_right_withdrawn() {
+        let pool = test_pool().await;
+        let user = Uuid::new_v4().to_string();
+        let asset = Uuid::new_v4().to_string();
+        let mut conn = pool.get().await.unwrap();
+        // A user and a server that do not exist have no tool, and no access.
+        assert!(matches!(
+            compute_mcp_effective_tools(&mut conn, &user, &asset).await,
+            Err(ToolsError::Gone(_))
+        ));
+        assert!(matches!(
+            handle_check_access_by_uuid(&mut conn, &user, &asset, "mcp").await,
+            AccessResponse::AccessChecked(AccessCheckResult { allowed: false, .. })
+        ));
+        // Every table out of sight: each read fails.
+        diesel::sql_query("SET search_path TO nowhere")
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        assert!(matches!(
+            compute_mcp_effective_tools(&mut conn, &user, &asset).await,
+            Err(ToolsError::Database(_))
+        ));
+        assert!(matches!(
+            handle_check_access_by_uuid(&mut conn, &user, &asset, "mcp").await,
+            AccessResponse::Error(_)
+        ));
+        diesel::sql_query("RESET search_path")
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        drop(conn);
+        // The same through the request a visit's recheck sends: the server
+        // is unknown to a database that answers, so it has no tool.
+        let out = handle_access_request(
+            &pool,
+            AccessRequest::ComputeMcpEffectiveTools {
+                user_uuid: user,
+                asset_uuid: asset,
+            },
+        )
+        .await;
+        assert!(matches!(out, AccessResponse::McpEffectiveTools { tools } if tools.is_empty()));
+    }
+
+    /// Whichever read fails on the way to the answer, access says that it
+    /// could not tell, on both questions the proxy and web ask.
+    #[tokio::test]
+    async fn attack_no_failed_read_is_a_right_withdrawn() {
+        use crate::schema::assets;
+        let one_connection = |url: &str| -> DbPool {
+            Pool::builder(AsyncDieselConnectionManager::<AsyncPgConnection>::new(url))
+                .max_size(1)
+                .build()
+                .unwrap()
+        };
+        let url = std::env::var("DATABASE_URL").unwrap_or_else(|_| {
+            "postgresql://vauban_test:vauban_test@localhost/vauban_test".to_string()
+        });
+        let pool = test_pool().await;
+        let fx = make_vsa_fixture(&pool, "mcp_unread", vec!["mcp"]).await;
+        let mut conn = pool.get().await.unwrap();
+        let asset: Uuid = diesel::update(assets::table.filter(assets::id.eq(fx.asset_id)))
+            .set(assets::connection_config.eq(serde_json::json!({"allowed_tools": ["echo"]})))
+            .returning(assets::uuid)
+            .get_result(&mut conn)
+            .await
+            .unwrap();
+        let (user, asset) = (fx.user_uuid.clone(), asset.to_string());
+        // A server that is not there, or no name of one, has no tool.
+        for gone in [Uuid::new_v4().to_string(), "no-uuid".to_string()] {
+            assert!(matches!(
+                compute_mcp_effective_tools(&mut conn, &user, &gone).await,
+                Err(ToolsError::Gone(_))
+            ));
+        }
+        for table in [
+            "users",
+            "assets",
+            "user_groups",
+            "asset_asset_groups",
+            "access_rules",
+        ] {
+            // Hides the real table from this connection only, new each time:
+            // a query it already prepared would still read the real one.
+            let own = one_connection(&url);
+            let mut conn = own.get().await.unwrap();
+            diesel::sql_query(format!("CREATE TEMP TABLE {table} (nothing int)"))
+                .execute(&mut conn)
+                .await
+                .unwrap();
+            let tools = compute_mcp_effective_tools(&mut conn, &user, &asset).await;
+            let access = handle_check_access_by_uuid(&mut conn, &user, &asset, "mcp").await;
+            // The other protocols are answered a denial, as ever.
+            for protocol in ["ssh", "rdp", "sftp", "postgresql", "iacs_tunnel"] {
+                let other = handle_check_access_by_uuid(&mut conn, &user, &asset, protocol).await;
+                assert!(
+                    matches!(
+                        other,
+                        AccessResponse::AccessChecked(AccessCheckResult { allowed: false, .. })
+                    ),
+                    "{table} {protocol}: {other:?}"
+                );
+            }
+            assert!(
+                matches!(tools, Err(ToolsError::Database(_))),
+                "{table}: {tools:?}"
+            );
+            assert!(
+                matches!(access, AccessResponse::Error(_)),
+                "{table}: {access:?}"
+            );
+        }
+        assert!(matches!(
+            handle_check_access_by_uuid(&mut conn, &user, &asset, "mcp").await,
+            AccessResponse::AccessChecked(AccessCheckResult { allowed: true, .. })
+        ));
+        drop(conn);
+        cleanup_vsa_fixture(&pool, &fx).await;
+
+        // The whole request, over a database whose tables are out of reach.
+        let blind = one_connection(&format!("{url}?options=-csearch_path%3Dnowhere"));
+        let out = handle_access_request(
+            &blind,
+            AccessRequest::ComputeMcpEffectiveTools {
+                user_uuid: user,
+                asset_uuid: asset,
+            },
+        )
+        .await;
+        assert!(matches!(out, AccessResponse::Error(_)), "{out:?}");
+    }
+
+    /// Attack: a rule the database could not give is not said missing:
+    /// vauban-web would write in the log that it is deleted, or never made.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn attack_a_rule_that_cannot_be_read_is_not_said_missing() {
+        let url = std::env::var("DATABASE_URL").unwrap_or_else(|_| {
+            "postgresql://vauban_test:vauban_test@localhost/vauban_test".to_string()
+        });
+        let ask = async |pool: &DbPool| {
+            let uuid = Uuid::new_v4().to_string();
+            let out = handle_access_request(pool, AccessRequest::GetAccessRule { uuid }).await;
+            let AccessResponse::AccessRule(Err(said)) = out else {
+                panic!("{out:?}")
+            };
+            said
+        };
+        let missing = ask(&test_pool().await).await;
+        assert!(missing.contains("not found"), "{missing}");
+        let blind = format!("{url}?options=-csearch_path%3Dnowhere");
+        let blind = AsyncDieselConnectionManager::<AsyncPgConnection>::new(&blind);
+        let blind = ask(&Pool::builder(blind).max_size(1).build().unwrap()).await;
+        assert!(
+            blind.starts_with("Access rule could not be read"),
+            "{blind}"
+        );
+        assert!(!blind.to_lowercase().contains("not found"), "{blind}");
+    }
+
     /// Battle: readers compute the MCP effective tools while a writer flips
     /// two rules together in one transaction. Every read sees one side of
     /// the flip, never a torn mix (which would intersect to nothing).
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn battle_mcp_effective_tools_vs_rule_mutation_under_contention() {
+        // The flips write tool names on rules: the boot prune runs apart.
+        let _shared = crate::test_isolation::RULE_CATALOGUE.read().await;
         use super::compute_mcp_effective_tools;
         use crate::schema::assets;
         use diesel_async::AsyncConnection;
@@ -8307,6 +9017,8 @@ mod tests {
         use chrono::Utc;
         use shared::mcp_policy::McpRuleToolColumns;
 
+        use crate::test_isolation::RULE_CATALOGUE;
+
         type FormTools = (
             Option<Vec<String>>,
             Option<Vec<String>>,
@@ -8412,6 +9124,7 @@ mod tests {
 
         #[tokio::test]
         async fn mcp_rule_tools_create_and_update_refuse_unapproved_names() {
+            let _shared = RULE_CATALOGUE.read().await;
             let pool = test_pool().await;
             let (ug, ag, asset_id) = mcp_fixture(&pool, "mrt_write", &["echo"]).await;
             let name = unique_name("mrt_write_rule");
@@ -8481,6 +9194,7 @@ mod tests {
                         uuid: rule.uuid.clone(),
                         data: mcp_rule_data(&name, ug.id, ag.id, tools),
                         actor_uuid: None,
+                        held: None,
                     },
                 )
                 .await
@@ -8509,6 +9223,7 @@ mod tests {
                     uuid: rule.uuid.clone(),
                     data: mcp_rule_data(&name, ug.id, other_ag.id, (names(&["echo"]), None, None)),
                     actor_uuid: None,
+                    held: None,
                 },
             )
             .await
@@ -8550,6 +9265,7 @@ mod tests {
 
         #[tokio::test]
         async fn mcp_rule_tools_prune_rewrites_every_rule_of_one_group() {
+            let _shared = RULE_CATALOGUE.read().await;
             let pool = test_pool().await;
             let (ug, ag, asset_id) = mcp_fixture(&pool, "mrt_two", &["echo", "purge"]).await;
             let ug2 = create_test_vauban_group(&pool, &unique_name("mrt_two_ug2")).await;
@@ -8589,6 +9305,7 @@ mod tests {
 
         #[tokio::test]
         async fn mcp_rule_tools_prune_follows_quarantine_regroup_and_delete() {
+            let _shared = RULE_CATALOGUE.read().await;
             let pool = test_pool().await;
             let (ug, ag, asset_id) =
                 mcp_fixture(&pool, "mrt_prune", &["echo", "purge", "read"]).await;
@@ -8685,6 +9402,7 @@ mod tests {
                         (names(&["echo"]), names(&["echo"]), None),
                     ),
                     actor_uuid: None,
+                    held: None,
                 },
             )
             .await
@@ -8724,6 +9442,7 @@ mod tests {
 
         #[tokio::test]
         async fn mcp_rule_tools_boot_prune_clears_a_seeded_leftover() {
+            let _alone = RULE_CATALOGUE.write().await;
             let pool = test_pool().await;
             let (ug, ag, asset_id) = mcp_fixture(&pool, "mrt_boot", &["echo"]).await;
             let rule = create_test_rule(
@@ -8763,6 +9482,7 @@ mod tests {
         /// catalogue cannot land after the prune: at the end no rule names it.
         #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
         async fn battle_mcp_rule_tools_writes_vs_quarantine_prune() {
+            let _shared = RULE_CATALOGUE.read().await;
             use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
             let pool = test_pool().await;
             let url = std::env::var("DATABASE_URL").unwrap_or_else(|_| {
@@ -8811,6 +9531,7 @@ mod tests {
                                         (names(&["echo", "purge"]), names(&["purge"]), None),
                                     ),
                                     actor_uuid: None,
+                                    held: None,
                                 },
                             )
                             .await;

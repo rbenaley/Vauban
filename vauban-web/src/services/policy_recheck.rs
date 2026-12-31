@@ -1,4 +1,4 @@
-//! Lot 0 policy recheck — mid-session access_rule / expires_at enforcement.
+//! Policy recheck — mid-session access_rule / expires_at enforcement.
 //!
 //! Spec: `docs/specs/vauban-mcp/07-lot0-prerequis.md` (L0-1 … L0-8).
 //! Plan fix 0.1: MFA/approval cut only on **false → true** delta
@@ -37,7 +37,7 @@ fn shared_policy_flags() -> &'static Mutex<PolicyFlagTracker> {
     TRACKER.get_or_init(|| Mutex::new(PolicyFlagTracker::default()))
 }
 
-/// Normative Lot 0 poll interval.
+/// Normative poll interval.
 pub const RECHECK_INTERVAL: Duration = Duration::from_secs(30);
 
 /// Consecutive Access IPC errors before fail-closed terminate.
@@ -47,9 +47,17 @@ pub const ACCESS_FAILURE_CUTOFF: u32 = 3;
 pub struct FailureTracker {
     /// session uuid → consecutive Access IPC failures
     by_session: HashMap<Uuid, u32>,
+    /// The last pass did not read the sessions, or not end an MCP visit.
+    database_failed: bool,
 }
 
 impl FailureTracker {
+    /// Whether the database refused the last pass its sessions, or the end of
+    /// an MCP visit.
+    pub(crate) fn database_failed(&self) -> bool {
+        self.database_failed
+    }
+
     fn record_ok(&mut self, id: Uuid) {
         self.by_session.remove(&id);
     }
@@ -97,6 +105,23 @@ impl PolicyFlagTracker {
         }
     }
 
+    /// What the rule asked for when the visit opened, for a visit no pass saw
+    /// yet: a change made before the first pass, or while vauban-web
+    /// restarted, is one too.
+    fn opened_with(&mut self, id: Uuid, asks: PolicyFlags) {
+        self.by_session.entry(id).or_insert(asks);
+    }
+
+    /// The cut for `reason` failed: the next pass finds the change again.
+    fn rearm(&mut self, id: Uuid, reason: &str) {
+        if let Some(flags) = self.by_session.get_mut(&id) {
+            match reason {
+                "approval_now_required" => flags.require_approval = false,
+                _ => flags.require_mfa = false,
+            }
+        }
+    }
+
     fn forget(&mut self, id: Uuid) {
         self.by_session.remove(&id);
     }
@@ -106,7 +131,7 @@ impl PolicyFlagTracker {
     }
 }
 
-/// Spawn the Lot 0 policy recheck loop.
+/// Spawn the policy recheck loop.
 pub fn spawn_policy_recheck(state: AppState) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(RECHECK_INTERVAL);
@@ -115,7 +140,8 @@ pub fn spawn_policy_recheck(state: AppState) -> tokio::task::JoinHandle<()> {
         let mut failures = FailureTracker::default();
         loop {
             tick.tick().await;
-            recheck_tick(&state, &mut failures).await;
+            let pass = recheck_tick(&state, &mut failures);
+            crate::services::mcp_recheck::cut_then_decide_apart(&state, pass).await;
         }
     })
 }
@@ -127,9 +153,11 @@ pub async fn recheck_tick(
     state: &AppState,
     failures: &mut FailureTracker,
 ) -> (usize, usize, usize) {
-    let mut flags = shared_policy_flags().lock().await;
-    let (cut, filled) = run_once(state, failures, &mut flags).await;
-    drop(flags);
+    // No MCP visit stays open while the audit answers for another, and no
+    // administrator's change waits for it: the flags are free by then.
+    let (cut, filled) =
+        crate::services::mcp_recheck::cut_then_decide(state, run_once_shared(state, failures))
+            .await;
     let resent = crate::services::session_termination::resend_lost_terminates(state).await;
     if cut > 0 || filled > 0 || resent > 0 {
         tracing::info!(cut, filled, resent, "policy_recheck: tick complete");
@@ -155,6 +183,7 @@ pub(crate) async fn run_once(
 ) -> (usize, usize) {
     let mut cut = 0usize;
     let mut filled = 0usize;
+    failures.database_failed = true;
 
     let mut conn = match state.db_pool.get().await {
         Ok(c) => c,
@@ -202,6 +231,11 @@ pub(crate) async fn run_once(
         }
     };
 
+    // Given back before the access service is asked and visits are cut: each
+    // write below takes its own.
+    drop(conn);
+    failures.database_failed = false;
+
     let now = Utc::now();
     let access = &state.access_client;
     let live_ids: std::collections::HashSet<Uuid> = rows.iter().map(|(s, ..)| s.uuid).collect();
@@ -219,7 +253,7 @@ pub(crate) async fn run_once(
             } else {
                 "user_disabled"
             };
-            if terminate(state, &session, reason).await {
+            if terminate(state, failures, &session, reason).await {
                 failures.forget(sid);
                 policy_flags.forget(sid);
                 cut += 1;
@@ -230,14 +264,7 @@ pub(crate) async fn run_once(
         // Soft-fill legacy IACS NULL expires_at once (L0-4 migration soft).
         if session.session_type == SessionType::IacsTunnel && session.expires_at.is_none() {
             let new_exp = now + ChronoDuration::seconds(i64::from(DEFAULT_IACS_SESSION_SECONDS));
-            match diesel::update(proxy_sessions::table.filter(proxy_sessions::uuid.eq(sid)))
-                .set((
-                    proxy_sessions::expires_at.eq(Some(new_exp)),
-                    proxy_sessions::max_session_duration.eq(Some(DEFAULT_IACS_SESSION_SECONDS)),
-                ))
-                .execute(&mut conn)
-                .await
-            {
+            match set_horizon(state, sid, new_exp, DEFAULT_IACS_SESSION_SECONDS).await {
                 Ok(n) if n > 0 => {
                     filled += 1;
                     tracing::info!(
@@ -253,7 +280,7 @@ pub(crate) async fn run_once(
             }
             // Re-load horizon for this tick: treat as newly set.
             if now >= new_exp {
-                if terminate(state, &session, "expired").await {
+                if terminate(state, failures, &session, "expired").await {
                     failures.forget(sid);
                     policy_flags.forget(sid);
                     cut += 1;
@@ -263,7 +290,7 @@ pub(crate) async fn run_once(
         } else if let Some(exp) = session.expires_at
             && now >= exp
         {
-            if terminate(state, &session, "expired").await {
+            if terminate(state, failures, &session, "expired").await {
                 failures.forget(sid);
                 policy_flags.forget(sid);
                 cut += 1;
@@ -290,44 +317,45 @@ pub(crate) async fn run_once(
             Ok(result) if result.allowed => {
                 failures.record_ok(sid);
                 // Tighten expires_at if rule duration shrank (L0-8).
-                if let Some(rule_secs) = result.max_session_duration {
+                // An MCP visit keeps the duration its approver granted, and a
+                // zero limit is none.
+                let rule_secs = if session.session_type == SessionType::Mcp {
+                    crate::services::mcp_session::cap_on_visit(
+                        result.max_session_duration,
+                        &session.metadata,
+                    )
+                } else {
+                    result.max_session_duration
+                };
+                if let Some(rule_secs) = rule_secs {
                     let anchor = session.connected_at.unwrap_or(session.created_at);
                     let rule_exp = anchor + ChronoDuration::seconds(i64::from(rule_secs));
                     let should_advance = match session.expires_at {
                         None => true,
                         Some(cur) => rule_exp < cur,
                     };
-                    if should_advance {
-                        let _ = diesel::update(
-                            proxy_sessions::table.filter(proxy_sessions::uuid.eq(sid)),
-                        )
-                        .set((
-                            proxy_sessions::expires_at.eq(Some(rule_exp)),
-                            proxy_sessions::max_session_duration.eq(Some(rule_secs)),
-                        ))
-                        .execute(&mut conn)
-                        .await;
-                        // MCP proxy keeps a local expires_at — push shrink now.
-                        if session.session_type == SessionType::Mcp
-                            && let Some(ref proxy) = state.proxy_mcp
-                        {
-                            let req = crate::ipc::McpSessionUpdateRequest {
-                                session_id: sid.to_string(),
-                                allowed_tools: None,
-                                tool_constraints_json: "{}".to_string(),
-                                envelope_max_calls:
-                                    crate::services::mcp_session::ENVELOPE_MAX_CALLS,
-                                envelope_window_seconds:
-                                    crate::services::mcp_session::ENVELOPE_WINDOW_SECONDS,
-                                // Empty = do not clobber live on_exceed (e.g. suspend).
-                                envelope_on_exceed: String::new(),
-                                expires_at: Some(
-                                    rule_exp.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
-                                ),
-                            };
-                            let _ = proxy.update_session(req);
+                    // Told its new end, the proxy would end the visit itself,
+                    // as over in time and with nobody's name: it is cut
+                    // instead. A cut refused, or left to a change, is found
+                    // again as it is.
+                    if should_advance && now >= rule_exp && session.session_type == SessionType::Mcp
+                    {
+                        if terminate(state, failures, &session, "duration_reduced").await {
+                            failures.forget(sid);
+                            policy_flags.forget(sid);
+                            cut += 1;
                         }
-                        if now >= rule_exp && terminate(state, &session, "duration_reduced").await {
+                        continue;
+                    }
+                    if should_advance {
+                        let _ = set_horizon(state, sid, rule_exp, rule_secs).await;
+                        // MCP proxy keeps a local expires_at — push shrink now.
+                        if session.session_type == SessionType::Mcp {
+                            crate::services::mcp_recheck::push_end(state, sid, rule_exp);
+                        }
+                        if now >= rule_exp
+                            && terminate(state, failures, &session, "duration_reduced").await
+                        {
                             failures.forget(sid);
                             policy_flags.forget(sid);
                             cut += 1;
@@ -341,17 +369,31 @@ pub(crate) async fn run_once(
                     require_mfa: result.require_mfa,
                     require_approval: result.require_approval,
                 };
-                if let Some(reason) = policy_flags.evaluate_newly_required(sid, flags)
-                    && terminate(state, &session, reason).await
+                if session.session_type == SessionType::Mcp
+                    && let Some(at_open) =
+                        crate::services::mcp_session::RuleAsks::at_open(&session.metadata)
                 {
-                    failures.forget(sid);
-                    policy_flags.forget(sid);
-                    cut += 1;
+                    policy_flags.opened_with(
+                        sid,
+                        PolicyFlags {
+                            require_mfa: at_open.mfa,
+                            require_approval: at_open.approval,
+                        },
+                    );
+                }
+                if let Some(reason) = policy_flags.evaluate_newly_required(sid, flags) {
+                    if terminate(state, failures, &session, reason).await {
+                        failures.forget(sid);
+                        policy_flags.forget(sid);
+                        cut += 1;
+                    } else if session.session_type == SessionType::Mcp {
+                        policy_flags.rearm(sid, reason);
+                    }
                 }
             }
             Ok(_) => {
                 // Access denied — rule withdrawn / no longer matches.
-                if terminate(state, &session, "access_revoked").await {
+                if terminate(state, failures, &session, "access_revoked").await {
                     failures.forget(sid);
                     policy_flags.forget(sid);
                     cut += 1;
@@ -364,7 +406,7 @@ pub(crate) async fn run_once(
                     "policy_recheck: Access IPC error"
                 );
                 if failures.record_err(sid)
-                    && terminate(state, &session, "access_unreachable").await
+                    && terminate(state, failures, &session, "access_unreachable").await
                 {
                     failures.forget(sid);
                     policy_flags.forget(sid);
@@ -381,8 +423,44 @@ pub(crate) async fn run_once(
     (cut, filled)
 }
 
-async fn terminate(state: &AppState, session: &ProxySession, reason: &str) -> bool {
-    match crate::services::session_termination::terminate_live_session(state, session, reason).await
+/// Write when a session ends and the duration that says so.
+async fn set_horizon(
+    state: &AppState,
+    session: Uuid,
+    end: chrono::DateTime<Utc>,
+    duration_secs: i32,
+) -> Result<usize, String> {
+    use crate::schema::proxy_sessions;
+    let mut conn = state.db_pool.get().await.map_err(|e| e.to_string())?;
+    diesel::update(proxy_sessions::table.filter(proxy_sessions::uuid.eq(session)))
+        .set((
+            proxy_sessions::expires_at.eq(Some(end)),
+            proxy_sessions::max_session_duration.eq(Some(duration_secs)),
+        ))
+        .execute(&mut conn)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+async fn terminate(
+    state: &AppState,
+    failures: &mut FailureTracker,
+    session: &ProxySession,
+    reason: &str,
+) -> bool {
+    if session.session_type == SessionType::Mcp
+        && crate::services::mcp_change::left_to_a_change(state, reason)
+    {
+        return false;
+    }
+    // An automatic check: no human made this decision.
+    match crate::services::session_termination::terminate_live_session(
+        state,
+        session,
+        reason,
+        crate::services::mcp_recheck::pass_decided_by(),
+    )
+    .await
     {
         Ok(_) => {
             tracing::info!(
@@ -396,6 +474,7 @@ async fn terminate(state: &AppState, session: &ProxySession, reason: &str) -> bo
             true
         }
         Err(e) => {
+            failures.database_failed |= session.session_type == SessionType::Mcp;
             tracing::warn!(
                 session_uuid = %session.uuid,
                 error = %e,

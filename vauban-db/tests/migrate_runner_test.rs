@@ -764,6 +764,7 @@ fn sftp_migration_up_then_down_round_trip() {
     use diesel::migration::MigrationSource;
     let source = FileBasedMigrations::from_path(migrations_dir()).expect("migrations dir");
     let _ = MigrationSource::<diesel::pg::Pg>::migrations(&source).expect("list");
+    let applied = tracked_versions(&mut conn).len();
     let mut guard = 0;
     while tracked_versions(&mut conn)
         .iter()
@@ -771,7 +772,10 @@ fn sftp_migration_up_then_down_round_trip() {
     {
         conn.revert_last_migration(source.clone()).expect("revert");
         guard += 1;
-        assert!(guard < 10, "revert loop did not reach the SFTP migration");
+        assert!(
+            guard <= applied,
+            "revert loop did not reach the SFTP migration"
+        );
     }
 
     let table = text_rows(
@@ -952,6 +956,458 @@ fn battle_concurrent_inserts_of_one_secret_hash() {
     assert_eq!(rows, vec!["1".to_string()]);
 }
 
+// ==================== MCP decisions and recording seals (20261228090000) ====================
+
+/// The one migration that a database of the released version misses.
+const MCP_VERSION: &str = "20261228090000";
+
+/// The migrations up to (not including) `version`, in a temporary tree.
+fn migrations_before(version: &str) -> (tempfile::TempDir, FileBasedMigrations) {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    copy_migrations_tree(&migrations_dir(), tmp.path());
+    for entry in std::fs::read_dir(tmp.path()).expect("read copy") {
+        let path = entry.expect("dir entry").path();
+        let name = path.file_name().unwrap().to_string_lossy().to_string();
+        if name.as_str() >= version {
+            std::fs::remove_dir_all(&path).expect("drop later migration");
+        }
+    }
+    let source = FileBasedMigrations::from_path(tmp.path()).expect("file-based source");
+    (tmp, source)
+}
+
+fn id_of(conn: &mut PgConnection, query: &str) -> i32 {
+    #[derive(QueryableByName)]
+    struct Id {
+        #[diesel(sql_type = diesel::sql_types::Integer)]
+        id: i32,
+    }
+    diesel::sql_query(query)
+        .get_result::<Id>(conn)
+        .expect(query)
+        .id
+}
+
+fn visit(
+    conn: &mut PgConnection,
+    (user, asset): (i32, i32),
+    kind: &str,
+    status: &str,
+    authors: &str,
+) -> i32 {
+    id_of(
+        conn,
+        &format!(
+            "INSERT INTO proxy_sessions (user_id, asset_id, credential_id, credential_username, \
+             session_type, status, client_ip, decision_id, decision_by_id, decision_removal_by_id) \
+             VALUES ({user}, {asset}, 'c', 'u', '{kind}', '{status}', '192.0.2.10', {authors}) \
+             RETURNING id"
+        ),
+    )
+}
+
+fn authors_of(conn: &mut PgConnection, visit: i32) -> String {
+    text_rows(
+        conn,
+        &format!(
+            "SELECT coalesce(decision_by_id::text, '-') || '/' || \
+             coalesce(decision_removal_by_id::text, '-') AS item \
+             FROM proxy_sessions WHERE id = {visit}"
+        ),
+    )
+    .join("")
+}
+
+/// A decision's author cannot be hard-deleted while the decision is on
+/// record (the exclusion from reviewing it would vanish with the row);
+/// once the visit is gone, the user can be.
+#[test]
+fn a_decisions_author_is_not_hard_deleted_from_under_it() {
+    let db = ScratchDb::create("authors_kept");
+    let mut conn = db.connect();
+    run(&mut conn).expect("fresh migrate");
+    let (subject, asset) = seed_user_and_asset(&mut conn, "ak_s");
+    for column in ["decision_by_id", "decision_removal_by_id"] {
+        let (author, _) = seed_user_and_asset(&mut conn, &format!("ak_{column}"));
+        let authors = if column == "decision_by_id" {
+            format!("'D-1', {author}, NULL")
+        } else {
+            format!("NULL, NULL, {author}")
+        };
+        let v = visit(&mut conn, (subject, asset), "mcp", "terminated", &authors);
+        let refused = conn.batch_execute(&format!("DELETE FROM users WHERE id = {author}"));
+        assert!(
+            refused
+                .as_ref()
+                .is_err_and(|e| e.to_string().contains("foreign key")),
+            "{column}: {refused:?}"
+        );
+        assert!(
+            authors_of(&mut conn, v).contains(&author.to_string()),
+            "{column}: the author stays on the decision"
+        );
+        conn.batch_execute(&format!("DELETE FROM proxy_sessions WHERE id = {v}"))
+            .unwrap();
+        conn.batch_execute(&format!("DELETE FROM users WHERE id = {author}"))
+            .expect("no decision left: the user can go");
+    }
+    // One statement deleting every user (the test cleanup) takes the
+    // visits with their subject, authored ones included.
+    let (author, _) = seed_user_and_asset(&mut conn, "ak_all");
+    visit(
+        &mut conn,
+        (subject, asset),
+        "mcp",
+        "terminated",
+        &format!("'D-2', {author}, {author}"),
+    );
+    conn.batch_execute("DELETE FROM users")
+        .expect("delete every user");
+
+    let fk = |conn: &mut PgConnection| {
+        text_rows(
+            conn,
+            "SELECT pg_get_constraintdef(oid) AS item FROM pg_constraint \
+             WHERE conname IN ('proxy_sessions_decision_by_id_fkey', \
+                               'proxy_sessions_decision_removal_by_id_fkey') ORDER BY conname",
+        )
+    };
+    let keys = fk(&mut conn);
+    assert_eq!(keys.len(), 2, "{keys:?}");
+    assert!(
+        keys.iter()
+            .all(|d| !d.contains("ON DELETE") && !d.contains("NOT VALID")),
+        "{keys:?}"
+    );
+}
+
+// ==================== rollback keeps the authors ====================
+
+/// Revert until `version` is the last one applied (not reverting it).
+fn revert_down_to(conn: &mut PgConnection, source: &FileBasedMigrations, version: &str) {
+    let mut guard = 0;
+    while tracked_versions(conn).iter().any(|v| v.as_str() > version) {
+        conn.revert_last_migration(source.clone()).expect("revert");
+        guard += 1;
+        assert!(guard < 40, "revert loop did not reach {version}");
+    }
+}
+
+/// Rolling back the column that keeps a removal's author is refused while
+/// a decision carries one, with a sentence that says why; nothing is
+/// dropped. Once no row carries one, the rollback goes through.
+#[test]
+fn a_rollback_never_drops_a_kept_removal_author() {
+    let db = ScratchDb::create("rm_by_down");
+    let mut conn = db.connect();
+    run(&mut conn).expect("fresh migrate");
+    let (subject, asset) = seed_user_and_asset(&mut conn, "rbd_s");
+    let (remover, _) = seed_user_and_asset(&mut conn, "rbd_r");
+    let v = visit(
+        &mut conn,
+        (subject, asset),
+        "mcp",
+        "terminated",
+        &format!("'D-1', NULL, {remover}"),
+    );
+    let source = FileBasedMigrations::from_path(migrations_dir()).expect("migrations dir");
+    revert_down_to(&mut conn, &source, MCP_VERSION);
+
+    let refused = conn.revert_last_migration(source.clone());
+    let err = refused.expect_err("a kept removal author refuses the rollback");
+    assert!(
+        err.to_string().contains(
+            "proxy_sessions holds decisions whose group removal author is kept in \
+             decision_removal_by_id; this rollback would lose it and the separation of \
+             duties it enforces. Refused."
+        ),
+        "{err}"
+    );
+    assert!(tracked_versions(&mut conn).contains(&MCP_VERSION.to_string()));
+    assert_eq!(authors_of(&mut conn, v), format!("-/{remover}"));
+
+    conn.batch_execute(&format!(
+        "UPDATE proxy_sessions SET decision_removal_by_id = NULL WHERE id = {v}"
+    ))
+    .unwrap();
+    conn.revert_last_migration(source.clone())
+        .expect("no author left: the rollback goes through");
+    assert!(!tracked_versions(&mut conn).contains(&MCP_VERSION.to_string()));
+    let column = text_rows(
+        &mut conn,
+        "SELECT column_name::text AS item FROM information_schema.columns \
+         WHERE table_name = 'proxy_sessions' AND column_name = 'decision_removal_by_id'",
+    );
+    assert!(column.is_empty(), "{column:?}");
+}
+
+/// The last migration of the version already released.
+const RELEASED: &str = "20261226120000";
+
+/// A database of the released version gets one migration, and ends like a
+/// new database.
+#[test]
+fn a_database_of_the_released_version_gets_one_migration() {
+    let db = ScratchDb::create("released");
+    let mut conn = db.connect();
+    let (_tmp, released) = migrations_before(MCP_VERSION);
+    run_with_source(&mut conn, released).expect("the released version");
+    assert_eq!(
+        tracked_versions(&mut conn).last().map(String::as_str),
+        Some(RELEASED)
+    );
+
+    let report = run(&mut conn).expect("upgrade");
+    assert_eq!(report.applied, [MCP_VERSION]);
+    assert_eq!(tracked_versions(&mut conn), embedded_versions());
+    let fresh = ScratchDb::create("released_fresh");
+    let mut new = fresh.connect();
+    run(&mut new).expect("fresh migrate");
+    assert_eq!(schema_snapshot(&mut conn), schema_snapshot(&mut new));
+}
+
+/// The development branch made the same schema in eleven steps, the last one
+/// under the number kept here: such a database has nothing left to do, and
+/// the numbers that no longer exist stop neither the check nor the run.
+#[test]
+fn a_database_that_ran_the_branch_has_nothing_to_do() {
+    let db = ScratchDb::create("branch");
+    let mut conn = db.connect();
+    run(&mut conn).expect("fresh migrate");
+    conn.batch_execute(
+        "DELETE FROM __diesel_schema_migrations WHERE version > '20261226120000'; \
+         INSERT INTO __diesel_schema_migrations (version) VALUES \
+         ('20261216090000'), ('20261216170000'), ('20261216190000'), ('20261216190100'), \
+         ('20261217090000'), ('20261217090100'), ('20261217090200'), ('20261226130000'), \
+         ('20261226150000'), ('20261227090000'), ('20261228090000')",
+    )
+    .unwrap();
+    let before = schema_snapshot(&mut conn);
+    assert!(check(&mut conn).expect("check").is_empty());
+    let report = run(&mut conn).expect("run");
+    assert!(report.applied.is_empty(), "{:?}", report.applied);
+    assert_eq!(schema_snapshot(&mut conn), before);
+}
+
+/// An upgrade that fails on its way (here on a table that is already there)
+/// changes nothing: the database stays at the released version, and the same
+/// command ends the work once the cause is gone.
+#[test]
+fn an_upgrade_that_fails_leaves_nothing_half_done() {
+    let db = ScratchDb::create("half");
+    let mut conn = db.connect();
+    let (_tmp, released) = migrations_before(MCP_VERSION);
+    run_with_source(&mut conn, released).expect("the released version");
+    conn.batch_execute("CREATE TABLE mcp_recording_seals (id INTEGER)")
+        .unwrap();
+    let before = schema_snapshot(&mut conn);
+    let err = run(&mut conn).expect_err("the table is in the way");
+    assert!(err.to_string().contains("mcp_recording_seals"), "{err}");
+    assert_eq!(schema_snapshot(&mut conn), before);
+    assert_eq!(check(&mut conn).expect("check"), [MCP_VERSION]);
+
+    conn.batch_execute("DROP TABLE mcp_recording_seals")
+        .unwrap();
+    assert_eq!(run(&mut conn).expect("again").applied, [MCP_VERSION]);
+}
+
+/// A visit cut by a group removal and an overturned contestation name a
+/// group deleted since, and another overturn gave no group back. The
+/// rollback of the migration that allowed it keeps these rows as they are.
+#[test]
+fn a_rollback_keeps_the_overturns_and_visits_whose_group_is_gone() {
+    let db = ScratchDb::create("gone_group_down");
+    let mut conn = db.connect();
+    run(&mut conn).expect("fresh migrate");
+    let (subject, asset) = seed_user_and_asset(&mut conn, "ggd_s");
+    let group = id_of(
+        &mut conn,
+        "INSERT INTO vauban_groups (uuid, name) VALUES (gen_random_uuid(), 'ggd') RETURNING id",
+    );
+    for (n, given) in [("1", group.to_string()), ("2", "NULL".to_string())] {
+        let cut = visit(
+            &mut conn,
+            (subject, asset),
+            "mcp",
+            "terminated",
+            &format!("'D-{n}', NULL, NULL"),
+        );
+        conn.batch_execute(&format!(
+            "UPDATE proxy_sessions SET decision_source_group_id = {given} WHERE id = {cut}; \
+             INSERT INTO access_contestations (uuid, decision_id, session_uuid, subject_user_id, \
+             status, opened_by_id, open_reason, restore_group_id) \
+             SELECT gen_random_uuid(), 'D-{n}', uuid, {subject}, 'overturned', {subject}, \
+             'needed for the close', {given} FROM proxy_sessions WHERE id = {cut}"
+        ))
+        .unwrap();
+    }
+    conn.batch_execute(&format!("DELETE FROM vauban_groups WHERE id = {group}"))
+        .expect("a group that cut a visit can be deleted");
+    let records = |conn: &mut PgConnection| {
+        text_rows(
+            conn,
+            "SELECT s.decision_id || ' ' || coalesce(s.decision_source_group_id::text, '-') \
+             || ' ' || c.status || ' ' || coalesce(c.restore_group_id::text, '-') AS item \
+             FROM proxy_sessions s JOIN access_contestations c ON c.session_uuid = s.uuid \
+             ORDER BY s.decision_id",
+        )
+    };
+    let before = records(&mut conn);
+    let gone = format!("D-1 {group} overturned {group}");
+    assert_eq!(before, [gone, "D-2 - overturned -".to_string()]);
+
+    let source = FileBasedMigrations::from_path(migrations_dir()).expect("migrations dir");
+    revert_down_to(&mut conn, &source, RELEASED);
+    assert_eq!(records(&mut conn), before);
+    // New rows obey the old rules again.
+    let bad = conn.batch_execute(&format!(
+        "INSERT INTO access_contestations (uuid, decision_id, session_uuid, subject_user_id, \
+         status, opened_by_id, open_reason) SELECT gen_random_uuid(), 'D-3', uuid, {subject}, \
+         'overturned', {subject}, 'needed for the close' FROM proxy_sessions LIMIT 1"
+    ));
+    assert!(
+        bad.unwrap_err()
+            .to_string()
+            .contains("contestation_overturn_has_group")
+    );
+
+    run(&mut conn).expect("and forward again");
+    assert_eq!(records(&mut conn), before);
+}
+
+// ==================== digests of MCP recordings ====================
+
+/// The upgrade keeps the journal digest of the MCP recordings already
+/// indexed, says nothing of their replay, says of none that its seals
+/// disagreed, and leaves the others alone.
+#[test]
+fn the_recordings_indexed_before_the_upgrade_keep_their_digest() {
+    let db = ScratchDb::create("mcp_seals");
+    let mut conn = db.connect();
+    let (_older, before) = migrations_before(MCP_VERSION);
+    conn.run_pending_migrations(before).expect("older schema");
+    let (subject, asset) = seed_user_and_asset(&mut conn, "seals");
+    let digest = "ab".repeat(32);
+    for (kind, kept) in [
+        ("mcp", Some(digest.as_str())),
+        ("mcp", None),
+        ("ssh", Some(&digest)),
+    ] {
+        conn.batch_execute(&format!(
+            "INSERT INTO proxy_sessions (user_id, asset_id, credential_id, credential_username, \
+             session_type, status, client_ip, recording_blake3) \
+             VALUES ({subject}, {asset}, 'c', 'u', '{kind}', 'terminated', '192.0.2.10', {})",
+            sql_literal(kept)
+        ))
+        .unwrap();
+    }
+    run(&mut conn).expect("upgrade");
+    let kept = text_rows(
+        &mut conn,
+        "SELECT concat_ws('/', p.session_type, s.journal_blake3, \
+                coalesce(s.replay_blake3, '-'), s.sealed_by, s.disputed::text) AS item \
+           FROM mcp_recording_seals s JOIN proxy_sessions p ON p.uuid = s.session_uuid",
+    );
+    assert_eq!(kept, vec![format!("mcp/{digest}/-/file/false")]);
+}
+
+// ==================== what a rule without tools grants ====================
+
+/// Whoever reads the schema learns what the code does: a rule that names no
+/// tool grants none. The rollback puts the earlier text back.
+#[test]
+fn the_schema_says_that_a_rule_without_tools_grants_none() {
+    let db = ScratchDb::create("mcp_tools_comment");
+    let mut conn = db.connect();
+    run(&mut conn).expect("fresh migrate");
+    let said = |conn: &mut PgConnection| {
+        text_rows(
+            conn,
+            "SELECT col_description('access_rules'::regclass, attnum)::text AS item \
+             FROM pg_attribute WHERE attrelid = 'access_rules'::regclass \
+             AND attname = 'mcp_allowed_tools'",
+        )
+        .concat()
+    };
+    let now = said(&mut conn);
+    assert!(now.contains("NULL = none named here"), "{now}");
+    let source = FileBasedMigrations::from_path(migrations_dir()).expect("migrations dir");
+    revert_down_to(&mut conn, &source, MCP_VERSION);
+    conn.revert_last_migration(source).expect("rollback");
+    assert!(said(&mut conn).contains("NULL = unrestricted"));
+}
+
+/// Rolling back the column that keeps who cut a visit is refused while a
+/// visit carries one, with a sentence that says why; nothing is dropped.
+/// Once no row carries one, the rollback goes through.
+#[test]
+fn a_rollback_never_drops_a_kept_decision_author() {
+    let db = ScratchDb::create("dec_by_down");
+    let mut conn = db.connect();
+    run(&mut conn).expect("fresh migrate");
+    let (subject, asset) = seed_user_and_asset(&mut conn, "dbd_s");
+    let (cutter, _) = seed_user_and_asset(&mut conn, "dbd_c");
+    let v = visit(
+        &mut conn,
+        (subject, asset),
+        "mcp",
+        "terminated",
+        &format!("'D-1', {cutter}, NULL"),
+    );
+    let source = FileBasedMigrations::from_path(migrations_dir()).expect("migrations dir");
+    revert_down_to(&mut conn, &source, MCP_VERSION);
+
+    let refused = conn.revert_last_migration(source.clone());
+    let err = refused.expect_err("a kept decision author refuses the rollback");
+    assert!(
+        err.to_string().contains(
+            "proxy_sessions holds decisions whose author is kept in decision_by_id; \
+             this rollback would lose it and the separation of duties it enforces. Refused."
+        ),
+        "{err}"
+    );
+    assert!(tracked_versions(&mut conn).contains(&MCP_VERSION.to_string()));
+    let kept = text_rows(
+        &mut conn,
+        &format!(
+            "SELECT coalesce(decision_by_id::text, '-') AS item FROM proxy_sessions WHERE id = {v}"
+        ),
+    );
+    assert_eq!(kept, vec![cutter.to_string()]);
+
+    conn.batch_execute(&format!(
+        "UPDATE proxy_sessions SET decision_by_id = NULL WHERE id = {v}"
+    ))
+    .unwrap();
+    conn.revert_last_migration(source.clone())
+        .expect("no author left: the rollback goes through");
+    assert!(!tracked_versions(&mut conn).contains(&MCP_VERSION.to_string()));
+    let column = text_rows(
+        &mut conn,
+        "SELECT column_name::text AS item FROM information_schema.columns \
+         WHERE table_name = 'proxy_sessions' AND column_name = 'decision_by_id'",
+    );
+    assert!(column.is_empty(), "{column:?}");
+}
+
+/// The runner knows a migration by the number before `_`: of two with one
+/// number it runs a single one, and says nothing of the other.
+#[test]
+fn no_two_migrations_share_a_version() {
+    let mut names: Vec<String> = std::fs::read_dir(migrations_dir())
+        .expect("migrations dir")
+        .map(|e| e.expect("entry").file_name().into_string().expect("name"))
+        .collect();
+    names.sort();
+    let version = |name: &str| name.split('_').next().unwrap_or_default().to_string();
+    let twins: Vec<&[String]> = names
+        .windows(2)
+        .filter(|w| version(&w[0]) == version(&w[1]))
+        .collect();
+    assert!(names.len() > 10, "{names:?}");
+    assert!(twins.is_empty(), "{twins:?}");
+}
+
 // ==================== SQL listener (routes, mandates, transports) ====================
 
 const DB_VERSION: &str = "20261218120000";
@@ -1076,7 +1532,7 @@ fn db_migration_up_then_down_round_trip() {
     while tracked_versions(&mut conn).iter().any(|v| v == DB_VERSION) {
         conn.revert_last_migration(source.clone()).expect("revert");
         guard += 1;
-        assert!(guard < 10, "revert loop did not reach the SQL migration");
+        assert!(guard < 40, "revert loop did not reach the SQL migration");
     }
 
     let tables = text_rows(

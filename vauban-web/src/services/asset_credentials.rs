@@ -338,16 +338,26 @@ where
     Ok(())
 }
 
-/// `config` without its credentials and without what described them.
+/// The credential fields somebody gave for a server. The seed an MCP asset
+/// signs its visits with is not one: Vauban made it, no server ever gets
+/// it, and the upstreams know its public half.
+fn given_fields() -> impl Iterator<Item = &'static str> {
+    CREDENTIAL_FIELDS
+        .into_iter()
+        .filter(|field| *field != crate::services::mcp_identity_key::SIGNING_KEY_FIELD)
+}
+
+/// `config` without its credentials and without what described them. The
+/// identity key of an MCP asset stays ([`given_fields`]).
 fn without_credentials(config: &Value) -> Value {
     let mut next = config.as_object().cloned().unwrap_or_default();
-    for key in CREDENTIAL_FIELDS.iter().chain(&[
+    for key in given_fields().chain([
         "auth_type",
         "ssh_public_key",
         "ssh_key_source",
         "ssh_pubkey_pushed",
     ]) {
-        next.remove(*key);
+        next.remove(key);
     }
     Value::Object(next)
 }
@@ -365,22 +375,29 @@ fn secret<'a>(config: &'a Value, field: &str) -> Option<&'a str> {
 /// sent, but that nothing stored is left. Decided on what is there, not
 /// on the type of the asset.
 pub fn keeps_a_stored_secret(stored: &Value, next: &Value) -> bool {
-    CREDENTIAL_FIELDS
-        .iter()
+    given_fields()
         .any(|field| secret(stored, field).is_some_and(|old| secret(next, field) == Some(old)))
 }
 
 /// Encrypt the new secrets of `config` before it is written.
 ///
 /// `stored` is the document the row holds (an empty one for a new
-/// asset). Fails, and then nothing may be written, when there is a new
+/// asset), and `asset` is what the secrets are sealed for: its type and
+/// its UUID. Fails, and then nothing may be written, when there is a new
 /// secret and no vault to encrypt it, or when a new value pretends to
 /// be encrypted already. A document without a new secret needs no vault.
+///
+/// An identity seed the row holds in clear is removed, not sealed
+/// (`mcp_identity_key::forget_a_stored_clear_seed`).
 pub async fn seal(
     vault: Option<&VaultCryptoClient>,
     config: &mut Value,
     stored: &Value,
+    (asset_type, asset_uuid): (AssetType, &uuid::Uuid),
 ) -> AppResult<()> {
+    if asset_type == AssetType::Mcp {
+        crate::services::mcp_identity_key::forget_a_stored_clear_seed(config, stored);
+    }
     let mut has_new = false;
     for field in CREDENTIAL_FIELDS {
         let Some(value) = secret(config, field) else {
@@ -395,7 +412,7 @@ pub async fn seal(
         has_new = true;
     }
     match vault {
-        Some(vault) => encrypt_connection_config(vault, config).await,
+        Some(vault) => encrypt_connection_config(vault, config, asset_type, asset_uuid).await,
         None if has_new => Err(AppError::Ipc(VAULT_UNAVAILABLE_MESSAGE.to_string())),
         None => Ok(()),
     }
@@ -913,6 +930,16 @@ pub(crate) fn build_connection_config(
                 "allowed_tools".to_string(),
                 serde_json::Value::Array(Vec::new()),
             );
+            // The upstream secret (sent as `Authorization: Bearer`), in
+            // clear here, labelled for the asset and encrypted by
+            // `encrypt_connection_config`. Key material and a domain are
+            // never kept on an MCP row.
+            if let Some(p) = password.filter(|s| !s.is_empty()) {
+                config.insert(
+                    "password".to_string(),
+                    serde_json::Value::String(p.to_string()),
+                );
+            }
         }
         // A SQL asset keeps the password of its role, sealed
         // downstream like any other. Its route is not here: it lives
@@ -929,6 +956,66 @@ pub(crate) fn build_connection_config(
     }
 
     serde_json::Value::Object(config)
+}
+
+/// The `password` the connection-config builders get from an asset form.
+///
+/// An MCP asset's comes only from its own "Upstream secret" field
+/// (`mcp_upstream_secret`); the generic Secret field (`ssh_password`) is
+/// ignored, so a value typed for SSH or RDP never becomes an upstream
+/// bearer. Every other asset type ignores `mcp_upstream_secret`. Blank or
+/// spaces only is no value (on edit: keep the stored one). A control
+/// character (a line break, for example) cannot travel in an HTTP header
+/// and is refused.
+pub(crate) fn form_password<'a>(
+    asset_type: AssetType,
+    ssh_password: Option<&'a str>,
+    mcp_upstream_secret: Option<&'a str>,
+) -> Result<Option<&'a str>, String> {
+    if asset_type != AssetType::Mcp {
+        return Ok(ssh_password);
+    }
+    let Some(secret) = mcp_upstream_secret.filter(|s| !s.trim().is_empty()) else {
+        return Ok(None);
+    };
+    if secret.chars().any(|c| c.is_control() && c != '\t') {
+        return Err(MCP_UPSTREAM_SECRET_CONTROL_CHARS.to_string());
+    }
+    Ok(Some(secret))
+}
+
+/// Refusal of an upstream secret that cannot be sent in a header.
+pub const MCP_UPSTREAM_SECRET_CONTROL_CHARS: &str =
+    "The upstream secret cannot contain line breaks or other control characters.";
+
+/// Refusal of an upstream secret when no vault can seal it.
+pub const MCP_UPSTREAM_SECRET_NEEDS_VAULT: &str =
+    "The upstream secret cannot be saved: the vault is not available to seal it.";
+
+/// Refusal of an edit that both types a new upstream secret and removes it.
+pub const MCP_UPSTREAM_SECRET_REMOVE_AND_SET: &str =
+    "Type a new upstream secret or remove the current one, not both.";
+
+/// The "Remove upstream secret" box of the MCP edit form (`on` when
+/// ticked): drops `password` from an MCP asset's `connection_config`.
+/// Ticked together with a new secret, the edit is refused. Ignored for
+/// every other asset type.
+pub(crate) fn apply_mcp_upstream_secret_removal(
+    config: &mut serde_json::Value,
+    asset_type: AssetType,
+    remove: Option<&str>,
+    new_secret: Option<&str>,
+) -> Result<(), String> {
+    if asset_type != AssetType::Mcp || remove.map(str::trim) != Some("on") {
+        return Ok(());
+    }
+    if new_secret.is_some() {
+        return Err(MCP_UPSTREAM_SECRET_REMOVE_AND_SET.to_string());
+    }
+    if let Some(obj) = config.as_object_mut() {
+        obj.remove("password");
+    }
+    Ok(())
 }
 
 /// Compute the new `connection_config` for an asset UPDATE, starting
@@ -1194,6 +1281,16 @@ pub(crate) fn compute_updated_connection_config(
             obj.remove("ssh_public_key");
             obj.remove("ssh_key_source");
             obj.remove("ssh_pubkey_pushed");
+
+            // The upstream secret: option A (blank keeps the stored one).
+            // A new value goes in clear and is sealed for the asset by
+            // `encrypt_connection_config`.
+            if let Some(p) = password.filter(|s| !s.is_empty()) {
+                obj.insert(
+                    "password".to_string(),
+                    serde_json::Value::String(p.to_string()),
+                );
+            }
         }
         AssetType::Mysql | AssetType::Postgres => {
             // Keys of other protocols must not exist on a SQL row.
@@ -1221,25 +1318,59 @@ pub(crate) fn compute_updated_connection_config(
 
 /// Encrypt credential fields in a connection_config JSON via vault.
 ///
-/// Encrypts "password", "private_key", and "passphrase" fields in-place.
-/// Non-credential fields (username, auth_type, host_key, etc.) are left as-is.
-async fn encrypt_connection_config(
+/// Encrypts the `CREDENTIAL_FIELDS` in-place. Non-credential fields
+/// (username, auth_type, host_key, etc.) are left as-is.
+///
+/// Every secret goes to the vault's `credentials` domain. An MCP asset's
+/// is encrypted with a label naming the asset (`asset_uuid`) and what the
+/// secret is for (`shared::mcp_secret`): the MCP proxy uses only a secret
+/// whose label names the asset of its session, so no SSH / RDP secret nor
+/// another asset's can be sent to an MCP upstream.
+pub(crate) async fn encrypt_connection_config(
     vault: &crate::ipc::VaultCryptoClient,
     config: &mut serde_json::Value,
+    asset_type: AssetType,
+    asset_uuid: &uuid::Uuid,
 ) -> crate::error::AppResult<()> {
     let credential_fields = crate::models::asset::CREDENTIAL_FIELDS;
+    let asset_id = asset_uuid.to_string();
     if let Some(obj) = config.as_object_mut() {
         for field in &credential_fields {
             if let Some(serde_json::Value::String(val)) = obj.get(*field)
                 && !val.is_empty()
                 && !is_vault_envelope(val)
             {
-                let encrypted = vault.encrypt("credentials", val).await?;
-                obj.insert(field.to_string(), serde_json::Value::String(encrypted));
+                // `label` always takes a `Uuid` and a secret that is not
+                // empty; without a label the MCP proxy would refuse it.
+                let labelled = mcp_secret_kind(asset_type, field)
+                    .and_then(|kind| shared::mcp_secret::label(kind, &asset_id, val));
+                let text = labelled.as_ref().map_or(val.as_str(), |t| t.as_str());
+                let encrypted = vault.encrypt("credentials", text).await?;
+                let clear = obj.insert(field.to_string(), serde_json::Value::String(encrypted));
+                if let Some(serde_json::Value::String(mut clear)) = clear {
+                    zeroize::Zeroize::zeroize(&mut clear);
+                }
             }
         }
     }
     Ok(())
+}
+
+/// What a credential field of an MCP asset is for. `None` for every other
+/// asset, and for a field an MCP asset does not use: encrypted without a
+/// label, the MCP proxy would refuse it.
+pub(crate) fn mcp_secret_kind(
+    asset_type: AssetType,
+    field: &str,
+) -> Option<shared::mcp_secret::McpSecretKind> {
+    use shared::mcp_secret::McpSecretKind;
+    match (asset_type, field) {
+        (AssetType::Mcp, "password") => Some(McpSecretKind::Bearer),
+        (AssetType::Mcp, crate::services::mcp_identity_key::SIGNING_KEY_FIELD) => {
+            Some(McpSecretKind::IdentityKey)
+        }
+        _ => None,
+    }
 }
 
 /// Store the hop-2 transport of an MCP asset. Blank keeps the stored
@@ -1472,21 +1603,51 @@ mod tests {
         let stored = json!({ "password": STORED, "username": "a" });
         // Nothing new: no vault is needed.
         let mut same = json!({ "password": STORED, "username": "b" });
-        assert!(seal(None, &mut same, &stored).await.is_ok());
+        assert!(
+            seal(
+                None,
+                &mut same,
+                &stored,
+                (AssetType::Ssh, &uuid::Uuid::nil())
+            )
+            .await
+            .is_ok()
+        );
         let mut new = json!({ "password": "clear" });
         assert!(matches!(
-            seal(None, &mut new, &stored).await,
+            seal(
+                None,
+                &mut new,
+                &stored,
+                (AssetType::Ssh, &uuid::Uuid::nil())
+            )
+            .await,
             Err(AppError::Ipc(_))
         ));
         // An envelope that is not the stored one is not taken for it.
         let mut forged = json!({ "password": "v1:Zm9yZ2VkLWVudmVsb3BlLXZhbHVl" });
         assert!(matches!(
-            seal(None, &mut forged, &stored).await,
+            seal(
+                None,
+                &mut forged,
+                &stored,
+                (AssetType::Ssh, &uuid::Uuid::nil())
+            )
+            .await,
             Err(AppError::Validation(_))
         ));
         // A row written in clear long ago is still editable.
         let old = json!({ "password": "clear" });
-        assert!(seal(None, &mut old.clone(), &old).await.is_ok());
+        assert!(
+            seal(
+                None,
+                &mut old.clone(),
+                &old,
+                (AssetType::Ssh, &uuid::Uuid::nil())
+            )
+            .await
+            .is_ok()
+        );
     }
 
     #[test]

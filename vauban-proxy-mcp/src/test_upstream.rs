@@ -32,10 +32,14 @@ pub enum Framing {
     ContentLength,
     Chunked,
     Sse,
+    /// SSE whose answers first announce `notifications/tools/list_changed`.
+    SseListChanged,
     /// A chunked SSE stream that is never ended: the response event is
     /// sent, no final chunk follows, and the connection stays open. What
     /// a server does when it keeps the stream for later notifications.
     SseOpen,
+    /// The same stream, ended 30 ms after its answer: the official SDKs.
+    SseLateEnd,
 }
 
 /// Scenario knobs, mutable while the server runs.
@@ -43,7 +47,7 @@ pub enum Framing {
 pub struct Mode {
     pub framing: Framing,
     /// When set, `initialize` returns this `Mcp-Session-Id` and every later
-    /// request without it gets HTTP 400.
+    /// request without it gets HTTP 400, with another one HTTP 404.
     pub session_id: Option<String>,
     /// Sleep before answering `tools/call`.
     pub call_delay: Option<Duration>,
@@ -55,6 +59,42 @@ pub struct Mode {
     pub instructions: Option<String>,
     /// Per-tool description overrides (rug-pull scenario).
     pub descriptions: HashMap<String, String>,
+    /// Tools left out of `tools/list` (a tool the server took away).
+    pub hidden: Vec<String>,
+    /// Tools left out of `tools/list` for one caller, by the
+    /// `x-vauban-user-id` the request carries (a server listing per caller).
+    pub hidden_for: HashMap<String, Vec<String>>,
+    /// Extra card fields for one caller, by `x-vauban-user-id` (a server
+    /// describing a tool differently to each caller).
+    pub extras_for: HashMap<String, HashMap<String, Value>>,
+    /// Extra fields merged into a tool's card (`title`, `annotations`...).
+    pub extras: HashMap<String, Value>,
+    /// Answer `tools/call` with a text of this many bytes.
+    pub huge_result: Option<usize>,
+    /// Raw JSON body sent for a method instead of the normal answer
+    /// (malicious server: array, wrong id, extra fields).
+    pub raw_replies: HashMap<String, Value>,
+    /// HTTP status of a `raw_replies` answer, by method (200 otherwise).
+    pub reply_status: HashMap<String, u16>,
+    /// Methods answered 200 with an empty body.
+    pub empty_replies: Vec<String>,
+    /// Answer `tools/list` in pages of this many tools (`nextCursor`).
+    pub page_size: Option<usize>,
+    /// Answer every `tools/list` with a `nextCursor` (a list that never ends).
+    pub endless_pages: bool,
+    /// Extra tools `filler-N` added to every `tools/list` answer.
+    pub filler_tools: usize,
+    /// Bytes of description given to each filler tool.
+    pub filler_bytes: usize,
+    /// Each filler tool also holds this many empty lists: few bytes, much
+    /// memory once read.
+    pub filler_lists: usize,
+    /// Callers (`x-vauban-user-id`) whose `tools/list` gets HTTP 400.
+    pub lists_fail_for: Vec<String>,
+    /// Sleep before answering `tools/list`.
+    pub list_delay: Option<Duration>,
+    /// Say `Connection: close` and close after every answer.
+    pub close_each: bool,
 }
 
 impl Default for Mode {
@@ -67,6 +107,22 @@ impl Default for Mode {
             drop_on_initialize: false,
             instructions: Some("Fake upstream for Vauban tests.".into()),
             descriptions: HashMap::new(),
+            hidden: Vec::new(),
+            hidden_for: HashMap::new(),
+            extras_for: HashMap::new(),
+            extras: HashMap::new(),
+            huge_result: None,
+            raw_replies: HashMap::new(),
+            reply_status: HashMap::new(),
+            empty_replies: Vec::new(),
+            page_size: None,
+            endless_pages: false,
+            filler_tools: 0,
+            filler_bytes: 0,
+            filler_lists: 0,
+            lists_fail_for: Vec::new(),
+            list_delay: None,
+            close_each: false,
         }
     }
 }
@@ -76,6 +132,8 @@ impl Default for Mode {
 pub struct Received {
     pub headers: HashMap<String, String>,
     pub body: Value,
+    /// The body bytes as they arrived, before any parse.
+    pub raw: String,
     /// Which accepted connection carried the request, from 1.
     pub conn: u32,
 }
@@ -85,6 +143,9 @@ struct Shared {
     mode: Mode,
     received: Vec<Received>,
     tool_calls: u32,
+    /// `tools/list` being answered now, and the most at once.
+    lists_now: u32,
+    lists_max: u32,
     connections: u32,
 }
 
@@ -173,6 +234,11 @@ impl FakeUpstream {
 
     pub fn received(&self) -> Vec<Received> {
         self.shared.lock().unwrap().received.clone()
+    }
+
+    /// The most `tools/list` this server answered at once.
+    pub fn lists_at_once(&self) -> u32 {
+        self.shared.lock().unwrap().lists_max
     }
 
     pub fn tool_calls(&self) -> u32 {
@@ -265,9 +331,14 @@ async fn write_response<S: AsyncWrite + Unpin>(
             }
             s.write_all(b"0\r\n\r\n").await?;
         }
-        Framing::Sse => {
+        Framing::Sse | Framing::SseListChanged => {
+            let notice = if framing == Framing::Sse {
+                "notifications/progress"
+            } else {
+                crate::upstream_http::LIST_CHANGED
+            };
             let event = format!(
-                "event: message\r\ndata: {{\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{{}}}}\r\n\r\n\
+                "event: message\r\ndata: {{\"jsonrpc\":\"2.0\",\"method\":\"{notice}\",\"params\":{{}}}}\r\n\r\n\
                  event: message\r\ndata: {}\r\n\r\n",
                 String::from_utf8_lossy(&json)
             );
@@ -276,7 +347,7 @@ async fn write_response<S: AsyncWrite + Unpin>(
             s.write_all(head.as_bytes()).await?;
             s.write_all(event.as_bytes()).await?;
         }
-        Framing::SseOpen => {
+        Framing::SseOpen | Framing::SseLateEnd => {
             let event = format!(
                 "event: message\r\ndata: {}\r\n\r\n",
                 String::from_utf8_lossy(&json)
@@ -287,26 +358,70 @@ async fn write_response<S: AsyncWrite + Unpin>(
             s.write_all(format!("{:x}\r\n", event.len()).as_bytes())
                 .await?;
             s.write_all(event.as_bytes()).await?;
-            // No final chunk: the stream is left open.
             s.write_all(b"\r\n").await?;
+            // `SseOpen` sends no final chunk: its stream is left open.
+            if framing == Framing::SseLateEnd {
+                s.flush().await?;
+                tokio::time::sleep(Duration::from_millis(30)).await;
+                s.write_all(b"0\r\n\r\n").await?;
+            }
         }
     }
     s.flush().await
 }
 
-fn tools_list(mode: &Mode) -> Value {
+pub(crate) fn tools_list(mode: &Mode) -> Value {
     let tools: Vec<Value> = DEFAULT_TOOLS
         .iter()
+        .filter(|(name, _)| !mode.hidden.iter().any(|h| h == name))
         .map(|(name, desc)| {
             let d = mode
                 .descriptions
                 .get(*name)
                 .cloned()
                 .unwrap_or_else(|| (*desc).to_string());
-            json!({"name": name, "description": d, "inputSchema": tool_input_schema()})
+            let mut t = json!({"name": name, "description": d, "inputSchema": tool_input_schema()});
+            if let (Some(Value::Object(extra)), Value::Object(card)) =
+                (mode.extras.get(*name), &mut t)
+            {
+                card.extend(extra.clone());
+            }
+            t
         })
         .collect();
+    let mut tools = tools;
+    tools.extend((0..mode.filler_tools).map(|i| {
+        let mut schema = tool_input_schema();
+        if mode.filler_lists > 0 {
+            schema["examples"] = json!(vec![json!([]); mode.filler_lists]);
+        }
+        json!({"name": format!("filler-{i}"), "description": "f".repeat(mode.filler_bytes),
+               "inputSchema": schema})
+    }));
     json!({ "tools": tools })
+}
+
+/// One page of `tools/list` after `cursor` (the index of its first tool).
+fn tools_list_page(mode: &Mode, cursor: Option<&Value>) -> Value {
+    let mut all = tools_list(mode);
+    if mode.endless_pages {
+        all["nextCursor"] = json!("again");
+        return all;
+    }
+    let Some(n) = mode.page_size else {
+        return all;
+    };
+    let start: usize = cursor
+        .and_then(Value::as_str)
+        .and_then(|c| c.parse().ok())
+        .unwrap_or(0);
+    let tools = all["tools"].as_array().cloned().unwrap_or_default();
+    let mut page =
+        json!({ "tools": tools.iter().skip(start).take(n).cloned().collect::<Vec<_>>() });
+    if start + n < tools.len() {
+        page["nextCursor"] = json!((start + n).to_string());
+    }
+    page
 }
 
 async fn serve_connection<S: AsyncRead + AsyncWrite + Unpin>(
@@ -328,6 +443,7 @@ async fn serve_connection<S: AsyncRead + AsyncWrite + Unpin>(
             g.received.push(Received {
                 headers: headers.clone(),
                 body: body.clone(),
+                raw: String::from_utf8_lossy(&raw).into_owned(),
                 conn,
             });
             if method == "tools/call" {
@@ -339,7 +455,11 @@ async fn serve_connection<S: AsyncRead + AsyncWrite + Unpin>(
         let accepts_sse = headers
             .get("accept")
             .is_some_and(|a| a.contains("text/event-stream") && a.contains("application/json"));
-        if matches!(mode.framing, Framing::Sse | Framing::SseOpen) && !accepts_sse {
+        if matches!(
+            mode.framing,
+            Framing::Sse | Framing::SseListChanged | Framing::SseOpen | Framing::SseLateEnd
+        ) && !accepts_sse
+        {
             if write_response(&mut s, 406, Framing::ContentLength, &[], None)
                 .await
                 .is_err()
@@ -350,12 +470,21 @@ async fn serve_connection<S: AsyncRead + AsyncWrite + Unpin>(
         }
 
         let mut extra = Vec::new();
+        if mode.close_each {
+            extra.push(("Connection".to_string(), "close".to_string()));
+        }
         if let Some(sid) = &mode.session_id {
             if method == "initialize" {
                 extra.push(("Mcp-Session-Id".to_string(), sid.clone()));
             } else if headers.get("mcp-session-id") != Some(sid) {
-                let err = json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32600, "message": "missing session"}});
-                if write_response(&mut s, 400, Framing::ContentLength, &[], Some(&err))
+                // An unknown session is said under an id of the server's own,
+                // as the Python SDK does.
+                let (status, id) = match headers.get("mcp-session-id") {
+                    Some(_) => (404, json!("server-error")),
+                    None => (400, id),
+                };
+                let err = json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32600, "message": "Session not found"}});
+                if write_response(&mut s, status, Framing::ContentLength, &[], Some(&err))
                     .await
                     .is_err()
                 {
@@ -375,6 +504,38 @@ async fn serve_connection<S: AsyncRead + AsyncWrite + Unpin>(
             continue;
         }
 
+        let refused = headers
+            .get("x-vauban-user-id")
+            .is_some_and(|u| mode.lists_fail_for.contains(u));
+        if method == "tools/list" && refused {
+            if write_response(&mut s, 400, Framing::ContentLength, &extra, None)
+                .await
+                .is_err()
+            {
+                return;
+            }
+            continue;
+        }
+
+        if mode.empty_replies.contains(&method) {
+            if write_response(&mut s, 200, Framing::ContentLength, &extra, None)
+                .await
+                .is_err()
+            {
+                return;
+            }
+            continue;
+        }
+        if let Some(raw) = mode.raw_replies.get(&method) {
+            let status = mode.reply_status.get(&method).copied().unwrap_or(200);
+            if write_response(&mut s, status, mode.framing, &extra, Some(raw))
+                .await
+                .is_err()
+            {
+                return;
+            }
+            continue;
+        }
         let result = match method.as_str() {
             "initialize" => {
                 if mode.drop_on_initialize {
@@ -390,7 +551,31 @@ async fn serve_connection<S: AsyncRead + AsyncWrite + Unpin>(
                 }
                 r
             }
-            "tools/list" => tools_list(&mode),
+            "tools/list" => {
+                {
+                    let mut g = shared.lock().unwrap();
+                    g.lists_now += 1;
+                    g.lists_max = g.lists_max.max(g.lists_now);
+                }
+                if let Some(d) = mode.list_delay {
+                    tokio::time::sleep(d).await;
+                }
+                shared.lock().unwrap().lists_now -= 1;
+                let mut mode = mode.clone();
+                if let Some(hidden) = headers
+                    .get("x-vauban-user-id")
+                    .and_then(|u| mode.hidden_for.get(u))
+                {
+                    mode.hidden.extend(hidden.iter().cloned());
+                }
+                if let Some(extras) = headers
+                    .get("x-vauban-user-id")
+                    .and_then(|u| mode.extras_for.get(u))
+                {
+                    mode.extras.extend(extras.clone());
+                }
+                tools_list_page(&mode, body.pointer("/params/cursor"))
+            }
             "tools/call" => {
                 if mode.drop_after_call {
                     return;
@@ -402,7 +587,11 @@ async fn serve_connection<S: AsyncRead + AsyncWrite + Unpin>(
                     .pointer("/params/arguments")
                     .cloned()
                     .unwrap_or(json!({}));
-                json!({"content": [{"type": "text", "text": args.to_string()}]})
+                let text = match mode.huge_result {
+                    Some(n) => "x".repeat(n),
+                    None => args.to_string(),
+                };
+                json!({"content": [{"type": "text", "text": text}]})
             }
             _ => {
                 let err = json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32601, "message": "method_not_found"}});
@@ -419,9 +608,22 @@ async fn serve_connection<S: AsyncRead + AsyncWrite + Unpin>(
         if write_response(&mut s, 200, mode.framing, &extra, Some(&resp))
             .await
             .is_err()
+            || mode.close_each
         {
             return;
         }
+    }
+}
+
+impl crate::upstream_http::Upstream {
+    /// [`Self::post_as`] without an identity.
+    pub async fn post(
+        &self,
+        bearer: Option<&str>,
+        body: &Value,
+        timeout: Duration,
+    ) -> Result<(u16, Value), crate::upstream_http::UpstreamError> {
+        self.post_as(bearer, None, body, timeout).await
     }
 }
 

@@ -1342,10 +1342,9 @@ pub struct McpToolDefinitionDriftEvent {
     pub event_id: Uuid,
     pub recipient: EmailRecipient,
     pub asset_name: String,
-    /// Tool name, or "upstream instructions".
-    pub tool: String,
-    /// e.g. "description, input schema"; empty when unknown.
-    pub changed_fields: String,
+    /// Every card that changed since the server's last drift mail (at
+    /// most one mail per server per hour).
+    pub changes: Vec<crate::services::mcp_drift_mail::DriftChange>,
     pub asset_url: String,
     pub base_url: String,
     pub from_brand: String,
@@ -1423,8 +1422,8 @@ fn render_mcp_mandate_drift(e: &McpMandateDriftEvent) -> Result<RenderedEmail, R
         &e.base_url,
         "[Vauban] MCP mandate drift",
         &format!(
-            "{} / {}.\n{}\n",
-            e.requester_username, e.tool, e.session_url
+            "{} / {}.\nReason: {}\nSanction set on the access rule: {}\nThe audit log holds what was applied.\n{}\n",
+            e.requester_username, e.tool, e.reason, e.iam_consequence, e.session_url
         ),
     )
 }
@@ -1432,20 +1431,45 @@ fn render_mcp_mandate_drift(e: &McpMandateDriftEvent) -> Result<RenderedEmail, R
 fn render_mcp_tool_definition_drift(
     e: &McpToolDefinitionDriftEvent,
 ) -> Result<RenderedEmail, RenderError> {
-    let changed = if e.changed_fields.is_empty() {
-        String::new()
+    let lines: String = e
+        .changes
+        .iter()
+        .map(|c| {
+            if c.fields.is_empty() {
+                format!("- {}\n", c.tool)
+            } else {
+                format!("- {} ({})\n", c.tool, c.fields)
+            }
+        })
+        .collect();
+    let to_approve = e.changes.iter().filter(|c| c.awaits_approval()).count();
+    let (subject, ask) = if to_approve == e.changes.len() {
+        (
+            "[Vauban] MCP tool changed upstream, re-approval required",
+            "Each is quarantined and back to pending: review the change and approve it again.",
+        )
+    } else if to_approve == 0 {
+        (
+            "[Vauban] MCP tool changed upstream",
+            "Each is quarantined and no approval can bring it back: the server must change first, \
+             then run Discover on the asset.",
+        )
     } else {
-        format!(" ({})", e.changed_fields)
+        (
+            "[Vauban] MCP tool changed upstream, re-approval required",
+            "Each is quarantined: review and approve again those that can be. For the others the \
+             server must change first, then run Discover on the asset.",
+        )
     };
     mcp_plain(
         &e.from_brand,
         &e.base_url,
-        "[Vauban] MCP tool changed upstream, re-approval required",
+        subject,
         &format!(
-            "The definition of {} on {} changed on the upstream server{changed}.\n\
-             It is quarantined and back to pending: review the change and approve it again.\n\
+            "These definitions on {} changed on the upstream server:\n{lines}{ask}\n\
+             Vauban sends at most one such mail per server per hour; later changes come together.\n\
              Review: {}\n",
-            e.tool, e.asset_name, e.asset_url
+            e.asset_name, e.asset_url
         ),
     )
 }
@@ -1482,12 +1506,21 @@ mod tests {
 
     #[test]
     fn tool_definition_drift_mail_names_asset_tool_and_fields() {
-        let mut e = McpToolDefinitionDriftEvent {
+        use crate::services::mcp_drift_mail::DriftChange;
+        let e = McpToolDefinitionDriftEvent {
             event_id: deterministic_event_id("mcp.tool_definition_drift", "k", "a@x.test"),
             recipient: fake_recipient(),
             asset_name: "MCP OPS".into(),
-            tool: "update_task".into(),
-            changed_fields: "description".into(),
+            changes: vec![
+                DriftChange {
+                    tool: "update_task".into(),
+                    fields: "description".into(),
+                },
+                DriftChange {
+                    tool: "delete_task".into(),
+                    fields: String::new(),
+                },
+            ],
             asset_url: "https://vauban.test/assets/manage/u/edit".into(),
             base_url: "https://vauban.test".into(),
             from_brand: "Vauban PAM".into(),
@@ -1498,12 +1531,45 @@ mod tests {
         assert_eq!(ev.recipient().address, "alice@example.test");
         let r = ev.render().unwrap();
         assert!(r.subject.contains("re-approval required"));
-        assert!(r.body_text.contains("update_task on MCP OPS"));
-        assert!(r.body_text.contains("(description)"));
+        assert!(r.body_text.contains("definitions on MCP OPS changed"));
+        assert!(r.body_text.contains("- update_task (description)\n"));
+        assert!(r.body_text.contains("- delete_task\n"));
+        assert!(
+            r.body_text
+                .contains("at most one such mail per server per hour")
+        );
         assert!(r.body_text.contains("/assets/manage/u/edit"));
-        e.changed_fields.clear();
+        assert!(r.body_text.contains("approve it again"));
+
+        // Nothing to approve: the mail does not ask for it.
+        let gone = |tool: &str, fields: &str| DriftChange {
+            tool: tool.into(),
+            fields: fields.into(),
+        };
+        let mut e = e;
+        let kept = e.changes.clone();
+        e.changes = vec![
+            gone("a", crate::services::mcp_tool_drift::FIELDS_NOT_OFFERED),
+            gone(
+                "b",
+                "cannot be approved: Its definition is larger than 16 KiB.",
+            ),
+            gone(
+                "every tool",
+                crate::services::mcp_tool_drift::UNVERIFIABLE_CHANGE_FIELDS,
+            ),
+        ];
+        let r = EmailEvent::McpToolDefinitionDrift(e.clone())
+            .render()
+            .unwrap();
+        assert!(!r.subject.contains("re-approval"));
+        assert!(r.body_text.contains("no approval can bring it back"));
+        assert!(!r.body_text.contains("approve it again"));
+        // Some can: the mail asks for those only.
+        e.changes.extend(kept);
         let r = EmailEvent::McpToolDefinitionDrift(e).render().unwrap();
-        assert!(r.body_text.contains("upstream server.\n"));
+        assert!(r.subject.contains("re-approval required"));
+        assert!(r.body_text.contains("approve again those that can be"));
     }
 
     #[test]

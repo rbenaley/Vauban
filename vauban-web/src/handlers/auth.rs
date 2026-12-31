@@ -346,6 +346,26 @@ pub async fn login(
             if state.config.auth.ldaps.jit_enabled() {
                 match ldap_authenticate(&state, bind_username, &request.password).await {
                     LdapCredentialResult::Succeeded { search } => {
+                        // An account a drift of an MCP visit deleted does not
+                        // come back by itself; unreadable is not "no".
+                        if crate::services::mcp_drift_hold::account_deleted(
+                            &mut conn,
+                            bind_username,
+                        )
+                        .await
+                        .map_err(AppError::Database)?
+                        {
+                            emit_audit(
+                                &state,
+                                AuditEvent::new(
+                                    AuditEventType::AuthFailure,
+                                    r#"{"reason":"account_deleted_by_mandate_drift"}"#,
+                                )
+                                .user(&request.username)
+                                .ip(Some(client_addr.ip())),
+                            );
+                            return login_error_response(htmx, LoginErrorKind::InvalidCredentials);
+                        }
                         ldap_search = search;
                         jit_provision_ldap_user(&mut conn, bind_username).await?
                     }
@@ -399,14 +419,28 @@ pub async fn login(
     // failures returned above and do not increment the incomplete streak.
     if user.auth_source == AuthSource::Ldap
         && let Some(search) = ldap_search
-        && let Err(e) =
-            crate::services::ldap_aggregation::sync_after_login(&state, &user, search).await
     {
-        tracing::warn!(
-            error = %e,
-            username = %user.username,
-            "LDAP aggregation sync failed"
-        );
+        // The sync asks access and the audit, and takes connections of its
+        // own: this one is given back first. On a task of its own: a browser
+        // that leaves stops neither a group the directory took nor the
+        // correction of one announced.
+        drop(conn);
+        let (owned, subject) = (state.clone(), user.clone());
+        let sync = tokio::spawn(async move {
+            crate::services::ldap_aggregation::sync_after_login(&owned, &subject, search).await
+        });
+        let failed = match sync.await {
+            Ok(Ok(())) => None,
+            Ok(Err(e)) => Some(e.to_string()),
+            Err(e) => Some(e.to_string()),
+        };
+        if let Some(error) = failed {
+            tracing::warn!(error, username = %user.username, "LDAP aggregation sync failed");
+        }
+        conn =
+            state.db_pool.get().await.map_err(|e| {
+                AppError::Internal(anyhow::anyhow!("Database connection error: {e}"))
+            })?;
     }
 
     // MFA handling - for web (HTMX), redirect to MFA pages

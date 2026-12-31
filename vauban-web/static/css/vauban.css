@@ -42,7 +42,8 @@
    We intentionally:
      - target the input by its data-real-name attribute (no dedicated
        class, no -webkit-text-security) so the HTML stays untouched;
-     - scope the rule to ssh_password only (not ssh_username / ssh_passphrase);
+     - scope the rule to the secrets (ssh_password, an MCP asset's
+       upstream secret), not ssh_username / ssh_passphrase;
      - keep monospace as a fallback if the woff2 fails to load -- the
        worst case is a clear-text secret on screen, which matches the
        behaviour we already accept on Firefox without the font.
@@ -57,7 +58,9 @@
     font-style: normal;
 }
 input[data-real-name="ssh_password"],
-#vbn_secret {
+#vbn_secret,
+input[data-real-name="mcp_upstream_secret"],
+#vbn_upstream_secret {
     font-family: 'text-security-disc', monospace;
     letter-spacing: 0.125em;
 }

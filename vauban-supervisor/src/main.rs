@@ -25,6 +25,10 @@ mod admin;
 mod config;
 mod file_broker;
 mod kdc_broker;
+mod mcp_connect;
+mod mcp_secret_migration;
+mod mcp_target;
+mod mcp_watchdog;
 mod privsep_fs;
 mod recording_delete;
 mod session_owner;
@@ -33,6 +37,7 @@ mod tcp_resolve;
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use config::SupervisorConfig;
+use mcp_target::{McpConnectGuards, mcp_target_refused};
 use nix::sys::signal::{Signal, kill};
 use nix::sys::wait::{WaitPidFlag, WaitStatus, waitpid};
 use nix::unistd::{ForkResult, Pid, execv, fork};
@@ -82,6 +87,19 @@ enum AdminSubcommand {
         /// Show what would be migrated without making changes.
         #[arg(long)]
         dry_run: bool,
+    },
+    /// Encrypt again the secrets of MCP assets (upstream bearer, identity
+    /// signing seed) with the label of their asset. Run once after the
+    /// upgrade: until then the MCP proxy refuses those assets.
+    MigrateMcpSecrets {
+        /// Show what would be labelled without making changes.
+        #[arg(long)]
+        dry_run: bool,
+        /// An MCP asset (UUID) whose unlabelled ciphertext is its own
+        /// secret, checked by the operator: labelled for it. Without it
+        /// such a secret is left and the step fails. Repeatable.
+        #[arg(long = "accept-shared", value_name = "ASSET_UUID")]
+        accept_shared: Vec<uuid::Uuid>,
     },
     /// Seed the database with test data (users, assets, sessions, groups).
     SeedData,
@@ -159,6 +177,73 @@ static SESSION_TOKEN_REPLAY_CACHE: OnceLock<Mutex<ReplayCache>> = OnceLock::new(
 
 fn session_token_replay_cache() -> &'static Mutex<ReplayCache> {
     SESSION_TOKEN_REPLAY_CACHE.get_or_init(|| Mutex::new(ReplayCache::new()))
+}
+
+/// MCP upstream connects allowed per visit and per minute. An MCP token
+/// is multi-use (the proxy re-brokers on it): this second barrier caps
+/// how often one visit makes the supervisor connect, whatever the proxy
+/// asks, so a compromised or broken proxy-mcp cannot occupy the broker.
+/// Sixty reach a server that closes its connection after every answer.
+const MCP_CONNECTS_PER_MINUTE: usize = 60;
+
+/// Of these, the ones that did not reach a server: each may hold one of the
+/// broker's places for [`MCP_CONNECT_TIMEOUT`].
+const MCP_FAILED_CONNECTS_PER_MINUTE: usize = 10;
+
+/// Connect deadline for an MCP upstream, all its addresses together.
+const MCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// What a visit past its budget reads back.
+const MCP_CONNECT_BUDGET_REFUSAL: &str = "Too many upstream connects for this visit";
+
+/// Recent MCP connects per visit: when, and whether it reached the server.
+#[derive(Default)]
+struct McpConnectBudget {
+    recent: HashMap<String, std::collections::VecDeque<(Instant, bool)>>,
+}
+
+impl McpConnectBudget {
+    /// Count a connect for `session_id` at `now`, as a failed one until
+    /// [`Self::reached`]; `false` past either cap.
+    fn admit(&mut self, session_id: &str, now: Instant) -> bool {
+        let window = Duration::from_secs(60);
+        self.recent.retain(|_, q| {
+            while q
+                .front()
+                .is_some_and(|(t, _)| now.duration_since(*t) >= window)
+            {
+                q.pop_front();
+            }
+            !q.is_empty()
+        });
+        let q = self.recent.entry(session_id.to_string()).or_default();
+        let failed = q.iter().filter(|(_, reached)| !reached).count();
+        if q.len() >= MCP_CONNECTS_PER_MINUTE || failed >= MCP_FAILED_CONNECTS_PER_MINUTE {
+            return false;
+        }
+        q.push_back((now, false));
+        true
+    }
+
+    /// A connect counted for `session_id` reached its server.
+    fn reached(&mut self, session_id: &str) {
+        let waiting = self
+            .recent
+            .get_mut(session_id)
+            .and_then(|q| q.iter_mut().rev().find(|(_, reached)| !reached));
+        if let Some((_, reached)) = waiting {
+            *reached = true;
+        }
+    }
+}
+
+/// Connect deadline of the other brokered targets, per address.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+static MCP_CONNECT_BUDGET: OnceLock<Mutex<McpConnectBudget>> = OnceLock::new();
+
+fn mcp_connect_budget() -> &'static Mutex<McpConnectBudget> {
+    MCP_CONNECT_BUDGET.get_or_init(|| Mutex::new(McpConnectBudget::default()))
 }
 
 /// Runtime state for a running child service.
@@ -649,7 +734,7 @@ fn db_target_refused(guard: Option<&DbBrokerGuard>, ip: std::net::IpAddr, port: 
     if guard.listener.refuses(ip, port) {
         return true;
     }
-    let localish = ip.is_loopback() || ip.is_unspecified() || mcp_ip_is_link_local(ip);
+    let localish = ip.is_loopback() || ip.is_unspecified() || mcp_target::is_link_local(ip);
     localish && !(guard.allow_loopback_targets && ip.is_loopback())
 }
 
@@ -1668,6 +1753,15 @@ fn cert_expires_soon(cert_der: &[u8]) -> bool {
     exp <= horizon
 }
 
+/// The certificate carries the public half of `key`.
+fn cert_is_of_key(cert_der: &[u8], key: &rcgen::KeyPair) -> bool {
+    use rcgen::PublicKeyData;
+    use x509_cert::der::{Decode, Encode};
+    x509_cert::Certificate::from_der(cert_der)
+        .and_then(|c| c.tbs_certificate.subject_public_key_info.to_der())
+        .is_ok_and(|spki| spki == key.subject_public_key_info())
+}
+
 fn sign_mcp_cert(key_pair: &rcgen::KeyPair) -> Result<(String, Vec<u8>)> {
     use rcgen::CertificateParams;
     let mut params = CertificateParams::new(vec!["vauban-proxy-mcp.internal".to_string()])
@@ -1689,31 +1783,59 @@ fn sign_mcp_cert(key_pair: &rcgen::KeyPair) -> Result<(String, Vec<u8>)> {
 fn ensure_mcp_tunnel_identity(tls_cert_path: &str) -> Result<McpTunnelIdentity> {
     use rcgen::{KeyPair, PKCS_ECDSA_P256_SHA256};
     let (cert_path, key_path) = mcp_identity_paths(tls_cert_path);
-    let missing =
-        !std::path::Path::new(&cert_path).exists() || !std::path::Path::new(&key_path).exists();
-    let expired = if missing {
-        false
-    } else {
-        let existing = std::fs::read_to_string(&cert_path).unwrap_or_default();
-        pem_to_der(&existing)
+    // Web is told the pin of the key each time: a key that no longer reads
+    // is replaced, or MCP would never start again. One that cannot be read
+    // for another reason (its rights, the disk) stays an error.
+    let kept = match std::fs::read_to_string(&key_path) {
+        Ok(mut pem) => {
+            let key = KeyPair::from_pem(&pem);
+            pem.zeroize();
+            key.map_err(|e| {
+                warn!(
+                    key_path,
+                    "MCP tunnel key damaged, a new one replaces it: {e}"
+                )
+            })
             .ok()
-            .is_some_and(|der| cert_expires_soon(&der))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+            warn!(
+                key_path,
+                "MCP tunnel key damaged, a new one replaces it: {e}"
+            );
+            None
+        }
+        Err(e) => {
+            return Err(e).with_context(|| format!("Failed to read MCP tunnel key: {key_path}"));
+        }
     };
+    let missing = kept.is_none();
+    let expired = kept.as_ref().is_some_and(|key| {
+        let cert = std::fs::read_to_string(&cert_path).unwrap_or_default();
+        !pem_to_der(&cert).is_ok_and(|der| cert_is_of_key(&der, key) && !cert_expires_soon(&der))
+    });
     if missing || expired {
-        let key_pair = if expired {
-            let pem = std::fs::read_to_string(&key_path)
-                .with_context(|| format!("Failed to read MCP tunnel key: {key_path}"))?;
-            KeyPair::from_pem(&pem).map_err(|e| anyhow::anyhow!("MCP tunnel key reload: {e}"))?
-        } else {
-            KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256)
-                .map_err(|e| anyhow::anyhow!("MCP tunnel key: {e}"))?
+        let key_pair = match kept {
+            Some(key) => key,
+            None => KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256)
+                .map_err(|e| anyhow::anyhow!("MCP tunnel key: {e}"))?,
         };
         let (cert_pem, _der) = sign_mcp_cert(&key_pair)?;
-        let mut key_pem = key_pair.serialize_pem();
+        // The key first: cut here, the next start signs a certificate for it.
+        if missing {
+            let mut key_pem = key_pair.serialize_pem();
+            let written = atomic_write_pem(&key_path, &key_pem);
+            key_pem.zeroize();
+            written?;
+        }
         atomic_write_pem(&cert_path, &cert_pem)?;
-        atomic_write_pem(&key_path, &key_pem)?;
-        key_pem.zeroize();
-        info!(cert_path, key_path, "Generated MCP tunnel identity");
+        info!(
+            cert_path,
+            key_path,
+            new_key = missing,
+            "MCP tunnel identity written"
+        );
     }
     let cert_pem = std::fs::read_to_string(&cert_path)
         .with_context(|| format!("Failed to read MCP tunnel cert: {cert_path}"))?;
@@ -2106,12 +2228,13 @@ fn watchdog_loop(
     let mut pending_linked_restarts: Vec<String> = Vec::new();
     let mut service_pipes = pipe_store.derive_service_pipes();
     let mut heartbeat_deferred: Vec<(String, Message)> = Vec::new();
+    let mcp_guards = McpConnectGuards::from_config(&config.mcp, config.server.port);
 
     loop {
         // Check global shutdown flag before processing.
         if SHUTDOWN_REQUESTED.load(Ordering::SeqCst) {
             info!("Shutdown flag set, initiating graceful shutdown of all children");
-            graceful_shutdown_children(children);
+            stop_children(children, config);
             return Ok(());
         }
 
@@ -2159,21 +2282,27 @@ fn watchdog_loop(
             &config.auth.kerberos,
             &config.server.tls,
             &iacs_guards,
-            &McpConnectGuards::from_config(&config.mcp, config.server.port),
+            &mcp_guards,
             std::mem::take(&mut heartbeat_deferred),
         );
 
         // Send heartbeats periodically
         if last_heartbeat.elapsed() >= heartbeat_interval {
-            for (service_key, state) in children.iter_mut() {
-                send_heartbeat(service_key, state, &mut heartbeat_deferred);
-            }
+            send_heartbeats(children, &mut heartbeat_deferred);
             last_heartbeat = Instant::now();
         }
 
         // Check for unresponsive children
         let mut services_to_restart: Vec<String> = Vec::new();
         for (service_key, state) in children.iter_mut() {
+            if mcp_watchdog::left_alone(
+                service_key,
+                state,
+                max_missed_heartbeats,
+                max_respawns_per_hour,
+            ) {
+                continue;
+            }
             match should_force_restart(state, max_missed_heartbeats) {
                 RestartDecision::NotNeeded => {}
                 RestartDecision::DrainFirst { active, pending } => {
@@ -2239,8 +2368,72 @@ fn watchdog_loop(
             }
         }
 
-        // Sleep briefly before next iteration
-        std::thread::sleep(Duration::from_millis(100));
+        // Sleep briefly before next iteration, less when an MCP connection
+        // is ready to be handed over.
+        mcp_guards.connects.wait(Duration::from_millis(100));
+    }
+}
+
+/// Stop every service, the MCP proxy first: its recordings are sealed
+/// through this process and the audit.
+fn stop_children(children: &mut HashMap<String, ChildState>, config: &SupervisorConfig) {
+    let iacs_guards = IacsTunnelGuards::from_config(&config.industrial.iacs_tunnel);
+    let mcp_guards = McpConnectGuards::from_config(&config.mcp, config.server.port);
+    stop_proxy_mcp_first(children, MCP_SEAL_WAIT, |children| {
+        process_service_messages(
+            children,
+            &config.recording.storage_path,
+            config.audit.log_path(),
+            &config.mailer,
+            &config.auth.ldaps,
+            &config.auth.kerberos,
+            &config.server.tls,
+            &iacs_guards,
+            &mcp_guards,
+            Vec::new(),
+        );
+    });
+    graceful_shutdown_children(children);
+}
+
+/// How long the MCP proxy may take to seal its visits' recordings before
+/// the other services are stopped.
+const MCP_SEAL_WAIT: Duration = Duration::from_secs(10);
+
+/// Stop the MCP proxy before the others. It ends and seals the recordings
+/// of its open visits, which takes a write lease of this process (`serve`
+/// answers the services meanwhile) and a line of the audit.
+fn stop_proxy_mcp_first(
+    children: &mut HashMap<String, ChildState>,
+    wait: Duration,
+    mut serve: impl FnMut(&HashMap<String, ChildState>),
+) {
+    let Some(proxy) = children.get("proxy_mcp").filter(|s| s.pid > 0) else {
+        return;
+    };
+    if let Err(e) = proxy
+        .channel
+        .send(&Message::Control(ControlMessage::Shutdown))
+    {
+        warn!("proxy_mcp: Failed to send Shutdown message: {}", e);
+        return;
+    }
+    let deadline = Instant::now() + wait;
+    loop {
+        serve(children);
+        if let Some(proxy) = children.get_mut("proxy_mcp")
+            && let Ok(WaitStatus::Exited(..) | WaitStatus::Signaled(..)) =
+                waitpid(Pid::from_raw(proxy.pid), Some(WaitPidFlag::WNOHANG))
+        {
+            info!("proxy_mcp: Exited, stopping the other services");
+            proxy.pid = -1;
+            return;
+        }
+        if Instant::now() >= deadline {
+            warn!("proxy_mcp: still sealing recordings, stopping the other services");
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(5));
     }
 }
 
@@ -2270,7 +2463,7 @@ fn reap_finished_children(children: &mut HashMap<String, ChildState>) -> bool {
 /// Send Shutdown to all children and wait for them to exit gracefully.
 fn graceful_shutdown_children(children: &mut HashMap<String, ChildState>) {
     // Send ControlMessage::Shutdown to each child via IPC
-    for (service_key, state) in children.iter() {
+    for (service_key, state) in children.iter().filter(|(_, s)| s.pid > 0) {
         let shutdown_msg = Message::Control(ControlMessage::Shutdown);
         if let Err(e) = state.channel.send(&shutdown_msg) {
             warn!("{}: Failed to send Shutdown message: {}", service_key, e);
@@ -2416,8 +2609,24 @@ fn reap_children(
     }
 }
 
+fn send_heartbeats(
+    children: &mut HashMap<String, ChildState>,
+    deferred: &mut Vec<(String, Message)>,
+) {
+    for (service_key, state) in children.iter_mut() {
+        if !mcp_watchdog::is_stopped(service_key, state) {
+            send_heartbeat(service_key, state, deferred);
+        }
+    }
+}
+
+/// How long a service has to answer a Ping.
+const PONG_WITHIN: Duration = Duration::from_secs(2);
+
 /// Non-Pong messages read while waiting for the Pong are appended to
-/// `deferred` for [`process_service_messages`].
+/// `deferred` for [`process_service_messages`]. For the MCP proxy they do not
+/// stand for a missed heartbeat: it has until [`PONG_WITHIN`], whatever it
+/// writes first. The other services are read once, at their first message.
 fn send_heartbeat(
     service_key: &str,
     state: &mut ChildState,
@@ -2437,106 +2646,100 @@ fn send_heartbeat(
         return;
     }
 
-    // Wait for Pong response with timeout (2 seconds)
-    let timeout_ms = 2000;
+    let whole_wait = mcp_watchdog::may_ask_before_it_answers(service_key);
+    let deadline = Instant::now() + PONG_WITHIN;
     let fds = [state.channel.read_fd()];
-    match poll_readable(&fds, timeout_ms) {
-        Ok(ready_indices) if !ready_indices.is_empty() => {
-            // Data available - drain all messages and find the best pong
-            // This handles the case where pongs have accumulated in the buffer
-            let mut best_pong: Option<(u64, ServiceStats)> = None;
-
-            loop {
-                match state.channel.try_recv() {
-                    Ok(Message::Control(ControlMessage::Pong { seq, stats })) => {
-                        // Keep track of the highest sequence pong we've seen
-                        match &best_pong {
-                            Some((best_seq, _)) if seq > *best_seq => {
-                                best_pong = Some((seq, stats));
-                            }
-                            None => {
-                                best_pong = Some((seq, stats));
-                            }
-                            _ => {
-                                // Ignore older pongs
-                            }
-                        }
-                    }
-                    Ok(other) => {
-                        // Broker requests (RecordingFile, TcpConnect, …) share this
-                        // pipe; dropping one leaves the child waiting on a lease
-                        // that is never answered.
-                        deferred.push((service_key.to_string(), other));
-                    }
-                    Err(shared::ipc::IpcError::Io(ref e)) if e.kind() == ErrorKind::WouldBlock => {
-                        // Buffer drained
-                        break;
-                    }
-                    Err(_e) => {
-                        // Error reading - stop draining
-                        break;
-                    }
-                }
-            }
-
-            // Evaluate the best pong we found
-            match best_pong {
-                Some((seq, stats)) if seq >= state.heartbeat_seq => {
-                    // Got a valid or recent pong - service is responsive
-                    state.missed_heartbeats = 0;
-                    state.last_pong = Instant::now();
-                    state.last_stats = Some(stats.clone());
-                    state.ever_ponged = true;
-
-                    debug!(
-                        "{}: pong received (seq={}, expected={}), uptime={}s, active_connections={}, pending={}",
-                        service_key,
-                        seq,
-                        state.heartbeat_seq,
-                        stats.uptime_secs,
-                        stats.active_connections,
-                        stats.pending_requests
-                    );
-                }
-                Some((seq, stats)) => {
-                    // Got an older pong - service is responding but lagging
-                    // This is still better than no response at all
-                    // Only count as missed if we're more than 2 sequences behind
-                    let lag = state.heartbeat_seq - seq;
-                    if lag <= 2 {
-                        // Small lag is acceptable - reset missed count
-                        state.missed_heartbeats = 0;
-                        state.last_pong = Instant::now();
-                        state.last_stats = Some(stats.clone());
-                        state.ever_ponged = true;
-                        debug!(
-                            "{}: pong received (seq={}, expected={}, lag={}), service is slightly behind",
-                            service_key, seq, state.heartbeat_seq, lag
-                        );
-                    } else {
-                        // Significant lag - count as partial miss
-                        debug!(
-                            "{}: pong seq lag too high (seq={}, expected={}, lag={})",
-                            service_key, seq, state.heartbeat_seq, lag
-                        );
-                        state.missed_heartbeats += 1;
-                        // Still update stats since we got some response
-                        state.last_stats = Some(stats);
-                        state.ever_ponged = true;
-                    }
-                }
-                None => {
-                    // No pong found in buffer at all
-                    state.missed_heartbeats += 1;
-                }
+    // The highest sequence read: pongs may have accumulated in the pipe.
+    let mut best_pong: Option<(u64, ServiceStats)> = None;
+    let mut open = true;
+    while open && best_pong.is_none() {
+        let left = deadline.saturating_duration_since(Instant::now());
+        match poll_readable(&fds, left.as_millis() as i32) {
+            Ok(ready_indices) if !ready_indices.is_empty() => {}
+            Ok(_) => break,
+            Err(e) => {
+                warn!("Poll error for {}: {}", service_key, e);
+                break;
             }
         }
-        Ok(_) => {
-            // Timeout - no response within 2 seconds (empty ready_indices)
-            state.missed_heartbeats += 1;
+        loop {
+            match state.channel.try_recv() {
+                Ok(Message::Control(ControlMessage::Pong { seq, stats })) => {
+                    if best_pong.as_ref().is_none_or(|(best, _)| seq > *best) {
+                        best_pong = Some((seq, stats));
+                    }
+                }
+                Ok(other) => {
+                    // Broker requests (RecordingFile, TcpConnect, …) share this
+                    // pipe; dropping one leaves the child waiting on a lease
+                    // that is never answered.
+                    deferred.push((service_key.to_string(), other));
+                }
+                Err(shared::ipc::IpcError::Io(ref e)) if e.kind() == ErrorKind::WouldBlock => {
+                    break;
+                }
+                Err(_) => {
+                    open = false;
+                    break;
+                }
+            }
+            // A proxy that never stops writing does not hold the loop.
+            if whole_wait && Instant::now() >= deadline {
+                open = false;
+                break;
+            }
         }
-        Err(e) => {
-            warn!("Poll error for {}: {}", service_key, e);
+        open &= whole_wait;
+    }
+
+    // Evaluate the best pong we found
+    match best_pong {
+        Some((seq, stats)) if seq >= state.heartbeat_seq => {
+            // Got a valid or recent pong - service is responsive
+            state.missed_heartbeats = 0;
+            state.last_pong = Instant::now();
+            state.last_stats = Some(stats.clone());
+            state.ever_ponged = true;
+
+            debug!(
+                "{}: pong received (seq={}, expected={}), uptime={}s, active_connections={}, pending={}",
+                service_key,
+                seq,
+                state.heartbeat_seq,
+                stats.uptime_secs,
+                stats.active_connections,
+                stats.pending_requests
+            );
+        }
+        Some((seq, stats)) => {
+            // Got an older pong - service is responding but lagging
+            // This is still better than no response at all
+            // Only count as missed if we're more than 2 sequences behind
+            let lag = state.heartbeat_seq - seq;
+            if lag <= 2 {
+                // Small lag is acceptable - reset missed count
+                state.missed_heartbeats = 0;
+                state.last_pong = Instant::now();
+                state.last_stats = Some(stats.clone());
+                state.ever_ponged = true;
+                debug!(
+                    "{}: pong received (seq={}, expected={}, lag={}), service is slightly behind",
+                    service_key, seq, state.heartbeat_seq, lag
+                );
+            } else {
+                // Significant lag - count as partial miss
+                debug!(
+                    "{}: pong seq lag too high (seq={}, expected={}, lag={})",
+                    service_key, seq, state.heartbeat_seq, lag
+                );
+                state.missed_heartbeats += 1;
+                // Still update stats since we got some response
+                state.last_stats = Some(stats);
+                state.ever_ponged = true;
+            }
+        }
+        None => {
+            // No answer in time
             state.missed_heartbeats += 1;
         }
     }
@@ -3223,51 +3426,6 @@ impl IacsTunnelGuards {
     }
 }
 
-/// Broker guards for `TcpConnectRequest { target_service: ProxyMcp }`.
-///
-/// The leaf never calls `connect` itself. The supervisor refuses:
-/// loopback, link-local, and unspecified addresses unless
-/// `allow_loopback_targets` is set (production stays false), and any
-/// target that lands on web's HTTPS port on a local address: hop 2 is
-/// served there, so it would be the bastion itself (anti-self-listener).
-#[derive(Debug, Clone)]
-struct McpConnectGuards {
-    web_https_port: u16,
-    allow_loopback_targets: bool,
-}
-
-impl McpConnectGuards {
-    fn from_config(cfg: &crate::config::McpConfig, https_port: u16) -> Self {
-        Self {
-            web_https_port: https_port,
-            allow_loopback_targets: cfg.allow_loopback_targets,
-        }
-    }
-}
-
-fn mcp_ip_is_link_local(ip: std::net::IpAddr) -> bool {
-    match ip {
-        std::net::IpAddr::V4(v4) => {
-            let o = v4.octets();
-            o[0] == 169 && o[1] == 254
-        }
-        std::net::IpAddr::V6(v6) => (v6.segments()[0] & 0xffc0) == 0xfe80,
-    }
-}
-
-/// `true` when the broker must not open this address for MCP.
-pub(crate) fn mcp_target_refused(
-    ip: std::net::IpAddr,
-    port: u16,
-    guards: &McpConnectGuards,
-) -> bool {
-    let localish = ip.is_loopback() || ip.is_unspecified() || mcp_ip_is_link_local(ip);
-    if localish && !(guards.allow_loopback_targets && ip.is_loopback()) {
-        return true;
-    }
-    port == guards.web_https_port && (ip.is_loopback() || ip.is_unspecified())
-}
-
 /// Handle a TcpConnectRequest from vauban-web.
 ///
 /// This function:
@@ -3559,6 +3717,27 @@ fn handle_tcp_connect_request(
         // Keep it: the file broker grants a recording lease on this
         // session to `target_key` and to nobody else. A session already
         // recorded for another service is refused here, before DNS.
+        // An MCP visit past its connect budget is refused first: a
+        // poisoned lock refuses too (fail closed).
+        if matches!(target_service, Service::ProxyMcp)
+            && !mcp_connect_budget()
+                .lock()
+                .map(|mut b| b.admit(&token.session_id, Instant::now()))
+                .unwrap_or(false)
+        {
+            warn!(
+                session_id = %session_id,
+                "MCP connect budget exhausted for this visit; deny"
+            );
+            let response = Message::TcpConnectResponse {
+                request_id,
+                session_id,
+                success: false,
+                error: Some(MCP_CONNECT_BUDGET_REFUSAL.to_string()),
+            };
+            let _ = requesting_channel.send(&response);
+            return;
+        }
         if !session_owner::record(&token.session_id, target_key) {
             warn!(
                 session_id = %session_id,
@@ -3610,6 +3789,44 @@ fn handle_tcp_connect_request(
         }
     };
 
+    // An MCP server may be slow or silent: its connection is made beside
+    // this loop, which every service waits for, and handed over by
+    // `McpConnects::finish`.
+    if matches!(target_service, Service::ProxyMcp) {
+        let guards = mcp_guards.clone();
+        let asked = mcp_connect::Asked {
+            request_id,
+            session_id: session_id.clone(),
+            host,
+            port,
+            requester: requesting_service_key.to_string(),
+            requester_pid: children.get(requesting_service_key).map_or(0, |c| c.pid),
+            proxy_pid: target_state.pid,
+        };
+        // Stopped alone, it stays in the table with its socket: connections
+        // would pile up there, unread.
+        let started = if target_state.pid <= 0 {
+            Err(mcp_connect::PROXY_STOPPED)
+        } else {
+            mcp_guards
+                .connects
+                .start(asked, MCP_CONNECT_TIMEOUT, move |addr| {
+                    mcp_target_refused(addr.ip(), addr.port(), &guards)
+                })
+        };
+        if let Err(why) = started {
+            warn!(session_id = %session_id, "MCP connect not started: {why}");
+            let response = Message::TcpConnectResponse {
+                request_id,
+                session_id,
+                success: false,
+                error: Some(why.to_string()),
+            };
+            let _ = requesting_channel.send(&response);
+        }
+        return;
+    }
+
     // Step 1: DNS resolution -- every getaddrinfo record. Taking only
     // `.next()` fails when `localhost` returns `::1` first and the
     // sink (MailHog, lab SMTP) is bound to `127.0.0.1` only.
@@ -3651,10 +3868,8 @@ fn handle_tcp_connect_request(
         None
     };
 
-    let connected = crate::tcp_resolve::connect_first_reachable(
-        &candidates,
-        Duration::from_secs(10),
-        |socket_addr| {
+    let connected =
+        crate::tcp_resolve::connect_first_reachable(&candidates, CONNECT_TIMEOUT, |socket_addr| {
             if matches!(target_service, Service::ProxySsh)
                 && sftp_listener_refused(
                     sftp_listener_guard(),
@@ -3679,19 +3894,6 @@ fn handle_tcp_connect_request(
                         requested_port = port,
                         target_resolved_ip = %socket_addr.ip(),
                         "sql anti-SSRF: refused an address of the bastion or its own listener"
-                    );
-                    return crate::tcp_resolve::AddrDecision::Skip("Access denied".into());
-                }
-                return crate::tcp_resolve::AddrDecision::Accept;
-            }
-            if matches!(target_service, Service::ProxyMcp) {
-                if mcp_target_refused(socket_addr.ip(), socket_addr.port(), mcp_guards) {
-                    warn!(
-                        session_id = %session_id,
-                        requested_host = %host,
-                        requested_port = port,
-                        target_resolved_ip = %socket_addr.ip(),
-                        "mcp anti-SSRF: refused loopback, link-local, or self-listener"
                     );
                     return crate::tcp_resolve::AddrDecision::Skip("Access denied".into());
                 }
@@ -3744,8 +3946,7 @@ fn handle_tcp_connect_request(
                 );
             }
             crate::tcp_resolve::AddrDecision::Accept
-        },
-    );
+        });
 
     let (tcp_stream, socket_addr) = match connected {
         Ok(pair) => pair,
@@ -4207,6 +4408,15 @@ fn handle_recording_file_request(
         match std::fs::File::open(&full_path) {
             Ok(f) => f,
             Err(e) => {
+                // Said only of a file that is not there, in a store that is: the
+                // empty folder of a volume that is not mounted is no store.
+                let absent = e.kind() == std::io::ErrorKind::NotFound
+                    && std::fs::read_dir(storage_base).is_ok_and(|mut d| d.next().is_some());
+                let refusal = if absent {
+                    shared::recording_open::FILE_NOT_FOUND.to_string()
+                } else {
+                    format!("open: {e}")
+                };
                 error!(session_id, path = %full_path.display(), error = %e, "Failed to open recording file");
                 let _ = requester_state
                     .channel
@@ -4214,7 +4424,7 @@ fn handle_recording_file_request(
                         request_id,
                         session_id: session_id.to_string(),
                         success: false,
-                        error: Some(format!("open: {e}")),
+                        error: Some(refusal),
                     });
                 return;
             }
@@ -4640,6 +4850,8 @@ fn process_service_messages(
     mcp_guards: &McpConnectGuards,
     deferred: Vec<(String, Message)>,
 ) {
+    mcp_guards.connects.finish(children, mcp_connect_budget());
+
     // Requests read off a channel by `send_heartbeat` go first, in arrival order.
     for (service_key, msg) in deferred {
         if let Some(state) = children.get(&service_key) {
@@ -5386,6 +5598,9 @@ fn service_key_to_enum(key: &str) -> Option<Service> {
         _ => None,
     }
 }
+
+#[cfg(test)]
+mod mcp_connect_tests;
 
 #[cfg(test)]
 mod tests {
@@ -6545,28 +6760,56 @@ mod tests {
     /// Present a session token to the real TCP broker, as vauban-web
     /// does, and return what the requester reads back.
     fn present_token(session_id: &str, target: Service, token: Vec<u8>) -> Vec<Message> {
+        present_token_at("192.0.2.1", 22, session_id, target, token)
+    }
+
+    fn present_token_at(
+        host: &str,
+        port: u16,
+        session_id: &str,
+        target: Service,
+        token: Vec<u8>,
+    ) -> Vec<Message> {
         let (web, web_channel) = broker_test_child("web");
         let mut children = HashMap::new();
+        let mut proxies = Vec::new();
         for proxy in ["proxy_ssh", "proxy_rdp", "proxy_mcp", "proxy_iacs"] {
-            children.insert(proxy.to_string(), broker_test_child(proxy).0);
+            let (child, channel) = broker_test_child(proxy);
+            children.insert(proxy.to_string(), child);
+            proxies.push(channel);
         }
+        // Only a test on this machine goes as far as the connect, and only
+        // `127.0.0.1` is allowed as in development.
+        let loopback = host == "127.0.0.1";
+        let this_machine = loopback || host.contains("::");
+        let passed = std::os::unix::net::UnixStream::pair().unwrap();
+        if this_machine {
+            children.get_mut("proxy_mcp").unwrap().fd_passing_socket = Some(passed.0.into());
+        }
+        let mcp = crate::config::McpConfig {
+            allow_loopback_targets: loopback,
+            ..Default::default()
+        };
+        let mcp_guards = McpConnectGuards::from_config(&mcp, 443);
+        children.insert("web".to_string(), web);
         handle_tcp_connect_request(
             TcpConnectPayload {
                 request_id: 21,
                 session_id: session_id.to_string(),
-                host: "192.0.2.1".to_string(),
-                port: 22,
+                host: host.to_string(),
+                port,
                 target_service: target,
                 session_token: token,
             },
-            &web.channel,
+            &children["web"].channel,
             "web",
             &children,
             &crate::config::MailerConfig::default(),
             &crate::config::LdapConfig::default(),
             &IacsTunnelGuards::from_config(&crate::config::IacsTunnelSupervisorConfig::default()),
-            &McpConnectGuards::from_config(&crate::config::McpConfig::default(), 443),
+            &mcp_guards,
         );
+        mcp_guards.connects.settle(&children);
         let mut replies = Vec::new();
         while let Ok(reply) = web_channel.try_recv() {
             replies.push(reply);
@@ -6574,7 +6817,205 @@ mod tests {
         replies
     }
 
+    #[test]
+    fn mcp_connects_per_visit_are_capped_per_minute() {
+        let mut b = McpConnectBudget::default();
+        let t0 = Instant::now();
+        for _ in 0..MCP_FAILED_CONNECTS_PER_MINUTE {
+            assert!(b.admit("visit-a", t0));
+        }
+        assert!(!b.admit("visit-a", t0), "ten that reached no server");
+        // A server that closes after every answer is reached each time.
+        for _ in 0..MCP_CONNECTS_PER_MINUTE {
+            assert!(b.admit("visit-c", t0));
+            b.reached("visit-c");
+        }
+        assert!(!b.admit("visit-c", t0), "the cap holds");
+        b.reached("unknown");
+        assert!(b.admit("visit-b", t0), "another visit has its own budget");
+        let later = t0 + Duration::from_secs(61);
+        assert!(b.admit("visit-a", later), "the window slides");
+        assert_eq!(b.recent.len(), 1, "expired visits are forgotten");
+        assert_eq!(MCP_CONNECT_TIMEOUT, Duration::from_secs(5));
+        assert_eq!(CONNECT_TIMEOUT, Duration::from_secs(10));
+    }
+
+    proptest::proptest! {
+        /// Any sequence of connect times: no 60 s window ever admits
+        /// more than the cap for one visit.
+        #[test]
+        fn mcp_connect_budget_never_exceeds_the_cap_in_any_window(
+            gaps in proptest::collection::vec((0u64..5_000, proptest::bool::ANY), 1..300),
+        ) {
+            let mut b = McpConnectBudget::default();
+            let t0 = Instant::now();
+            let mut at = t0;
+            let mut admitted: Vec<(Instant, bool)> = Vec::new();
+            for (gap, reached) in gaps {
+                at += Duration::from_millis(gap);
+                if b.admit("v", at) {
+                    if reached {
+                        b.reached("v");
+                    }
+                    admitted.push((at, reached));
+                }
+            }
+            for (i, (start, _)) in admitted.iter().enumerate() {
+                let within: Vec<_> = admitted[i..]
+                    .iter()
+                    .take_while(|(t, _)| t.duration_since(*start) < Duration::from_secs(60))
+                    .collect();
+                proptest::prop_assert!(within.len() <= MCP_CONNECTS_PER_MINUTE);
+                let failed = within.iter().filter(|(_, reached)| !reached).count();
+                proptest::prop_assert!(failed <= MCP_FAILED_CONNECTS_PER_MINUTE);
+            }
+        }
+    }
+
+    /// Battle: 32 threads connect for one visit at once; exactly the
+    /// cap is admitted.
+    #[test]
+    fn battle_concurrent_mcp_connects_of_one_visit_admit_exactly_the_cap() {
+        let budget = std::sync::Arc::new(Mutex::new(McpConnectBudget::default()));
+        let now = Instant::now();
+        let admitted = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let threads: Vec<_> = (0..32)
+            .map(|_| {
+                let budget = std::sync::Arc::clone(&budget);
+                let admitted = std::sync::Arc::clone(&admitted);
+                std::thread::spawn(move || {
+                    if budget.lock().unwrap().admit("battle", now) {
+                        admitted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    }
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+        assert_eq!(
+            admitted.load(std::sync::atomic::Ordering::SeqCst),
+            MCP_FAILED_CONNECTS_PER_MINUTE
+        );
+    }
+
+    /// Through the real broker: an MCP visit's token is multi-use, but
+    /// its eleventh connect in a minute that reaches no server is refused
+    /// before any DNS, and
+    /// another visit is untouched.
+    #[test]
+    fn attack_one_mcp_visit_cannot_storm_the_broker() {
+        let refused = |replies: &[Message]| {
+            replies.iter().any(|r| {
+                matches!(
+                    r,
+                    Message::TcpConnectResponse { success: false, error: Some(e), .. }
+                        if e == "Too many upstream connects for this visit"
+                )
+            })
+        };
+        let sid = unowned_session();
+        let token = token_for(&sid, Service::ProxyMcp, "mcp");
+        for _ in 0..MCP_FAILED_CONNECTS_PER_MINUTE {
+            let replies = present_token(&sid, Service::ProxyMcp, token.clone());
+            assert!(!refused(&replies), "{replies:?}");
+        }
+        let replies = present_token(&sid, Service::ProxyMcp, token);
+        assert!(refused(&replies), "{replies:?}");
+
+        let other = unowned_session();
+        let replies = present_token(
+            &other,
+            Service::ProxyMcp,
+            token_for(&other, Service::ProxyMcp, "mcp"),
+        );
+        assert!(!refused(&replies), "{replies:?}");
+    }
+
+    /// Through the real broker, on a server that answers: a visit gets the
+    /// whole budget, not only the share of connects that reach nothing.
+    #[test]
+    fn e2e_a_reached_mcp_server_gets_the_whole_budget() {
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = server.local_addr().unwrap().port();
+        let sid = unowned_session();
+        let token = token_for_at("127.0.0.1", port, &sid, Service::ProxyMcp, "mcp");
+        let connect =
+            || present_token_at("127.0.0.1", port, &sid, Service::ProxyMcp, token.clone());
+        for i in 0..MCP_CONNECTS_PER_MINUTE {
+            let replies = connect();
+            server.accept().unwrap();
+            assert!(
+                matches!(
+                    replies.as_slice(),
+                    [Message::TcpConnectResponse { success: true, .. }]
+                ),
+                "{i}: {replies:?}"
+            );
+        }
+        let replies = connect();
+        assert!(
+            matches!(
+                replies.as_slice(),
+                [Message::TcpConnectResponse { success: false, error: Some(e), .. }]
+                    if e == MCP_CONNECT_BUDGET_REFUSAL
+            ),
+            "{replies:?}"
+        );
+    }
+
+    /// Through the real broker, as a production build runs it: a server
+    /// listens on the loopback, the asset names it as an IPv6 address, and
+    /// nothing reaches it.
+    #[test]
+    fn attack_an_mcp_asset_cannot_reach_the_bastion_by_another_name() {
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        server.set_nonblocking(true).unwrap();
+        let port = server.local_addr().unwrap().port();
+        for host in ["::ffff:127.0.0.1", "::1"] {
+            let sid = unowned_session();
+            let token = token_for_at(host, port, &sid, Service::ProxyMcp, "mcp");
+            let replies = present_token_at(host, port, &sid, Service::ProxyMcp, token);
+            assert!(
+                matches!(
+                    replies.as_slice(),
+                    [Message::TcpConnectResponse { success: false, error: Some(e), .. }]
+                        if e == "Access denied"
+                ),
+                "{host}: {replies:?}"
+            );
+            assert!(server.accept().is_err(), "{host}: the server was reached");
+        }
+    }
+
+    /// The budget is checked inside the token branch, before the
+    /// session owner is recorded and before any DNS or connect.
+    #[test]
+    fn mcp_connect_budget_is_checked_before_dns() {
+        let src = include_str!("main.rs");
+        let handler = src
+            .split("fn handle_tcp_connect_request(")
+            .nth(1)
+            .expect("handler");
+        let budget = handler.find("mcp_connect_budget()").expect("budget");
+        let owner = handler
+            .find("session_owner::record(&token.session_id, target_key)")
+            .expect("owner");
+        let connect = handler.find("connect_first_reachable(").expect("connect");
+        assert!(budget < owner && owner < connect);
+    }
+
     fn token_for(session_id: &str, target: Service, protocol: &str) -> Vec<u8> {
+        token_for_at("192.0.2.1", 22, session_id, target, protocol)
+    }
+
+    pub(super) fn token_for_at(
+        host: &str,
+        port: u16,
+        session_id: &str,
+        target: Service,
+        protocol: &str,
+    ) -> Vec<u8> {
         let key = &test_session_token_keys().issuer;
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -6588,8 +7029,8 @@ mod tests {
                 user_uuid: "11111111-1111-1111-1111-111111111111".to_string(),
                 asset_uuid: "22222222-2222-2222-2222-222222222222".to_string(),
                 protocol: protocol.to_string(),
-                host: "192.0.2.1".to_string(),
-                port: 22,
+                host: host.to_string(),
+                port,
                 target_service: target,
             },
         )
@@ -7526,6 +7967,36 @@ mod tests {
             std::fs::read_dir(dir.path()).unwrap().next().is_none(),
             "a refused request must not touch the storage directory"
         );
+    }
+
+    /// Attack: a recording that is there and cannot be opened, or whose
+    /// store is away, is never said to be missing: web would give it up.
+    #[test]
+    fn attack_a_recording_that_cannot_be_opened_is_not_said_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let read = |storage: &std::path::Path| {
+            let (replies, fd) = dispatch_with_fd_socket("web", recording_request(true), storage);
+            assert!(fd.is_none());
+            recording_refusal(&replies).expect("a reason")
+        };
+        // The empty folder of a volume that is not mounted.
+        let unmounted = read(dir.path());
+        assert!(unmounted.starts_with("open: "), "{unmounted}");
+        std::fs::create_dir(dir.path().join("2025")).unwrap();
+        // Wire: read by vauban-web.
+        assert_eq!(read(dir.path()), "recording_file_not_found");
+        assert_eq!(
+            shared::recording_open::FILE_NOT_FOUND,
+            "recording_file_not_found"
+        );
+        let away = read(&dir.path().join("not-mounted"));
+        assert!(away.starts_with("open: "), "{away}");
+        // A link to itself opens for nobody, root included.
+        let file = dir.path().join("2026/11/sess-brk/session.cast");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&file, &file).unwrap();
+        let refused = read(dir.path());
+        assert!(refused.starts_with("open: "), "{refused}");
     }
 
     #[test]
@@ -8995,6 +9466,183 @@ mod tests {
         );
     }
 
+    /// A process standing for the MCP proxy, alive until its input closes.
+    pub(super) fn standing_process() -> std::process::Child {
+        std::process::Command::new("cat")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap()
+    }
+
+    /// Serve the services as the watchdog does.
+    fn serve(children: &HashMap<String, ChildState>, storage: &str) {
+        process_service_messages(
+            children,
+            storage,
+            storage,
+            &crate::config::MailerConfig::default(),
+            &crate::config::LdapConfig::default(),
+            &crate::config::KerberosConfig::default(),
+            &crate::config::TlsCertPaths::default(),
+            &IacsTunnelGuards::from_config(&crate::config::IacsTunnelSupervisorConfig::default()),
+            &McpConnectGuards::from_config(&crate::config::McpConfig::default(), 443),
+            Vec::new(),
+        );
+    }
+
+    /// The MCP proxy is stopped first: it still gets the leases its seals
+    /// need, and no other service has been told to stop when it leaves.
+    #[test]
+    fn mcp_proxy_seals_its_recordings_before_the_others_stop() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = dir.path().to_str().unwrap().to_string();
+        let sid = session_served_by("proxy_mcp");
+        let relative = format!("2026/12/{sid}/meta.json");
+        let (mut proxy, proxy_side) = broker_test_child("proxy_mcp");
+        let (supervisor_end, proxy_end) = socketpair_for_fd_passing().unwrap();
+        proxy.fd_passing_socket = Some(supervisor_end);
+        let mut process = standing_process();
+        proxy.pid = process.id() as i32;
+        let (audit, audit_side) = broker_test_child("audit");
+        let mut children = HashMap::from([
+            ("proxy_mcp".to_string(), proxy),
+            ("audit".to_string(), audit),
+        ]);
+        let asked = relative.clone();
+        let leaf = std::thread::spawn(move || {
+            assert!(matches!(
+                proxy_side.recv(),
+                Ok(Message::Control(ControlMessage::Shutdown))
+            ));
+            proxy_side
+                .send(&Message::RecordingFileRequest {
+                    request_id: 1,
+                    session_id: sid,
+                    relative_path: asked,
+                    read_only: false,
+                })
+                .unwrap();
+            let reply = proxy_side.recv().unwrap();
+            assert!(
+                matches!(reply, Message::RecordingFileResponse { success: true, .. }),
+                "{reply:?}"
+            );
+            let fd = shared::recording_fd::recv_fd_timed(
+                proxy_end.as_raw_fd(),
+                Instant::now() + Duration::from_secs(2),
+            )
+            .unwrap();
+            std::io::Write::write_all(&mut std::fs::File::from(fd), b"sealed").unwrap();
+            // Its audit line is still taken: vauban-audit was not stopped.
+            assert!(audit_side.try_recv().is_err());
+            drop(process.stdin.take());
+            (audit_side, process)
+        });
+        let asked_at = Instant::now();
+        stop_proxy_mcp_first(&mut children, Duration::from_secs(20), |c| {
+            serve(c, &storage);
+        });
+        assert!(asked_at.elapsed() < Duration::from_secs(10));
+        let (audit_side, mut process) = leaf.join().unwrap();
+        assert!(process.wait().is_err(), "the supervisor reaped it");
+        assert_eq!(children["proxy_mcp"].pid, -1, "reaped once");
+        assert!(audit_side.try_recv().is_err());
+        assert_eq!(std::fs::read(dir.path().join(relative)).unwrap(), b"sealed");
+    }
+
+    /// The whole stop, with the shipped configuration: every service ends
+    /// and is told to once, the MCP proxy before the audit.
+    #[test]
+    fn e2e_a_stop_ends_the_mcp_proxy_then_the_others() {
+        let config = SupervisorConfig::load_from_dir_with_env(
+            &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../config"),
+            crate::config::Environment::Development,
+        )
+        .unwrap();
+        let mut children = HashMap::new();
+        let (told, order) = std::sync::mpsc::channel();
+        let mut leaves = Vec::new();
+        for key in ["audit", "proxy_mcp"] {
+            let (mut state, side) = broker_test_child(key);
+            let mut process = standing_process();
+            state.pid = process.id() as i32;
+            children.insert(key.to_string(), state);
+            let told = told.clone();
+            leaves.push(std::thread::spawn(move || {
+                let first = side.recv();
+                assert!(matches!(
+                    first,
+                    Ok(Message::Control(ControlMessage::Shutdown))
+                ));
+                told.send(key).unwrap();
+                drop(process.stdin.take());
+                (process, side)
+            }));
+        }
+        stop_children(&mut children, &config);
+        assert!(children.values().all(|c| c.pid == -1));
+        for leaf in leaves {
+            let (mut process, side) = leaf.join().unwrap();
+            assert!(process.wait().is_err(), "the supervisor reaped it");
+            assert!(side.try_recv().is_err(), "told once");
+        }
+        assert_eq!(order.try_iter().collect::<Vec<_>>(), ["proxy_mcp", "audit"]);
+    }
+
+    /// Attack: a proxy that does not stop, or cannot be told to, holds the
+    /// shutdown no longer than its time.
+    #[test]
+    fn attack_an_mcp_proxy_that_hangs_does_not_hold_the_shutdown() {
+        let wait = Duration::from_millis(200);
+        let served = std::cell::Cell::new(0);
+        let stop = |children: &mut HashMap<String, ChildState>| {
+            served.set(0);
+            let asked_at = Instant::now();
+            stop_proxy_mcp_first(children, wait, |_| served.set(served.get() + 1));
+            (served.get(), asked_at.elapsed())
+        };
+        // Not installed, then already dead.
+        assert_eq!(stop(&mut HashMap::new()).0, 0);
+        let (mut proxy, proxy_side) = broker_test_child("proxy_mcp");
+        proxy.pid = -1;
+        let mut children = HashMap::from([("proxy_mcp".to_string(), proxy)]);
+        assert_eq!(stop(&mut children).0, 0);
+        assert!(proxy_side.try_recv().is_err());
+
+        let mut process = standing_process();
+        children.get_mut("proxy_mcp").unwrap().pid = process.id() as i32;
+        let (rounds, took) = stop(&mut children);
+        assert!(rounds > 1);
+        assert!(took >= wait && took < Duration::from_secs(5), "{took:?}");
+        assert_eq!(children["proxy_mcp"].pid, process.id() as i32);
+        // Its pipe is gone: nothing to wait for.
+        drop(proxy_side);
+        assert_eq!(stop(&mut children).0, 0);
+        process.kill().unwrap();
+        process.wait().unwrap();
+    }
+
+    /// Invariant: on the way out the MCP proxy comes first, served by the
+    /// real dispatcher, and a service already gone is told nothing.
+    #[test]
+    fn mcp_proxy_is_stopped_before_every_other_service() {
+        let source = supervisor_prod_source();
+        let at = |needle: &str| source.find(needle).unwrap_or_else(|| panic!("{needle}"));
+        let first = at("stop_proxy_mcp_first(children, MCP_SEAL_WAIT, |children| {");
+        let rest = at("    graceful_shutdown_children(children);");
+        assert_eq!(
+            source
+                .matches("graceful_shutdown_children(children);")
+                .count(),
+            1
+        );
+        assert!(source.contains("            stop_children(children, config);"));
+        assert!(first < rest);
+        assert!(source[first..rest].contains("process_service_messages("));
+        assert!(source.contains("children.iter().filter(|(_, s)| s.pid > 0) {"));
+    }
+
     #[test]
     fn test_graceful_shutdown_sends_shutdown_message() {
         let source = supervisor_prod_source();
@@ -9889,6 +10537,7 @@ mod tests {
                 &McpConnectGuards {
                     web_https_port: 443,
                     allow_loopback_targets: false,
+                    connects: Default::default(),
                 },
             );
 
@@ -9944,6 +10593,7 @@ mod tests {
                 &McpConnectGuards {
                     web_https_port: 443,
                     allow_loopback_targets: false,
+                    connects: Default::default(),
                 },
             );
 
@@ -9991,6 +10641,7 @@ mod tests {
                 &McpConnectGuards {
                     web_https_port: 443,
                     allow_loopback_targets: false,
+                    connects: Default::default(),
                 },
             );
 
@@ -10073,6 +10724,7 @@ mod tests {
             &McpConnectGuards {
                 web_https_port: 443,
                 allow_loopback_targets: false,
+                connects: Default::default(),
             },
         );
 
@@ -10471,6 +11123,7 @@ mod tests {
             let guards = McpConnectGuards {
                 web_https_port: 443,
                 allow_loopback_targets: false,
+                connects: Default::default(),
             };
             let refused = a == 127 || (a == 169 && b == 254);
             proptest::prop_assert_eq!(mcp_target_refused(ip, 443, &guards), refused);

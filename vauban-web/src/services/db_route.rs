@@ -430,6 +430,17 @@ pub async fn bump_dependents_of_gateway(
     .await
 }
 
+/// [`bump_dependents_of_gateway`] on a connection of its own.
+pub async fn bump_dependents_of_gateway_in(
+    state: &crate::AppState,
+    gateway_id: i32,
+) -> Result<usize, String> {
+    let mut conn = state.db_pool.get().await.map_err(|e| e.to_string())?;
+    bump_dependents_of_gateway(&mut conn, gateway_id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
 /// The gateway of a SQL asset, as the pages and the API show it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GatewayView {

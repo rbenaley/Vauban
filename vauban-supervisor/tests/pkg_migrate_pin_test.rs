@@ -18,6 +18,8 @@
 //! - INV-PKG-4: +PRE_INSTALL stops a running service before an upgrade
 //!   (no schema-N+1 / code-N window while migrate runs).
 //! - INV-PKG-5: every pkg shell script parses (`sh -n`).
+//! - INV-PKG-6: the package version is the one pkg(8) orders
+//!   (`1.0.0-rc.1` -> `1.0.0.r1`), written into copies of the metadata.
 //! - INV-BOOT: the supervisor refuses to boot on pending migrations
 //!   (fail-closed) but only warns when the database is unreachable,
 //!   and never auto-migrates at boot.
@@ -161,6 +163,7 @@ fn every_pkg_shell_script_parses() {
         "+PRE_DEINSTALL",
         "+POST_DEINSTALL",
         "build-pkg.sh",
+        "pkg-version.sh",
         "privsep_fs_apply.sh",
     ] {
         let path = format!("{}/../pkg/{script}", env!("CARGO_MANIFEST_DIR"));
@@ -180,6 +183,75 @@ fn build_pkg_does_not_generate_a_consolidated_schema() {
         "build-pkg.sh MUST NOT generate a consolidated schema file; the \
          embedded runner is the single source of schema truth (INV-PKG-2)."
     );
+}
+
+// ==================== INV-PKG-6: package version ====================
+
+/// What `pkg/pkg-version.sh` prints for `version`; `None` when it refuses.
+fn pkg_version(version: &str) -> Option<String> {
+    let script = format!("{}/../pkg/pkg-version.sh", env!("CARGO_MANIFEST_DIR"));
+    let out = Command::new("sh")
+        .arg(script)
+        .arg(version)
+        .output()
+        .expect("run pkg-version.sh");
+    let said = String::from_utf8(out.stdout).unwrap();
+    assert_eq!(out.status.success(), !said.is_empty(), "{version}");
+    out.status.success().then(|| said.trim_end().to_string())
+}
+
+#[test]
+fn a_release_candidate_gets_a_version_pkg_can_order() {
+    for (cargo, package) in [
+        ("1.0.0-rc.1", "1.0.0.r1"),
+        ("1.0.0-rc.10", "1.0.0.r10"),
+        ("1.0.0", "1.0.0"),
+        ("0.9.68", "0.9.68"),
+    ] {
+        assert_eq!(pkg_version(cargo).as_deref(), Some(package), "{cargo}");
+    }
+    let current = pkg_version(env!("CARGO_PKG_VERSION"));
+    assert!(current.is_some_and(|v| !v.contains('-')), "this release");
+}
+
+#[test]
+fn a_version_whose_order_is_not_known_is_refused() {
+    for bad in [
+        "",
+        "1.0",
+        "1.0.0-RC1",
+        "1.0.0.RC1",
+        "1.0.0-rc.0",
+        "1.0.0-beta.1",
+        "1.0.4+LTS",
+        "01.0.0",
+        "1.0.0\n1.0.1",
+        "1.0.0\nx",
+        "x\n1.0.0",
+        "1.0.0-rc.1; id",
+    ] {
+        assert_eq!(pkg_version(bad), None, "{bad:?}");
+    }
+}
+
+/// The files under Git keep their placeholder: written in place, a second
+/// build from the same tree would carry the version of the first.
+#[test]
+fn build_pkg_writes_the_version_into_copies_only() {
+    assert!(MANIFEST.contains("version = \"%%VERSION%%\";"));
+    assert!(POST_INSTALL.contains("%%VERSION%%"));
+    for line in [
+        r#"PKG_VERSION=$(sh "${SCRIPT_DIR}/pkg-version.sh" "${VERSION}")"#,
+        r#"s/%%VERSION%%/${PKG_VERSION}/g" "${SCRIPT_DIR}/+MANIFEST" > "${METADATA}/+MANIFEST""#,
+        r#"s/%%VERSION%%/${VERSION}/g" "${SCRIPT_DIR}/+POST_INSTALL" > "${METADATA}/+POST_INSTALL""#,
+        r#"-m "${METADATA}""#,
+    ] {
+        assert!(BUILD_PKG.contains(line), "{line}");
+    }
+    assert!(!BUILD_PKG.contains(r#"-m "${SCRIPT_DIR}""#));
+    for script in ["+PRE_INSTALL", "+PRE_DEINSTALL", "+POST_DEINSTALL"] {
+        assert!(BUILD_PKG.contains(script), "{script} is packaged");
+    }
 }
 
 // ==================== INV-BOOT: supervisor boot check ====================

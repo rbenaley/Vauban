@@ -31,6 +31,7 @@ pub struct ContestationListTemplate {
         Option<crate::templates::partials::sidebar_content::SidebarContentTemplate>,
     pub header_user: Option<UserContext>,
     pub items: Vec<ContestationListItem>,
+    pub pagination: crate::templates::accounts::user_list::Pagination,
     pub mcp_nav: String,
     pub mcp_can_supervise: bool,
 }

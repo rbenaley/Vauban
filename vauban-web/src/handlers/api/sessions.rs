@@ -300,8 +300,8 @@ pub async fn create_session(
                 _ => AppError::Database(e),
             })?;
 
-    // An MCP visit is not a `proxy_sessions` row and never streams: it
-    // is opened on its own surface, which returns the visit ticket.
+    // An MCP visit never streams: it is opened on its own surface, which
+    // returns the visit ticket.
     if asset_type == "mcp" {
         return Err(AppError::Validation(
             "MCP visits are opened with POST /api/v1/mcp/sessions".to_string(),
@@ -478,10 +478,21 @@ pub async fn terminate_session(
     // Shared terminate core: DB update (+ recording fields), hydration
     // enqueue, proxy-side force-close (SSH/RDP/IACS). Same seam as
     // account deactivation and the JIT grant revocation cascade.
+    let decided_by = crate::services::session_termination::decided_by(&state, &user.uuid).await;
+    let reason = if session_row.session_type == crate::models::session::SessionType::Mcp
+        && decided_by == Some(session_row.user_id)
+    {
+        crate::services::access_decision::REASON_OWNER_ENDED
+    } else {
+        "user_terminated"
+    };
+    // An MCP visit ends whole even when its caller hangs up
+    // (`middleware::run_to_end`).
     let updated_session = crate::services::session_termination::terminate_live_session(
         &state,
         &session_row,
-        "user_terminated",
+        reason,
+        decided_by,
     )
     .await?;
 

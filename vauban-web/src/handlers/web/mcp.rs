@@ -1,4 +1,4 @@
-//! MCP asset connect — Lot 1a control plane.
+//! MCP asset connect — control plane.
 //!
 //! Opens a time-boxed MCP session: mints `vbw_`, persists `proxy_sessions`,
 //! registers the session on `vauban-proxy-mcp` (HTTP bridge in local/dev),
@@ -9,8 +9,13 @@ use crate::auth::permissions::PermissionContext;
 use crate::error::AppError;
 use crate::models::asset::{Asset, AssetType};
 use crate::models::session::{NewProxySession, SessionType};
+use crate::services::access_request::{
+    APPROVAL_REQUIRED_MESSAGE, ApprovalGate, request_modal_response,
+};
 use crate::services::mcp_session::{
-    MCP_PROTOCOL_VERSIONS, clamp_ttl_capped, effective_tools_from_access, open_on_proxy,
+    MCP_PROTOCOL_VERSIONS, NotedGrant, RuleAsks, approval, clamp_ttl_capped,
+    effective_tools_from_access, granted_by, insert_opening_visit, open_on_proxy,
+    rule_cap_beside_grant, under_approval, visit_metadata,
 };
 use askama::Template;
 use axum::http::HeaderMap;
@@ -109,9 +114,20 @@ fn operator_message(err: &AppError) -> String {
         | AppError::NotImplemented(m)
         | AppError::Config(m)
         | AppError::Ipc(m) => m.clone(),
+        // An open given up says so; any other wait names its cause.
+        AppError::Unavailable { sentence, .. }
+            if *sentence == shared::mcp_policy::OPEN_TOO_SLOW =>
+        {
+            (*sentence).to_string()
+        }
+        AppError::Unavailable { cause, .. } => cause.clone(),
         other => other.to_string(),
     }
 }
+
+/// Every response that shows or carries a `vbw_` ticket is sent with this
+/// `Cache-Control`: no browser or proxy may keep the ticket.
+pub const TICKET_CACHE_CONTROL: &str = "no-store";
 
 /// POST `/assets/{uuid}/connect-mcp`
 #[allow(clippy::too_many_arguments)] // axum extractors, not a data clump
@@ -174,7 +190,13 @@ pub async fn connect_mcp(
         .await
     {
         Ok(a) => a,
-        Err(_) => return fail_connect(is_htmx, flash, "Asset not found"),
+        Err(diesel::result::Error::NotFound) => {
+            return fail_connect(is_htmx, flash, "Asset not found");
+        }
+        Err(e) => {
+            tracing::error!(error = %e, "asset for connect_mcp");
+            return fail_connect(is_htmx, flash, "Database unavailable");
+        }
     };
 
     if asset.asset_type != AssetType::Mcp {
@@ -196,44 +218,74 @@ pub async fn connect_mcp(
         .await
     {
         Ok(row) => row,
-        Err(_) => return fail_connect(is_htmx, flash, "User not found"),
+        Err(diesel::result::Error::NotFound) => {
+            return fail_connect(is_htmx, flash, "User not found");
+        }
+        Err(e) => {
+            tracing::error!(error = %e, "user for connect_mcp");
+            return fail_connect(is_htmx, flash, "Database unavailable");
+        }
     };
     if !is_active {
         return fail_connect(is_htmx, flash, "Account deactivated");
     }
 
-    let access_result = match crate::services::access::can_access_asset(
-        &state.access_client,
-        &mut conn,
-        user_id,
-        asset.id,
-        "mcp",
-    )
-    .await
-    {
-        Ok(r) if r.allowed => r,
-        Ok(_) => {
-            return fail_connect(
-                is_htmx,
-                flash,
-                "No access rule grants you MCP access to this asset",
-            );
-        }
-        Err(e) => {
-            tracing::error!(error = %e, "access check failed for MCP");
-            return fail_connect(is_htmx, flash, "Access check failed");
-        }
-    };
+    let access_result =
+        match crate::services::access::can_open_mcp(&state.access_client, conn, user_id, asset.id)
+            .await
+        {
+            Ok(r) if r.allowed => r,
+            Ok(_) => {
+                return fail_connect(
+                    is_htmx,
+                    flash,
+                    "No access rule grants you MCP access to this asset",
+                );
+            }
+            Err(e) => {
+                tracing::error!(error = %e, "access check failed for MCP");
+                return fail_connect(is_htmx, flash, "Access check failed");
+            }
+        };
     if access_result.require_mfa && !auth_user.mfa_verified {
         return fail_connect(is_htmx, flash, "MFA verification required for this asset");
     }
 
+    let mut conn = match state.db_pool.get().await {
+        Ok(c) => c,
+        Err(e) => {
+            tracing::error!(error = %e, "DB pool for the approval of connect_mcp");
+            return fail_connect(is_htmx, flash, "Database unavailable");
+        }
+    };
+    // "Require approval" on the rule: read before any row or token.
+    let gate = approval(&mut conn, user_id, asset.id, access_result.require_approval).await;
+    if gate == ApprovalGate::RequestNeeded {
+        tracing::info!(user = %auth_user.username, asset = %asset.name, "connect_mcp: approval required and no live approved request");
+        return if is_htmx {
+            request_modal_response(
+                &asset.uuid.to_string(),
+                &asset.asset_type.to_string(),
+                access_result.require_mfa,
+            )
+        } else {
+            fail_connect(is_htmx, flash, APPROVAL_REQUIRED_MESSAGE)
+        };
+    }
+    let granted_by = granted_by(&gate);
+    let grant = NotedGrant::of(&gate);
+    let rule_cap = rule_cap_beside_grant(&gate, access_result.max_session_duration);
+    let (duration_cap, justification) =
+        under_approval(gate, access_result.max_session_duration, justification);
+
     let ttl = clamp_ttl_capped(
         form.requested_duration_seconds,
-        access_result.max_session_duration,
+        duration_cap,
         Some(state.config.mcp.session_ttl_clamped()),
     );
     let expires_at = Utc::now() + Duration::seconds(ttl);
+    // No connection is held while vauban-access answers.
+    drop(conn);
     let allowed_tools = match effective_tools_from_access(&state, &auth_user.uuid, &asset).await {
         Ok(t) => t,
         Err(e) => {
@@ -251,6 +303,26 @@ pub async fn connect_mcp(
             ),
         );
     }
+    // The page around the ticket, before the visit opens: nothing is waited
+    // for after it, so a browser that leaves never leaves it open.
+    let base = BaseTemplate::new(
+        "MCP session".to_string(),
+        Some(user_context_from_auth(&auth_user)),
+        browser_tz.0,
+    )
+    .with_current_path("/assets");
+    let (title, user, vauban, messages, language_code, sidebar_content, header_user) =
+        apply_sidebar_rbac(&state, &auth_user, base)
+            .await
+            .into_fields();
+
+    let mut conn = match state.db_pool.get().await {
+        Ok(c) => c,
+        Err(e) => {
+            tracing::error!(error = %e, "DB pool for connect_mcp");
+            return fail_connect(is_htmx, flash, "Database unavailable");
+        }
+    };
 
     // VAU-012: same caps as SSH, RDP, and IACS. After access is granted,
     // before the proxy_sessions INSERT, so a denial allocates no row.
@@ -295,10 +367,17 @@ pub async fn connect_mcp(
         proxy_instance: Some("proxy_mcp".to_string()),
         justification: Some(justification.clone()),
         is_recorded: true,
-        metadata: serde_json::json!({
-            "mcp_protocol_versions": MCP_PROTOCOL_VERSIONS,
-            // Connect UI: no API token — omit api_key_id (M7).
-        }),
+        // Connect UI: no API token — omit api_key_id (M7).
+        metadata: visit_metadata(
+            &asset,
+            None,
+            rule_cap,
+            RuleAsks {
+                mfa: access_result.require_mfa,
+                approval: access_result.require_approval,
+            },
+            grant,
+        ),
         max_session_duration: Some(ttl as i32),
         expires_at: Some(expires_at),
         industrial_protocol: None,
@@ -307,18 +386,16 @@ pub async fn connect_mcp(
         connected_at: Some(connected_at),
     };
 
-    if let Err(e) = diesel::insert_into(crate::schema::proxy_sessions::table)
-        .values(&new_session)
-        .execute(&mut conn)
-        .await
-    {
+    if let Err(e) = insert_opening_visit(&state, &mut conn, &new_session, granted_by).await {
         tracing::error!(error = %e, "insert MCP proxy_session failed");
         return fail_connect(is_htmx, flash, "Failed to create session");
     }
+    // Given back before the proxy opens the visit (see `open_on_proxy`).
+    drop(conn);
 
     let gateway_url = state.config.public_mcp_url();
 
-    let bearer = match open_on_proxy(
+    let opened = match open_on_proxy(
         &state,
         &auth_user.uuid,
         None, // Connect UI: human JWT, no api_key_id (M7)
@@ -327,34 +404,18 @@ pub async fn connect_mcp(
         expires_at,
         &justification,
         connected_at,
+        auth_user.mfa_verified,
     )
     .await
     {
-        Ok(b) => b,
+        Ok(opened) => opened,
         Err(e) => {
             tracing::error!(error = %e, "connect_mcp: failed to open session on proxy-mcp");
-            let _ = diesel::delete(
-                crate::schema::proxy_sessions::table
-                    .filter(crate::schema::proxy_sessions::uuid.eq(session_uuid)),
-            )
-            .execute(&mut conn)
-            .await;
             // Surface supervisor TCP detail verbatim (SSH parity), e.g.
             // "Connection to 127.0.0.1:19001 failed: Connection refused …".
             return fail_connect(is_htmx, flash, operator_message(&e));
         }
     };
-
-    let base = BaseTemplate::new(
-        "MCP session".to_string(),
-        Some(user_context_from_auth(&auth_user)),
-        browser_tz.0,
-    )
-    .with_current_path("/assets");
-    let (title, user, vauban, messages, language_code, sidebar_content, header_user) =
-        apply_sidebar_rbac(&state, &auth_user, base)
-            .await
-            .into_fields();
 
     let tmpl = McpSessionTemplate {
         title,
@@ -366,11 +427,13 @@ pub async fn connect_mcp(
         header_user,
         session_id: session_uuid.to_string(),
         url: gateway_url,
-        bearer,
-        expires_at: expires_at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        bearer: opened.bearer,
+        expires_at: opened
+            .expires_at
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
         asset_name: asset.name,
         mcp_protocol_versions: MCP_PROTOCOL_VERSIONS.to_vec(),
-        allowed_tools,
+        allowed_tools: opened.tools,
     };
 
     match tmpl.render() {
@@ -386,12 +449,13 @@ pub async fn connect_mcp(
                         ("HX-Retarget", "body"),
                         ("HX-Reswap", "innerHTML"),
                         ("Content-Type", "text/html; charset=utf-8"),
+                        ("Cache-Control", TICKET_CACHE_CONTROL),
                     ],
                     html,
                 )
                     .into_response();
             }
-            Html(html).into_response()
+            ([("Cache-Control", TICKET_CACHE_CONTROL)], Html(html)).into_response()
         }
         Err(e) => {
             tracing::error!(error = %e, "render mcp_session.html");
@@ -403,6 +467,26 @@ pub async fn connect_mcp(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The operator reads the cause itself, never the error's wrapper.
+    #[test]
+    fn operator_messages_show_the_cause_not_the_wrapper() {
+        for err in [
+            AppError::Validation("cause".into()),
+            AppError::Authorization("cause".into()),
+            AppError::NotFound("cause".into()),
+            AppError::Auth("cause".into()),
+            AppError::Conflict("cause".into()),
+            AppError::NotImplemented("cause".into()),
+            AppError::Config("cause".into()),
+            AppError::Ipc("cause".into()),
+            AppError::Internal(anyhow::anyhow!("cause")),
+        ] {
+            assert_eq!(operator_message(&err), "cause", "{err:?}");
+        }
+        let other = AppError::AuthRedirect;
+        assert_eq!(operator_message(&other), other.to_string());
+    }
 
     #[test]
     fn htmx_toast_error_emits_show_toast_trigger() {
@@ -448,6 +532,28 @@ mod tests {
         assert!(!msg.contains("Internal server error"));
     }
 
+    /// The literal a browser or proxy reads, frozen; and both ticket-page
+    /// responses of Connect (full page and HTMX) carry it.
+    #[test]
+    fn the_ticket_page_is_sent_no_store() {
+        assert_eq!(TICKET_CACHE_CONTROL, "no-store");
+        let src = include_str!("mcp.rs");
+        let start = src.find("match tmpl.render()").expect("render");
+        let rest = &src[start..];
+        let body = &rest[..rest.find("Err(e) =>").expect("render error arm")];
+        assert_eq!(
+            body.matches(r#"("Cache-Control", TICKET_CACHE_CONTROL)"#)
+                .count(),
+            2,
+            "full page and HTMX ticket responses are no-store"
+        );
+        let api = include_str!("../api/mcp_sessions.rs");
+        assert!(
+            api.contains("[(header::CACHE_CONTROL, ticket_cache)]"),
+            "hop 1 returns the bearer no-store by itself"
+        );
+    }
+
     #[test]
     fn connect_always_evaluates_access_rules() {
         let src = include_str!("mcp.rs");
@@ -455,7 +561,7 @@ mod tests {
         let rest = &src[start..];
         let end = rest.find("\n#[cfg(test)]").unwrap_or(rest.len());
         let body = &rest[..end];
-        assert!(body.contains("can_access_asset"));
+        assert!(body.contains("can_open_mcp("));
         assert!(body.contains("assets_connect_mcp"));
         assert!(
             body.contains("require_mfa") && body.contains("mfa_verified"),

@@ -9,7 +9,7 @@
 
 use std::io;
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Resolve `host:port` to every address `getaddrinfo` returns.
 pub fn resolve_tcp_targets(host: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
@@ -28,6 +28,53 @@ pub fn resolve_tcp_targets(host: &str, port: u16) -> io::Result<Vec<SocketAddr>>
 pub enum AddrDecision {
     Accept,
     Skip(String),
+}
+
+/// Addresses of one name tried at most.
+const MAX_ADDRS: usize = 8;
+
+/// What the next of `remaining` addresses may take of the time `left`. Never
+/// zero: `connect_timeout` refuses it.
+fn share_of(left: Duration, remaining: usize) -> Duration {
+    (left / remaining.max(1) as u32).max(Duration::from_millis(1))
+}
+
+/// Connect to the first accepted address that answers, all of them within
+/// `whole`: each is given its share of the time left, so a silent address
+/// leaves some to the next ones.
+pub fn connect_within(
+    addrs: &[SocketAddr],
+    whole: Duration,
+    mut decide: impl FnMut(SocketAddr) -> AddrDecision,
+) -> Result<(TcpStream, SocketAddr), ConnectAllError> {
+    let deadline = Instant::now() + whole;
+    let mut last_skip = None;
+    let mut accepted = Vec::new();
+    for &addr in addrs {
+        match decide(addr) {
+            AddrDecision::Skip(reason) => last_skip = Some(reason),
+            AddrDecision::Accept if accepted.len() < MAX_ADDRS => accepted.push(addr),
+            AddrDecision::Accept => {}
+        }
+    }
+    let mut last = None;
+    for (i, &addr) in accepted.iter().enumerate() {
+        let left = deadline.saturating_duration_since(Instant::now());
+        let share = share_of(left, accepted.len() - i);
+        match TcpStream::connect_timeout(&addr, share) {
+            Ok(stream) => return Ok((stream, addr)),
+            Err(e) => last = Some((addr, e)),
+        }
+    }
+    Err(match last {
+        Some((last_addr, last_error)) => ConnectAllError::AllFailed {
+            last_addr,
+            last_error,
+            attempted: accepted.len(),
+            resolved: addrs.len(),
+        },
+        None => ConnectAllError::AllSkipped(last_skip.unwrap_or_else(|| "Access denied".into())),
+    })
 }
 
 /// Connect to the first accepted address that accepts a TCP handshake.
@@ -254,6 +301,30 @@ mod proptests {
 
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(24))]
+
+        /// However late each address answers within its share, the shares
+        /// never exceed the whole (a millisecond each at least), and the
+        /// last address always has some time left.
+        #[test]
+        fn prop_the_shares_never_exceed_the_whole(
+            whole_ms in 0u64..60_000,
+            used in proptest::collection::vec(0u32..=100, 1..=super::MAX_ADDRS),
+        ) {
+            let whole = Duration::from_millis(whole_ms);
+            let (mut spent, mut given) = (Duration::ZERO, Duration::ZERO);
+            for (i, percent) in used.iter().enumerate() {
+                let share = super::share_of(whole.saturating_sub(spent), used.len() - i);
+                prop_assert!(share >= Duration::from_millis(1));
+                prop_assert!(share * (used.len() - i) as u32 <= whole.max(Duration::from_millis(8)));
+                spent += share * *percent / 100;
+                given += share;
+            }
+            let floor = Duration::from_millis(used.len() as u64);
+            prop_assert!(spent <= whole + floor, "{spent:?} of {whole:?}");
+            if used.iter().all(|p| *p == 100) {
+                prop_assert!(given >= whole, "no time is lost");
+            }
+        }
 
         #[test]
         fn proptest_good_listener_wins_regardless_of_dead_neighbors(

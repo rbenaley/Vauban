@@ -78,6 +78,9 @@ pub async fn list_assets(
     if !state.config.industrial.enabled {
         query = query.filter(asset_type.ne_all(AssetType::iacs_variants()));
     }
+    if !state.config.mcp.enabled {
+        query = query.filter(asset_type.ne(AssetType::Mcp));
+    }
 
     if !perms.assets_read_all {
         let user_internal_id: i32 = crate::schema::users::table

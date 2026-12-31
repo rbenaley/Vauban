@@ -1,0 +1,167 @@
+# Official-suite cases Vauban refuses as unverifiable, with the reason.
+# Pinned by shared/tests/json_schema_suite_test.rs: a change here is a
+# reviewed decision. Every reason is a remote or anchor $ref, an inner
+# $id, $dynamicRef/$dynamicAnchor/$anchor, unevaluated*, or a custom
+# metaschema.
+draft2020-12/anchor.json: Location-independent identifier -- it uses $anchor, which Vauban does not check
+draft2020-12/anchor.json: Location-independent identifier with absolute URI -- it uses $anchor, which Vauban does not check
+draft2020-12/anchor.json: Location-independent identifier with base URI change in subschema -- it uses $anchor, which Vauban does not check
+draft2020-12/anchor.json: same $anchor with different base uri -- it uses $id inside the schema, which Vauban does not check
+draft2020-12/defs.json: validate definition against metaschema -- a $ref points outside the schema or to an anchor (https://json-schema.org/draft/2020-12/schema)
+draft2020-12/dynamicRef.json: $dynamicRef avoids the root of each schema, but scopes are still registered -- a $ref points outside the schema or to an anchor (second#/$defs/stuff)
+draft2020-12/dynamicRef.json: $dynamicRef points to a boolean schema -- it uses $dynamicRef, which Vauban does not check
+draft2020-12/dynamicRef.json: $dynamicRef skips over intermediate resources - direct reference -- it uses $dynamicAnchor, which Vauban does not check
+draft2020-12/dynamicRef.json: $ref and $dynamicAnchor are independent of order - $defs first -- a $ref points outside the schema or to an anchor (extendible-dynamic-ref.json)
+draft2020-12/dynamicRef.json: $ref and $dynamicAnchor are independent of order - $ref first -- it uses $dynamicAnchor, which Vauban does not check
+draft2020-12/dynamicRef.json: $ref to $dynamicRef finds detached $dynamicAnchor -- a $ref points outside the schema or to an anchor (http://localhost:1234/draft2020-12/detached-dynamicref.json#/$defs/foo)
+draft2020-12/dynamicRef.json: A $dynamicRef resolves to the first $dynamicAnchor still in scope that is encountered when the schema is evaluated -- it uses $dynamicAnchor, which Vauban does not check
+draft2020-12/dynamicRef.json: A $dynamicRef that initially resolves to a schema with a matching $dynamicAnchor resolves to the first $dynamicAnchor in the dynamic scope -- it uses $id inside the schema, which Vauban does not check
+draft2020-12/dynamicRef.json: A $dynamicRef that initially resolves to a schema without a matching $dynamicAnchor behaves like a normal $ref to $anchor -- it uses $id inside the schema, which Vauban does not check
+draft2020-12/dynamicRef.json: A $dynamicRef to a $dynamicAnchor in the same schema resource behaves like a normal $ref to an $anchor -- it uses $dynamicAnchor, which Vauban does not check
+draft2020-12/dynamicRef.json: A $dynamicRef to an $anchor in the same schema resource behaves like a normal $ref to an $anchor -- it uses $anchor, which Vauban does not check
+draft2020-12/dynamicRef.json: A $dynamicRef with a non-matching $dynamicAnchor in the same schema resource behaves like a normal $ref to $anchor -- it uses $dynamicAnchor, which Vauban does not check
+draft2020-12/dynamicRef.json: A $dynamicRef with intermediate scopes that don't include a matching $dynamicAnchor does not affect dynamic scope resolution -- it uses $dynamicAnchor, which Vauban does not check
+draft2020-12/dynamicRef.json: A $dynamicRef without a matching $dynamicAnchor in the same schema resource behaves like a normal $ref to $anchor -- it uses $dynamicAnchor, which Vauban does not check
+draft2020-12/dynamicRef.json: A $dynamicRef without anchor in fragment behaves identical to $ref -- it uses $dynamicAnchor, which Vauban does not check
+draft2020-12/dynamicRef.json: A $ref to a $dynamicAnchor in the same schema resource behaves like a normal $ref to an $anchor -- it uses $dynamicAnchor, which Vauban does not check
+draft2020-12/dynamicRef.json: An $anchor with the same name as a $dynamicAnchor is not used for dynamic scope resolution -- it uses $anchor, which Vauban does not check
+draft2020-12/dynamicRef.json: after leaving a dynamic scope, it is not used by a $dynamicRef -- it uses $dynamicRef, which Vauban does not check
+draft2020-12/dynamicRef.json: multiple dynamic paths to the $dynamicRef keyword -- it uses $dynamicAnchor, which Vauban does not check
+draft2020-12/dynamicRef.json: strict-tree schema, guards against misspelled properties -- it uses $dynamicAnchor, which Vauban does not check
+draft2020-12/dynamicRef.json: tests for implementation dynamic anchor and reference link -- it uses $dynamicAnchor, which Vauban does not check
+draft2020-12/not.json: collect annotations inside a 'not', even if collection is disabled -- it uses unevaluatedProperties, which Vauban does not check
+draft2020-12/ref.json: $id must be resolved against nearest parent, not just immediate parent -- it uses $id inside the schema, which Vauban does not check
+draft2020-12/ref.json: Recursive references between schemas -- it uses $id inside the schema, which Vauban does not check
+draft2020-12/ref.json: URN base URI with URN and JSON pointer ref -- a $ref points outside the schema or to an anchor (urn:uuid:deadbeef-1234-0000-0000-4321feebdaed#/$defs/bar)
+draft2020-12/ref.json: URN base URI with URN and anchor ref -- it uses $anchor, which Vauban does not check
+draft2020-12/ref.json: URN ref with nested pointer ref -- it uses $id inside the schema, which Vauban does not check
+draft2020-12/ref.json: order of evaluation: $id and $anchor and $ref -- it uses $anchor, which Vauban does not check
+draft2020-12/ref.json: order of evaluation: $id and $ref -- it uses $id inside the schema, which Vauban does not check
+draft2020-12/ref.json: order of evaluation: $id and $ref on nested schema -- it uses $id inside the schema, which Vauban does not check
+draft2020-12/ref.json: ref creates new scope when adjacent to keywords -- it uses unevaluatedProperties, which Vauban does not check
+draft2020-12/ref.json: ref to else -- a $ref points outside the schema or to an anchor (http://example.com/ref/else)
+draft2020-12/ref.json: ref to if -- a $ref points outside the schema or to an anchor (http://example.com/ref/if)
+draft2020-12/ref.json: ref to then -- a $ref points outside the schema or to an anchor (http://example.com/ref/then)
+draft2020-12/ref.json: ref with absolute-path-reference -- it uses $id inside the schema, which Vauban does not check
+draft2020-12/ref.json: refs with relative uris and defs -- a $ref points outside the schema or to an anchor (schema-relative-uri-defs2.json)
+draft2020-12/ref.json: relative refs with absolute uris and defs -- a $ref points outside the schema or to an anchor (schema-refs-absolute-uris-defs2.json)
+draft2020-12/ref.json: remote ref, containing refs itself -- a $ref points outside the schema or to an anchor (https://json-schema.org/draft/2020-12/schema)
+draft2020-12/ref.json: simple URN base URI with $ref via the URN -- a $ref points outside the schema or to an anchor (urn:uuid:deadbeef-1234-ffff-ffff-4321feebdaed)
+draft2020-12/refRemote.json: $ref to $ref finds detached $anchor -- a $ref points outside the schema or to an anchor (http://localhost:1234/draft2020-12/detached-ref.json#/$defs/foo)
+draft2020-12/refRemote.json: Location-independent identifier in remote ref -- a $ref points outside the schema or to an anchor (http://localhost:1234/draft2020-12/locationIndependentIdentifier.json#/$defs/refToInteger)
+draft2020-12/refRemote.json: anchor within remote ref -- a $ref points outside the schema or to an anchor (http://localhost:1234/draft2020-12/locationIndependentIdentifier.json#foo)
+draft2020-12/refRemote.json: base URI change - change folder -- it uses $id inside the schema, which Vauban does not check
+draft2020-12/refRemote.json: base URI change - change folder in subschema -- a $ref points outside the schema or to an anchor (folderInteger.json)
+draft2020-12/refRemote.json: base URI change -- it uses $id inside the schema, which Vauban does not check
+draft2020-12/refRemote.json: fragment within remote ref -- a $ref points outside the schema or to an anchor (http://localhost:1234/draft2020-12/subSchemas.json#/$defs/integer)
+draft2020-12/refRemote.json: ref within remote ref -- a $ref points outside the schema or to an anchor (http://localhost:1234/draft2020-12/subSchemas.json#/$defs/refToInteger)
+draft2020-12/refRemote.json: remote HTTP ref with different $id -- a $ref points outside the schema or to an anchor (http://localhost:1234/draft2020-12/different-id-ref-string.json)
+draft2020-12/refRemote.json: remote HTTP ref with different URN $id -- a $ref points outside the schema or to an anchor (http://localhost:1234/draft2020-12/urn-ref-string.json)
+draft2020-12/refRemote.json: remote HTTP ref with nested absolute ref -- a $ref points outside the schema or to an anchor (http://localhost:1234/draft2020-12/nested-absolute-ref-to-string.json)
+draft2020-12/refRemote.json: remote ref -- a $ref points outside the schema or to an anchor (http://localhost:1234/draft2020-12/integer.json)
+draft2020-12/refRemote.json: remote ref with ref to defs -- a $ref points outside the schema or to an anchor (ref-and-defs.json)
+draft2020-12/refRemote.json: retrieved nested refs resolve relative to their URI not $id -- a $ref points outside the schema or to an anchor (nested/foo-ref-string.json)
+draft2020-12/refRemote.json: root ref in remote ref -- a $ref points outside the schema or to an anchor (name-defs.json#/$defs/orNull)
+draft2020-12/unevaluatedItems.json: Evaluated items collection needs to consider instance location -- it uses unevaluatedItems, which Vauban does not check
+draft2020-12/unevaluatedItems.json: item is evaluated in an uncle schema to unevaluatedItems -- it uses unevaluatedItems, which Vauban does not check
+draft2020-12/unevaluatedItems.json: non-array instances are valid -- it uses unevaluatedItems, which Vauban does not check
+draft2020-12/unevaluatedItems.json: unevaluatedItems and contains interact to control item dependency relationship -- it uses unevaluatedItems, which Vauban does not check
+draft2020-12/unevaluatedItems.json: unevaluatedItems as schema -- it uses unevaluatedItems, which Vauban does not check
+draft2020-12/unevaluatedItems.json: unevaluatedItems before $ref -- it uses unevaluatedItems, which Vauban does not check
+draft2020-12/unevaluatedItems.json: unevaluatedItems can see annotations from if without then and else -- it uses unevaluatedItems, which Vauban does not check
+draft2020-12/unevaluatedItems.json: unevaluatedItems can't see inside cousins -- it uses unevaluatedItems, which Vauban does not check
+draft2020-12/unevaluatedItems.json: unevaluatedItems depends on adjacent contains -- it uses unevaluatedItems, which Vauban does not check
+draft2020-12/unevaluatedItems.json: unevaluatedItems depends on multiple nested contains -- it uses unevaluatedItems, which Vauban does not check
+draft2020-12/unevaluatedItems.json: unevaluatedItems false -- it uses unevaluatedItems, which Vauban does not check
+draft2020-12/unevaluatedItems.json: unevaluatedItems true -- it uses unevaluatedItems, which Vauban does not check
+draft2020-12/unevaluatedItems.json: unevaluatedItems with $dynamicRef -- it uses $dynamicAnchor, which Vauban does not check
+draft2020-12/unevaluatedItems.json: unevaluatedItems with $ref -- it uses unevaluatedItems, which Vauban does not check
+draft2020-12/unevaluatedItems.json: unevaluatedItems with anyOf -- it uses unevaluatedItems, which Vauban does not check
+draft2020-12/unevaluatedItems.json: unevaluatedItems with boolean schemas -- it uses unevaluatedItems, which Vauban does not check
+draft2020-12/unevaluatedItems.json: unevaluatedItems with if/then/else -- it uses unevaluatedItems, which Vauban does not check
+draft2020-12/unevaluatedItems.json: unevaluatedItems with items -- it uses unevaluatedItems, which Vauban does not check
+draft2020-12/unevaluatedItems.json: unevaluatedItems with items and prefixItems -- it uses unevaluatedItems, which Vauban does not check
+draft2020-12/unevaluatedItems.json: unevaluatedItems with minContains = 0 -- it uses unevaluatedItems, which Vauban does not check
+draft2020-12/unevaluatedItems.json: unevaluatedItems with nested items -- it uses unevaluatedItems, which Vauban does not check
+draft2020-12/unevaluatedItems.json: unevaluatedItems with nested prefixItems and items -- it uses unevaluatedItems, which Vauban does not check
+draft2020-12/unevaluatedItems.json: unevaluatedItems with nested tuple -- it uses unevaluatedItems, which Vauban does not check
+draft2020-12/unevaluatedItems.json: unevaluatedItems with nested unevaluatedItems -- it uses unevaluatedItems, which Vauban does not check
+draft2020-12/unevaluatedItems.json: unevaluatedItems with not -- it uses unevaluatedItems, which Vauban does not check
+draft2020-12/unevaluatedItems.json: unevaluatedItems with null instance elements -- it uses unevaluatedItems, which Vauban does not check
+draft2020-12/unevaluatedItems.json: unevaluatedItems with oneOf -- it uses unevaluatedItems, which Vauban does not check
+draft2020-12/unevaluatedItems.json: unevaluatedItems with tuple -- it uses unevaluatedItems, which Vauban does not check
+draft2020-12/unevaluatedItems.json: unevaluatedItems with uniform items -- it uses unevaluatedItems, which Vauban does not check
+draft2020-12/unevaluatedProperties.json: Evaluated properties collection needs to consider instance location -- it uses unevaluatedProperties, which Vauban does not check
+draft2020-12/unevaluatedProperties.json: Evaluated properties collection needs to consider instance location with additionalProperties -- it uses unevaluatedProperties, which Vauban does not check
+draft2020-12/unevaluatedProperties.json: Evaluated properties collection needs to consider instance location with patternProperties -- it uses unevaluatedProperties, which Vauban does not check
+draft2020-12/unevaluatedProperties.json: cousin unevaluatedProperties, true and false, false with properties -- it uses unevaluatedProperties, which Vauban does not check
+draft2020-12/unevaluatedProperties.json: cousin unevaluatedProperties, true and false, true with properties -- it uses unevaluatedProperties, which Vauban does not check
+draft2020-12/unevaluatedProperties.json: dependentSchemas with unevaluatedProperties -- it uses unevaluatedProperties, which Vauban does not check
+draft2020-12/unevaluatedProperties.json: dynamic evaluation inside nested refs -- it uses unevaluatedProperties, which Vauban does not check
+draft2020-12/unevaluatedProperties.json: in-place applicator siblings, allOf has unevaluated -- it uses unevaluatedProperties, which Vauban does not check
+draft2020-12/unevaluatedProperties.json: in-place applicator siblings, anyOf has unevaluated -- it uses unevaluatedProperties, which Vauban does not check
+draft2020-12/unevaluatedProperties.json: nested unevaluatedProperties, outer false, inner true, properties inside -- it uses unevaluatedProperties, which Vauban does not check
+draft2020-12/unevaluatedProperties.json: nested unevaluatedProperties, outer false, inner true, properties outside -- it uses unevaluatedProperties, which Vauban does not check
+draft2020-12/unevaluatedProperties.json: nested unevaluatedProperties, outer true, inner false, properties inside -- it uses unevaluatedProperties, which Vauban does not check
+draft2020-12/unevaluatedProperties.json: nested unevaluatedProperties, outer true, inner false, properties outside -- it uses unevaluatedProperties, which Vauban does not check
+draft2020-12/unevaluatedProperties.json: non-object instances are valid -- it uses unevaluatedProperties, which Vauban does not check
+draft2020-12/unevaluatedProperties.json: property is evaluated in an uncle schema to unevaluatedProperties -- it uses unevaluatedProperties, which Vauban does not check
+draft2020-12/unevaluatedProperties.json: unevaluatedProperties + ref inside allOf / oneOf -- it uses unevaluatedProperties, which Vauban does not check
+draft2020-12/unevaluatedProperties.json: unevaluatedProperties + single cyclic ref -- it uses unevaluatedProperties, which Vauban does not check
+draft2020-12/unevaluatedProperties.json: unevaluatedProperties before $ref -- it uses unevaluatedProperties, which Vauban does not check
+draft2020-12/unevaluatedProperties.json: unevaluatedProperties can see annotations from if without then and else -- it uses unevaluatedProperties, which Vauban does not check
+draft2020-12/unevaluatedProperties.json: unevaluatedProperties can't see inside cousins (reverse order) -- it uses unevaluatedProperties, which Vauban does not check
+draft2020-12/unevaluatedProperties.json: unevaluatedProperties can't see inside cousins -- it uses unevaluatedProperties, which Vauban does not check
+draft2020-12/unevaluatedProperties.json: unevaluatedProperties false -- it uses unevaluatedProperties, which Vauban does not check
+draft2020-12/unevaluatedProperties.json: unevaluatedProperties not affected by propertyNames -- it uses unevaluatedProperties, which Vauban does not check
+draft2020-12/unevaluatedProperties.json: unevaluatedProperties schema -- it uses unevaluatedProperties, which Vauban does not check
+draft2020-12/unevaluatedProperties.json: unevaluatedProperties true -- it uses unevaluatedProperties, which Vauban does not check
+draft2020-12/unevaluatedProperties.json: unevaluatedProperties with $dynamicRef -- it uses $dynamicAnchor, which Vauban does not check
+draft2020-12/unevaluatedProperties.json: unevaluatedProperties with $ref -- it uses unevaluatedProperties, which Vauban does not check
+draft2020-12/unevaluatedProperties.json: unevaluatedProperties with adjacent bool additionalProperties -- it uses unevaluatedProperties, which Vauban does not check
+draft2020-12/unevaluatedProperties.json: unevaluatedProperties with adjacent non-bool additionalProperties -- it uses unevaluatedProperties, which Vauban does not check
+draft2020-12/unevaluatedProperties.json: unevaluatedProperties with adjacent patternProperties -- it uses unevaluatedProperties, which Vauban does not check
+draft2020-12/unevaluatedProperties.json: unevaluatedProperties with adjacent properties -- it uses unevaluatedProperties, which Vauban does not check
+draft2020-12/unevaluatedProperties.json: unevaluatedProperties with anyOf -- it uses unevaluatedProperties, which Vauban does not check
+draft2020-12/unevaluatedProperties.json: unevaluatedProperties with boolean schemas -- it uses unevaluatedProperties, which Vauban does not check
+draft2020-12/unevaluatedProperties.json: unevaluatedProperties with dependentSchemas -- it uses unevaluatedProperties, which Vauban does not check
+draft2020-12/unevaluatedProperties.json: unevaluatedProperties with if/then/else -- it uses unevaluatedProperties, which Vauban does not check
+draft2020-12/unevaluatedProperties.json: unevaluatedProperties with if/then/else, else not defined -- it uses unevaluatedProperties, which Vauban does not check
+draft2020-12/unevaluatedProperties.json: unevaluatedProperties with if/then/else, then not defined -- it uses unevaluatedProperties, which Vauban does not check
+draft2020-12/unevaluatedProperties.json: unevaluatedProperties with nested additionalProperties -- it uses unevaluatedProperties, which Vauban does not check
+draft2020-12/unevaluatedProperties.json: unevaluatedProperties with nested patternProperties -- it uses unevaluatedProperties, which Vauban does not check
+draft2020-12/unevaluatedProperties.json: unevaluatedProperties with nested properties -- it uses unevaluatedProperties, which Vauban does not check
+draft2020-12/unevaluatedProperties.json: unevaluatedProperties with nested unevaluatedProperties -- it uses unevaluatedProperties, which Vauban does not check
+draft2020-12/unevaluatedProperties.json: unevaluatedProperties with not -- it uses unevaluatedProperties, which Vauban does not check
+draft2020-12/unevaluatedProperties.json: unevaluatedProperties with null valued instance properties -- it uses unevaluatedProperties, which Vauban does not check
+draft2020-12/unevaluatedProperties.json: unevaluatedProperties with oneOf -- it uses unevaluatedProperties, which Vauban does not check
+draft2020-12/vocabulary.json: ignore unrecognized optional vocabulary -- its $schema http://localhost:1234/draft2020-12/metaschema-optional-vocabulary.json is not a dialect Vauban checks (2020-12, draft-07)
+draft2020-12/vocabulary.json: schema that uses custom metaschema with with no validation vocabulary -- its $schema http://localhost:1234/draft2020-12/metaschema-no-validation.json is not a dialect Vauban checks (2020-12, draft-07)
+draft7/definitions.json: validate definition against metaschema -- a $ref points outside the schema or to an anchor (http://json-schema.org/draft-07/schema#)
+draft7/ref.json: $id must be resolved against nearest parent, not just immediate parent -- a $ref points outside the schema or to an anchor (http://example.com/b/d.json)
+draft7/ref.json: $ref prevents a sibling $id from changing the base uri -- it uses $id inside the schema, which Vauban does not check
+draft7/ref.json: Location-independent identifier -- a $ref points outside the schema or to an anchor (#foo)
+draft7/ref.json: Location-independent identifier with base URI change in subschema -- a $ref points outside the schema or to an anchor (http://localhost:1234/nested.json#foo)
+draft7/ref.json: Recursive references between schemas -- it uses $id inside the schema, which Vauban does not check
+draft7/ref.json: Reference an anchor with a non-relative URI -- a $ref points outside the schema or to an anchor (https://example.com/schema-with-anchor#foo)
+draft7/ref.json: URN base URI with URN and JSON pointer ref -- a $ref points outside the schema or to an anchor (urn:uuid:deadbeef-1234-0000-0000-4321feebdaed#/definitions/bar)
+draft7/ref.json: URN base URI with URN and anchor ref -- it uses $id inside the schema, which Vauban does not check
+draft7/ref.json: ref to else -- a $ref points outside the schema or to an anchor (http://example.com/ref/else)
+draft7/ref.json: ref to if -- a $ref points outside the schema or to an anchor (http://example.com/ref/if)
+draft7/ref.json: ref to then -- a $ref points outside the schema or to an anchor (http://example.com/ref/then)
+draft7/ref.json: ref with absolute-path-reference -- a $ref points outside the schema or to an anchor (/absref/foobar.json)
+draft7/ref.json: refs with relative uris and defs -- a $ref points outside the schema or to an anchor (schema-relative-uri-defs2.json)
+draft7/ref.json: relative refs with absolute uris and defs -- a $ref points outside the schema or to an anchor (schema-refs-absolute-uris-defs2.json)
+draft7/ref.json: remote ref, containing refs itself -- a $ref points outside the schema or to an anchor (http://json-schema.org/draft-07/schema#)
+draft7/ref.json: simple URN base URI with $ref via the URN -- a $ref points outside the schema or to an anchor (urn:uuid:deadbeef-1234-ffff-ffff-4321feebdaed)
+draft7/refRemote.json: $ref to $ref finds location-independent $id -- a $ref points outside the schema or to an anchor (http://localhost:1234/draft7/detached-ref.json#/definitions/foo)
+draft7/refRemote.json: Location-independent identifier in remote ref -- a $ref points outside the schema or to an anchor (http://localhost:1234/draft7/locationIndependentIdentifier.json#/definitions/refToInteger)
+draft7/refRemote.json: base URI change - change folder -- it uses $id inside the schema, which Vauban does not check
+draft7/refRemote.json: base URI change - change folder in subschema -- it uses $id inside the schema, which Vauban does not check
+draft7/refRemote.json: base URI change -- it uses $id inside the schema, which Vauban does not check
+draft7/refRemote.json: fragment within remote ref -- a $ref points outside the schema or to an anchor (http://localhost:1234/draft7/subSchemas.json#/definitions/integer)
+draft7/refRemote.json: ref within remote ref -- a $ref points outside the schema or to an anchor (http://localhost:1234/draft7/subSchemas.json#/definitions/refToInteger)
+draft7/refRemote.json: remote ref -- a $ref points outside the schema or to an anchor (http://localhost:1234/integer.json)
+draft7/refRemote.json: remote ref with ref to definitions -- a $ref points outside the schema or to an anchor (draft7/ref-and-definitions.json)
+draft7/refRemote.json: retrieved nested refs resolve relative to their URI not $id -- a $ref points outside the schema or to an anchor (nested/foo-ref-string.json)
+draft7/refRemote.json: root ref in remote ref -- a $ref points outside the schema or to an anchor (draft7/name.json#/definitions/orNull)

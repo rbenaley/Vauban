@@ -235,6 +235,15 @@ fn run_service() -> Result<()> {
         // `block_on` here -- `tokio::spawn` would panic with
         // "no reactor running".
         admin_count::spawn_periodic(rt.handle(), pool.clone());
+        // Missions are bounded in time: expired ones leave memory and the
+        // `mcp_mandates` table, at boot and every minute.
+        if let Err(e) = rt.block_on(vauban_access::mcp_pdp::sweep_expired(
+            &pool,
+            chrono::Utc::now(),
+        )) {
+            warn!(error = %e, "boot sweep of expired MCP missions failed");
+        }
+        vauban_access::mcp_pdp::spawn_expiry_sweep(rt.handle(), pool.clone());
 
         Some(pool)
     } else {
@@ -413,6 +422,7 @@ fn main_loop(
     for (_, ch) in peers {
         poll_fds.push(ch.read_fd());
     }
+    let mut idle_sweep = vauban_access::mcp_pdp::IdleSweep::default();
 
     loop {
         if state.shutdown_requested {
@@ -423,6 +433,7 @@ fn main_loop(
         let ready_indices = poll_readable(&poll_fds, 1000)?;
 
         if ready_indices.is_empty() {
+            idle_sweep.turn(state.rt.as_ref(), state.db_pool.as_ref());
             continue;
         }
 
@@ -474,6 +485,23 @@ fn main_loop(
             }
         }
     }
+}
+
+/// Answer an access request. One too large for a message is answered as an
+/// error: the caller waits without a limit.
+fn send_reply(channel: &IpcChannel, request_id: u64, response: AccessResponse) -> Result<()> {
+    let reply = |response| Message::AccessResponse {
+        request_id,
+        response,
+    };
+    match channel.send(&reply(response)) {
+        Err(shared::ipc::IpcError::MessageTooLarge { size }) => {
+            error!(request_id, size, "access answer too large for a message");
+            channel.send(&reply(AccessResponse::Error("answer too large".into())))?;
+        }
+        sent => sent?,
+    }
+    Ok(())
 }
 
 /// Authorize `(peer, verb)` on the supervisor-attested channel
@@ -745,12 +773,7 @@ fn handle_message(channel: &IpcChannel, state: &mut ServiceState, msg: Message) 
                 }
             };
 
-            let msg = Message::AccessResponse {
-                request_id,
-                response,
-            };
-            channel.send(&msg)?;
-            Ok(())
+            send_reply(channel, request_id, response)
         }
 
         _ => {
@@ -831,6 +854,50 @@ mod tests {
             enforcer: Some(test_enforcer()),
             ..ServiceState::default()
         }
+    }
+
+    /// The caller waits without a limit: an answer no message can carry is
+    /// told as an error, under its own request.
+    #[test]
+    fn limit_an_answer_too_large_for_a_message_is_an_error_not_a_silence() {
+        let (web, service) = IpcChannel::pair().unwrap();
+        let long = AccessResponse::Error("x".repeat(shared::ipc::MAX_MESSAGE_SIZE + 1));
+        send_reply(&service, 7, long).unwrap();
+        let Message::AccessResponse {
+            request_id,
+            response: AccessResponse::Error(said),
+        } = web.recv().unwrap()
+        else {
+            panic!("an error");
+        };
+        assert_eq!((request_id, said.as_str()), (7, "answer too large"));
+        // A caller that is gone is an error of the pipe.
+        drop(web);
+        assert!(send_reply(&service, 8, AccessResponse::Error("x".into())).is_err());
+    }
+
+    /// Without a database every request is answered, under its own number.
+    #[test]
+    fn a_request_without_a_database_is_answered_an_error() {
+        let (web, service) = IpcChannel::pair().unwrap();
+        let request = Message::AccessRequest {
+            request_id: 9,
+            request: shared::messages::AccessRequest::ListAccessRules {
+                page: shared::messages::IpcPageParams {
+                    limit: 0,
+                    offset: 0,
+                },
+            },
+        };
+        handle_message(&service, &mut ServiceState::default(), request).unwrap();
+        let Message::AccessResponse {
+            request_id,
+            response: AccessResponse::Error(said),
+        } = web.recv().unwrap()
+        else {
+            panic!("an error");
+        };
+        assert_eq!((request_id, said.as_str()), (9, "Database not configured"));
     }
 
     // ==================== Basic Tests ====================
@@ -985,6 +1052,28 @@ mod tests {
             "main_loop must not bypass the gate"
         );
         assert_eq!(body.matches("dispatch_authorized(").count(), 2);
+        // The sweep of expired missions has its turn only when no request,
+        // of any protocol, is waiting.
+        let idle = body.split("ready_indices.is_empty()").nth(1).unwrap();
+        assert!(idle.find("idle_sweep.turn(").unwrap() < idle.find("continue;").unwrap());
+        assert_eq!(body.matches("idle_sweep.turn(").count(), 1);
+    }
+
+    /// Expired missions leave the database at boot, whatever its answer, and
+    /// then every minute; MCP rules lose the names of tools gone meanwhile.
+    #[test]
+    fn a_start_sweeps_the_expired_missions_and_prunes_the_rules() {
+        let src = include_str!("main.rs");
+        let src = &src[..src.find("\nmod tests {").unwrap()];
+        let ready = src.find("Resources opened, preparing to enter").unwrap();
+        for step in [
+            "rt.block_on(vauban_access::mcp_rule_tools::prune_at_boot(&pool));",
+            "rt.block_on(vauban_access::mcp_pdp::sweep_expired(",
+            "vauban_access::mcp_pdp::spawn_expiry_sweep(rt.handle(), pool.clone());",
+        ] {
+            assert_eq!(src.matches(step).count(), 1, "{step}");
+            assert!(src.find(step).unwrap() < ready, "{step}");
+        }
     }
 
     // ==================== No-enforcer deny-by-default test ====================

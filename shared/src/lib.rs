@@ -18,21 +18,28 @@
 )]
 
 pub mod config_dir;
+pub mod ip_bucket;
 pub mod ipc;
 /// Recursive JSON redaction for MCP audit / session recordings.
 #[cfg(feature = "json-redact")]
 pub mod json_redact;
+#[cfg(feature = "json-schema")]
+pub mod json_schema;
 pub mod kerberos;
 pub mod ldap_dn;
 pub mod ldap_filter;
 pub mod ldap_mapping;
 pub mod log_line;
+#[cfg(feature = "json-redact")]
+pub mod mcp_args_view;
 pub mod messages;
 pub mod pipe_store;
 pub mod privdrop;
 pub mod recording_fd;
 pub mod recording_open;
 pub mod recording_paths;
+#[cfg(feature = "json-redact")]
+mod redact_pairs;
 pub mod sandbox;
 pub mod smtp;
 pub mod totp;
@@ -49,9 +56,16 @@ pub mod vault_envelope;
 #[cfg(feature = "correlated-ipc")]
 pub mod correlated_ipc;
 
+/// Byte-bounded queue of the two ends of an MCP tunnel.
+#[cfg(feature = "correlated-ipc")]
+pub mod byte_queue;
+
 #[cfg(feature = "access-guard")]
 pub mod access_guard;
 
+#[cfg(feature = "mcp-mandate")]
+pub mod mcp_constraint_parts;
+pub mod mcp_hitl_outcome;
 #[cfg(feature = "mcp-mandate")]
 pub mod mcp_mandate;
 #[cfg(feature = "mcp-mandate")]
@@ -64,11 +78,21 @@ pub mod tls_pin;
 /// MCP access-rule callable set (mint + web preview — one copy).
 pub mod mcp_policy;
 
+/// The label an MCP secret carries inside its ciphertext: web writes it,
+/// proxy-mcp checks it, the supervisor migration adds it to old rows.
+pub mod mcp_secret;
+
 /// Mission Seal first-drift IAM knob (`access_rules.mcp_drift_iam`).
 pub mod mcp_drift_iam;
 
 /// Sentence shown when an MCP visit is revoked because its access rule changed.
 pub mod access_rule_revoke;
+
+// Composite signature ML-DSA-65 + Ed25519 of RFC 10073, for what
+// software outside the bastion verifies (the identity an MCP asset
+// forwards). vauban-web draws the pair, vauban-proxy-mcp signs.
+#[cfg(feature = "composite-sig")]
+pub mod composite_sig;
 
 // Hybrid signature (Ed25519 + ML-DSA-65) with domain separation and
 // fixed-length encodings. Pulled in by `session-token`.

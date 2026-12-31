@@ -18,7 +18,7 @@
 //! - `proxy_ssh` / `proxy_rdp` / `proxy_iacs`: `CheckAccessByUuid` (AccessGuard).
 //! - `proxy_mcp`: `CheckAccessByUuid` + Mission Seal PEP verbs
 //!   (`SealMcpMandate`, `CheckStepAuthorized`, `CommitMcpMandateStep`,
-//!   `RollbackMcpMandateStep`, `ClearMcpMandate`).
+//!   `RollbackMcpMandateStep`, `SettleMcpMandateStep`, `ClearMcpMandate`).
 //! - `proxy_db`: `CheckAccessByUuid` + the verbs of the SQL listener
 //!   (`ResolveDbTransport`, `AuthorizeDbChannel`,
 //!   `ListDbMandateAddresses`). It issues and revokes nothing.
@@ -97,6 +97,7 @@ fn is_mcp_pep_verb(req: &AccessRequest) -> bool {
             | AccessRequest::CommitMcpMandateStep { .. }
             | AccessRequest::RollbackMcpMandateStep { .. }
             | AccessRequest::ClearMcpMandate { .. }
+            | AccessRequest::SettleMcpMandateStep { .. }
     )
 }
 
@@ -297,6 +298,8 @@ mod tests {
                 tool: "t".into(),
                 arguments_json: "{}".into(),
                 now_unix: 1.0,
+                mandate_id: "m".into(),
+                run_id: "r".into(),
             }),
             req(AccessRequest::CommitMcpMandateStep {
                 session_id: "s".into(),
@@ -307,6 +310,14 @@ mod tests {
             }),
             req(AccessRequest::ClearMcpMandate {
                 session_id: "s".into(),
+            }),
+            req(AccessRequest::SettleMcpMandateStep {
+                session_id: "s".into(),
+                call_digest: "d".into(),
+                outcome: "committed".into(),
+                result_json: "{}".into(),
+                mandate_id: "m".into(),
+                run_id: "r".into(),
             }),
         ]
     }
@@ -629,6 +640,15 @@ mod tests {
                 assert!(matches!(
                     response,
                     AccessResponse::DbTransportClosed { closed: false }
+                ));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        match denied_response(&db_orphans()) {
+            Some(Message::AccessResponse { response, .. }) => {
+                assert!(matches!(
+                    response,
+                    AccessResponse::DbOrphanTransportsClosed { closed: 0 }
                 ));
             }
             other => panic!("unexpected {other:?}"),

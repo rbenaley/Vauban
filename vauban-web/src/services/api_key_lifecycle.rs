@@ -4,26 +4,35 @@
 //! MCP sessions that were opened with that key (do not wait for recheck).
 
 use crate::AppState;
+use crate::error::AppError;
 use crate::ipc::AuditEvent;
 use crate::models::api_key::ApiKeyScope;
 use crate::models::session::ProxySession;
 use crate::schema::{proxy_sessions, users};
 use crate::services::audit::emit_audit_critical;
+use crate::services::mcp_lost_answer::{Fate, Seen, answer_lost, fate};
 use crate::services::mcp_recheck;
+use crate::services::mcp_rule_audit::OUTCOME_UNKNOWN;
 use diesel::prelude::*;
 use diesel_async::RunQueryDsl;
 use shared::messages::AuditEventType;
 use uuid::Uuid;
 
 /// Soft-revoke or rotate aftermath: kill live MCP visits for this key + WORM.
+/// `actor_user_uuid` is who did it; `None` for the sanction of a drift, which
+/// nobody decided and which announced the revocation in its own line.
 pub async fn after_api_key_invalidated(
     state: &AppState,
     key_uuid: Uuid,
     owner_user_id: i32,
-    actor_user_uuid: &str,
+    actor_user_uuid: Option<&str>,
     action: ApiKeyLifecycleAction,
 ) {
-    let terminated = terminate_mcp_sessions_for_api_key(state, &key_uuid).await;
+    let decided_by = match actor_user_uuid {
+        Some(actor) => crate::services::session_termination::decided_by(state, actor).await,
+        None => None,
+    };
+    let terminated = terminate_mcp_sessions_for_api_key(state, &key_uuid, decided_by).await;
     let details = serde_json::json!({
         "api_key_id": key_uuid.to_string(),
         "owner_user_id": owner_user_id,
@@ -35,13 +44,65 @@ pub async fn after_api_key_invalidated(
         ApiKeyLifecycleAction::Revoked => AuditEventType::ApiKeyRevoked,
         ApiKeyLifecycleAction::Rotated => AuditEventType::ApiKeyRotated,
     };
-    let _ = emit_audit_critical(
-        state,
-        AuditEvent::new(event_type, details).user(actor_user_uuid.to_string()),
-    )
-    .await;
+    if let Some(actor) = actor_user_uuid {
+        // Sent again while the audit refuses it: the key is already gone.
+        let line = AuditEvent::new(event_type, details).user(actor.to_string());
+        crate::services::audit::correct(state, line).await;
+    }
     if terminated > 0 {
-        mcp_recheck::notify_policy_changed(state).await;
+        mcp_recheck::notify_policy_changed(state, decided_by).await;
+    }
+}
+
+/// Whether the key `key_uuid` of `owner` is revoked, asked after a revocation
+/// whose answer was lost. Somebody else's key was not revoked by it.
+async fn revocation_seen(state: &AppState, key_uuid: Uuid, owner: i32) -> Result<Seen<()>, String> {
+    use crate::schema::api_keys;
+    let mut conn = state.db_pool.get().await.map_err(|e| e.to_string())?;
+    let active: Option<bool> = api_keys::table
+        .filter(api_keys::uuid.eq(key_uuid))
+        .filter(api_keys::user_id.eq(owner))
+        .select(api_keys::is_active)
+        .first(&mut conn)
+        .await
+        .optional()
+        .map_err(|e| e.to_string())?;
+    Ok(Seen::made_or_before((active == Some(false)).then_some(())))
+}
+
+/// Shown when nobody can tell whether a key was revoked.
+pub const REVOCATION_UNKNOWN: &str =
+    "The answer was lost: the key may have been revoked. Look at your keys before you try again.";
+
+/// The number of keys a revocation that ended with `error` took: one when the
+/// key is revoked all the same. When nobody can tell, the log says so and the
+/// visits are looked at again.
+pub async fn revocation_failed(
+    state: &AppState,
+    (key_uuid, owner): (Uuid, i32),
+    actor: &str,
+    error: diesel::result::Error,
+) -> Result<usize, AppError> {
+    let seen = || revocation_seen(state, key_uuid, owner);
+    match fate("API key revocation", answer_lost(&error), seen).await {
+        Fate::Made(()) => Ok(1),
+        Fate::NotMade => Err(AppError::Internal(anyhow::anyhow!(
+            "Failed to revoke API key: {error}"
+        ))),
+        Fate::Unknown => {
+            let line = serde_json::json!({
+                "api_key_id": key_uuid, "action": ApiKeyLifecycleAction::Revoked.as_str(),
+                "applied": null, "reason": OUTCOME_UNKNOWN,
+            });
+            let line = AuditEvent::new(AuditEventType::ApiKeyRevoked, line.to_string());
+            crate::services::audit::correct_apart(state, line.user(actor.to_string()));
+            let by = crate::services::session_termination::decided_by(state, actor).await;
+            mcp_recheck::notify_policy_changed(state, by).await;
+            Err(AppError::Unavailable {
+                sentence: REVOCATION_UNKNOWN,
+                cause: format!("revocation of an API key: {error}"),
+            })
+        }
     }
 }
 
@@ -125,60 +186,71 @@ impl ApiKeyLifecycleAction {
     }
 }
 
-/// Terminate live MCP sessions whose `metadata.api_key_id` matches.
-async fn terminate_mcp_sessions_for_api_key(state: &AppState, key_uuid: &Uuid) -> usize {
-    let Ok(mut conn) = state.db_pool.get().await else {
-        tracing::warn!("R2.2: no DB conn; cannot terminate MCP sessions for API key");
-        return 0;
-    };
+type OpenVisit = (ProxySession, Uuid);
 
-    let key_str = key_uuid.to_string();
-    let candidates: Vec<(ProxySession, Uuid)> = match proxy_sessions::table
+/// Every open MCP visit with its owner. No connection is kept.
+async fn open_visits(state: &AppState) -> Result<Vec<OpenVisit>, String> {
+    let mut conn = state.db_pool.get().await.map_err(|e| e.to_string())?;
+    proxy_sessions::table
         .inner_join(users::table.on(users::id.eq(proxy_sessions::user_id)))
         .filter(proxy_sessions::session_type.eq("mcp"))
         .filter(proxy_sessions::status.eq_any(["connecting", "active", "suspended", "approved"]))
         .select((ProxySession::as_select(), users::uuid))
         .load(&mut conn)
         .await
-    {
-        Ok(r) => r,
+        .map_err(|e| e.to_string())
+}
+
+/// Terminate live MCP sessions whose `metadata.api_key_id` matches. A list
+/// the database does not give is left to the MCP recheck, which reads the
+/// key of every visit.
+async fn terminate_mcp_sessions_for_api_key(
+    state: &AppState,
+    key_uuid: &Uuid,
+    decided_by: Option<i32>,
+) -> usize {
+    let key_str = key_uuid.to_string();
+    let candidates = match open_visits(state).await {
+        Ok(rows) => rows,
         Err(e) => {
             tracing::warn!(error = %e, "R2.2: list MCP sessions for API key failed");
             return 0;
         }
     };
-
-    let reason = "api_key_inactive";
-    let mut n = 0usize;
-    for (session, user_uuid) in candidates {
-        let matches =
-            session.metadata.get("api_key_id").and_then(|v| v.as_str()) == Some(key_str.as_str());
-        if !matches {
-            continue;
-        }
-        let session_id = session.uuid.to_string();
-        match crate::services::session_termination::terminate_live_session(state, &session, reason)
-            .await
-        {
-            Ok(_) => {
-                n += 1;
-                tracing::info!(
-                    session_id = %session_id,
-                    api_key_id = %key_str,
-                    user = %user_uuid,
-                    "R2.2: terminated MCP session after API key invalidation"
-                );
+    mcp_recheck::cut_then_decide(state, async {
+        let mut n = 0usize;
+        for (session, user_uuid) in candidates {
+            let opened_with = session.metadata.get("api_key_id").and_then(|v| v.as_str());
+            if opened_with != Some(key_str.as_str()) {
+                continue;
             }
-            Err(e) => {
-                tracing::warn!(
-                    session_id = %session_id,
+            match crate::services::session_termination::terminate_live_session(
+                state,
+                &session,
+                mcp_recheck::REASON_API_KEY_INACTIVE,
+                decided_by,
+            )
+            .await
+            {
+                Ok(_) => {
+                    n += 1;
+                    tracing::info!(
+                        session_id = %session.uuid,
+                        api_key_id = %key_str,
+                        user = %user_uuid,
+                        "R2.2: terminated MCP session after API key invalidation"
+                    );
+                }
+                Err(e) => tracing::warn!(
+                    session_id = %session.uuid,
                     error = %e,
                     "R2.2: terminate after API key invalidation failed"
-                );
+                ),
             }
         }
-    }
-    n
+        n
+    })
+    .await
 }
 
 #[cfg(test)]

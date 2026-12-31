@@ -6,7 +6,8 @@
 
 use axum::Json;
 use axum::extract::State;
-use axum::http::HeaderMap;
+use axum::http::{HeaderMap, header};
+use axum::response::{IntoResponse, Response};
 use chrono::{Duration, Utc};
 use diesel::prelude::*;
 use diesel_async::RunQueryDsl;
@@ -21,8 +22,11 @@ use crate::middleware::api_key::ApiKeyAuth;
 use crate::middleware::auth::AuthUser;
 use crate::models::asset::Asset;
 use crate::models::session::{NewProxySession, SessionType};
+use crate::services::access_request::{APPROVAL_REQUIRED_MESSAGE, ApprovalGate};
 use crate::services::mcp_session::{
-    MCP_PROTOCOL_VERSIONS, clamp_ttl_capped, effective_tools_from_access, open_on_proxy,
+    MCP_PROTOCOL_VERSIONS, NotedGrant, PREVIOUS_VISIT_CUT, RuleAsks, approval, clamp_ttl_capped,
+    effective_tools_from_access, granted_by, insert_opening_visit, open_on_proxy,
+    rule_cap_beside_grant, under_approval, visit_metadata, was_cut,
 };
 
 const JUSTIFICATION_MIN: usize = 10;
@@ -33,6 +37,9 @@ pub struct OpenMcpSessionRequest {
     pub asset_id: Uuid,
     pub justification: Option<String>,
     pub requested_duration_seconds: Option<i64>,
+    /// The caller's visit this one follows, once its time is over: refused
+    /// when Vauban ended that one before.
+    pub replaces: Option<Uuid>,
 }
 
 #[derive(Debug, Serialize)]
@@ -59,7 +66,7 @@ pub async fn open_mcp_session(
     headers: HeaderMap,
     client_addr: crate::middleware::ClientAddr,
     ApiJson(request): ApiJson<OpenMcpSessionRequest>,
-) -> AppResult<Json<OpenMcpSessionResponse>> {
+) -> AppResult<Response> {
     if !perms.assets_connect_mcp {
         return Err(AppError::forbidden("assets:connect_mcp"));
     }
@@ -93,7 +100,10 @@ pub async fn open_mcp_session(
         .select(crate::schema::users::id)
         .first(&mut conn)
         .await
-        .map_err(|_| AppError::Authorization("User not found".into()))?;
+        .map_err(|e| match e {
+            diesel::result::Error::NotFound => AppError::Authorization("User not found".into()),
+            other => AppError::Database(other),
+        })?;
 
     let asset: Asset = crate::schema::assets::table
         .filter(crate::schema::assets::uuid.eq(request.asset_id))
@@ -111,14 +121,17 @@ pub async fn open_mcp_session(
         )));
     }
 
-    let access_result = crate::services::access::can_access_asset(
-        &state.access_client,
-        &mut conn,
-        user_id,
-        asset.id,
-        "mcp",
-    )
-    .await?;
+    if let Some(previous) = request.replaces
+        && was_cut(&mut conn, user_id, previous)
+            .await
+            .map_err(AppError::Database)?
+    {
+        return Err(AppError::Conflict(PREVIOUS_VISIT_CUT.into()));
+    }
+
+    let access_result =
+        crate::services::access::can_open_mcp(&state.access_client, conn, user_id, asset.id)
+            .await?;
     if !access_result.allowed {
         return Err(AppError::Authorization(
             "No access rule grants you access to this asset".into(),
@@ -130,6 +143,24 @@ pub async fn open_mcp_session(
         ));
     }
 
+    let mut conn = state
+        .db_pool
+        .get()
+        .await
+        .map_err(|e| AppError::Internal(anyhow::anyhow!("DB error: {e}")))?;
+    // "Require approval" on the rule: read before any row or token.
+    let gate = approval(&mut conn, user_id, asset.id, access_result.require_approval).await;
+    if gate == ApprovalGate::RequestNeeded {
+        return Err(AppError::Authorization(APPROVAL_REQUIRED_MESSAGE.into()));
+    }
+    let granted_by = granted_by(&gate);
+    let grant = NotedGrant::of(&gate);
+    let rule_cap = rule_cap_beside_grant(&gate, access_result.max_session_duration);
+    let (duration_cap, justification) =
+        under_approval(gate, access_result.max_session_duration, justification);
+
+    // No connection is held while vauban-access answers.
+    drop(conn);
     if effective_tools_from_access(&state, &user.uuid, &asset)
         .await?
         .is_empty()
@@ -139,6 +170,12 @@ pub async fn open_mcp_session(
             asset.name
         )));
     }
+
+    let mut conn = state
+        .db_pool
+        .get()
+        .await
+        .map_err(|e| AppError::Internal(anyhow::anyhow!("DB error: {e}")))?;
 
     // VAU-012: same caps as SSH, RDP, and IACS. After access is granted,
     // before the proxy_sessions INSERT, so a denial allocates no row.
@@ -157,7 +194,7 @@ pub async fn open_mcp_session(
 
     let ttl = clamp_ttl_capped(
         request.requested_duration_seconds,
-        access_result.max_session_duration,
+        duration_cap,
         Some(state.config.mcp.session_ttl_clamped()),
     );
     let expires_at = Utc::now() + Duration::seconds(ttl);
@@ -165,7 +202,11 @@ pub async fn open_mcp_session(
     let connected_at = Utc::now();
     let trusted = state.config.security.parsed_trusted_proxies();
     let client_ip = crate::middleware::extract_client_ip(&headers, client_addr.addr(), &trusted);
-    let metadata = hop1_metadata(&api_key_id);
+    let asks = RuleAsks {
+        mfa: access_result.require_mfa,
+        approval: access_result.require_approval,
+    };
+    let metadata = visit_metadata(&asset, Some(&api_key_id), rule_cap, asks, grant);
 
     let new_session = NewProxySession {
         uuid: session_uuid,
@@ -188,12 +229,11 @@ pub async fn open_mcp_session(
         tunnel_target_addr: None,
         connected_at: Some(connected_at),
     };
-    diesel::insert_into(crate::schema::proxy_sessions::table)
-        .values(&new_session)
-        .execute(&mut conn)
-        .await?;
+    insert_opening_visit(&state, &mut conn, &new_session, granted_by).await?;
+    // Given back before the proxy opens the visit (see `open_on_proxy`).
+    drop(conn);
 
-    let bearer = match open_on_proxy(
+    let opened = match open_on_proxy(
         &state,
         &user.uuid,
         Some(&api_key_id),
@@ -202,17 +242,12 @@ pub async fn open_mcp_session(
         expires_at,
         &justification,
         connected_at,
+        user.mfa_verified,
     )
     .await
     {
-        Ok(b) => b,
+        Ok(opened) => opened,
         Err(e) => {
-            let _ = diesel::delete(
-                crate::schema::proxy_sessions::table
-                    .filter(crate::schema::proxy_sessions::uuid.eq(session_uuid)),
-            )
-            .execute(&mut conn)
-            .await;
             return Err(e);
         }
     };
@@ -220,24 +255,24 @@ pub async fn open_mcp_session(
     let url = state.config.public_mcp_url();
     let transport = crate::services::mcp_session::mcp_transport(&asset);
     let tunnel_spki = state.supervisor.as_ref().and_then(|s| s.tunnel_spki());
-    Ok(Json(OpenMcpSessionResponse {
-        session_id: session_uuid.to_string(),
-        url,
-        bearer,
-        expires_at: expires_at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
-        mcp_protocol_versions: MCP_PROTOCOL_VERSIONS.to_vec(),
-        transport,
-        tunnel_spki,
-    }))
-}
-
-/// `proxy_sessions.metadata` for a hop-1 visit. `api_key_id` is read back by
-/// `mcp_drift` (`revoke_opener_key`).
-fn hop1_metadata(api_key_id: &str) -> serde_json::Value {
-    serde_json::json!({
-        "mcp_protocol_versions": MCP_PROTOCOL_VERSIONS,
-        "api_key_id": api_key_id,
-    })
+    // The body carries the `vbw_` bearer: never stored, whatever surface
+    // the route sits on.
+    let ticket_cache = crate::handlers::web::TICKET_CACHE_CONTROL;
+    Ok((
+        [(header::CACHE_CONTROL, ticket_cache)],
+        Json(OpenMcpSessionResponse {
+            session_id: session_uuid.to_string(),
+            url,
+            bearer: opened.bearer,
+            expires_at: opened
+                .expires_at
+                .to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            mcp_protocol_versions: MCP_PROTOCOL_VERSIONS.to_vec(),
+            transport,
+            tunnel_spki,
+        }),
+    )
+        .into_response())
 }
 
 #[cfg(test)]
@@ -245,11 +280,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn hop1_metadata_carries_opener_key() {
-        let key = Uuid::new_v4().to_string();
-        let meta = hop1_metadata(&key);
-        assert_eq!(meta["api_key_id"].as_str(), Some(key.as_str()));
-        assert!(meta["mcp_protocol_versions"].is_array());
+    fn hop1_notes_the_key_that_opened_the_visit() {
+        let src = include_str!("mcp_sessions.rs");
+        assert!(src.contains("visit_metadata(&asset, Some(&api_key_id), rule_cap, asks, grant)"));
     }
 
     #[test]
@@ -259,7 +292,7 @@ mod tests {
             .find("pub async fn open_mcp_session")
             .expect("open_mcp_session");
         let body = &src[start..];
-        let end = body.find("\nfn hop1_metadata").expect("hop1_metadata");
+        let end = body.find("\n#[cfg(test)]").expect("tests");
         assert!(body[..end].contains("Some(&api_key_id)"));
         assert!(!body[..end].contains(concat!("Some(", "\"vbn\")")));
     }

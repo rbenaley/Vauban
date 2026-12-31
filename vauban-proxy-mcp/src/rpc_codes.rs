@@ -26,7 +26,19 @@ pub const SESSION_SUSPENDED: i32 = -32031;
 pub const HITL_DENIED: i32 = -32032;
 /// JSON-RPC invalid request (protocol version, clientInfo).
 pub const INVALID_REQUEST: i32 = -32600;
+/// Read, never answered: what MCP servers put under a 404 to say that they
+/// do not know the session ("session not found", or "invalid request").
+pub const UPSTREAM_SESSION_UNKNOWN: [i64; 2] = [-32001, INVALID_REQUEST as i64];
 /// JSON-RPC method not found (outside the four supported methods).
 pub const METHOD_NOT_FOUND: i32 = -32601;
 /// JSON-RPC invalid params (constraints, Story / Contract shape).
 pub const INVALID_PARAMS: i32 = -32602;
+/// JSON-RPC parse error. Vauban answers it nowhere; a server may.
+pub const PARSE_ERROR: i32 = -32700;
+/// JSON-RPC internal error. Vauban answers it nowhere; a server may.
+pub const INTERNAL_ERROR: i32 = -32603;
+/// The code an error of the MCP server that reads like one of Vauban's goes
+/// under (`server_error`). Vauban never answers with it.
+pub const SERVER_ERROR: i32 = -32000;
+/// The lowest code JSON-RPC reserves for a server's own errors.
+pub const RESERVED_LOWEST: i32 = -32099;

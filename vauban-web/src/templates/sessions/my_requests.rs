@@ -336,6 +336,7 @@ mod tests {
             iacs_visible: false,
             require_justification,
             iacs_connect_allowed,
+            mcp_connect_allowed: true,
             user_has_active_ews,
             iacs_request_allowed: false,
             ews_items: Vec::new(),
@@ -493,6 +494,7 @@ mod tests {
             iacs_visible: false,
             require_justification: false,
             iacs_connect_allowed: false,
+            mcp_connect_allowed: true,
             user_has_active_ews: false,
             iacs_request_allowed: false,
             ews_items: Vec::new(),
@@ -571,6 +573,7 @@ mod tests {
                 iacs_visible: false,
                 require_justification: false,
                 iacs_connect_allowed: false,
+                mcp_connect_allowed: true,
                 user_has_active_ews: false,
                 iacs_request_allowed: false,
                 ews_items: Vec::new(),
@@ -622,6 +625,7 @@ mod tests {
             iacs_visible: false,
             require_justification: false,
             iacs_connect_allowed: false,
+            mcp_connect_allowed: true,
             user_has_active_ews: false,
             iacs_request_allowed: false,
             ews_items: Vec::new(),
@@ -669,6 +673,7 @@ mod tests {
             iacs_visible: false,
             require_justification: false,
             iacs_connect_allowed: false,
+            mcp_connect_allowed: true,
             user_has_active_ews: false,
             iacs_request_allowed: false,
             ews_items: Vec::new(),
@@ -839,6 +844,9 @@ pub struct MyRequestsTemplate {
     /// Casbin + kill-switch (`assets:connect_iacs`): without it the IACS
     /// Connect control is not rendered at all.
     pub iacs_connect_allowed: bool,
+    /// `assets:connect_mcp`, never held while MCP is off: without it the MCP
+    /// Connect control is not rendered.
+    pub mcp_connect_allowed: bool,
     /// The caller owns an active Engineering Workstation.
     pub user_has_active_ews: bool,
     /// True when the caller may submit / edit / cancel / auto-offboard

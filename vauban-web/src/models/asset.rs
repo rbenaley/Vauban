@@ -829,7 +829,13 @@ impl std::fmt::Debug for NewAsset {
 /// They are encrypted by the vault before they are stored
 /// (`encrypt_connection_config`) and never leave in a response
 /// ([`public_connection_config`]). One list for both.
-pub const CREDENTIAL_FIELDS: [&str; 3] = ["password", "private_key", "passphrase"];
+pub const CREDENTIAL_FIELDS: [&str; 4] = [
+    "password",
+    "private_key",
+    "passphrase",
+    // The seed an MCP asset signs its visits' identity with.
+    "identity_signing_key",
+];
 
 /// A boolean of `connection_config` that says the identity a target
 /// presented is not the pinned one. While it is set, the connect
@@ -1153,17 +1159,33 @@ pub async fn update_connection_config_with(
     asset_id: i32,
     next: impl Fn(&serde_json::Value) -> Option<serde_json::Value>,
 ) -> QueryResult<ConfigUpdate> {
+    update_connection_config_on(conn, asset_id, |current, _, _| next(current)).await
+}
+
+/// [`update_connection_config_with`], where `next` also sees the host and
+/// the port the asset has now: they are still those when the document is
+/// written.
+pub async fn update_connection_config_on(
+    conn: &mut diesel_async::AsyncPgConnection,
+    asset_id: i32,
+    next: impl Fn(&serde_json::Value, &str, i32) -> Option<serde_json::Value>,
+) -> QueryResult<ConfigUpdate> {
     for _ in 0..CONFIG_CAS_ATTEMPTS {
-        let read = assets::table
-            .filter(assets::id.eq(asset_id))
-            .select(assets::connection_config);
-        let current: serde_json::Value = diesel_async::RunQueryDsl::first(read, conn).await?;
-        let Some(updated) = next(&current) else {
+        let read = assets::table.filter(assets::id.eq(asset_id)).select((
+            assets::connection_config,
+            assets::hostname,
+            assets::port,
+        ));
+        let (current, host, port): (serde_json::Value, String, i32) =
+            diesel_async::RunQueryDsl::first(read, conn).await?;
+        let Some(updated) = next(&current, &host, port) else {
             return Ok(ConfigUpdate::Unchanged);
         };
         let write = diesel::update(
             assets::table
                 .filter(assets::id.eq(asset_id))
+                .filter(assets::hostname.eq(&host))
+                .filter(assets::port.eq(port))
                 .filter(assets::connection_config.eq(&current)),
         )
         .set(assets::connection_config.eq(&updated));

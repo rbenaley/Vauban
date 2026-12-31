@@ -1652,7 +1652,7 @@ pub struct AccessibleGroupEntry {
 }
 
 /// Data for creating or updating an access rule.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AccessRuleData {
     pub name: String,
     pub description: Option<String>,
@@ -1682,6 +1682,14 @@ pub struct AccessRuleData {
     /// Default `suspend_group` — same as today's RemoveGroupMember.
     #[serde(default = "crate::mcp_drift_iam::default_mcp_drift_iam")]
     pub mcp_drift_iam: String,
+}
+
+/// An MCP access rule whose deletion is in the audit log, in the version the
+/// log describes (`AccessRuleInfo::updated_at`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AnnouncedRule {
+    pub uuid: String,
+    pub updated_at: String,
 }
 
 /// Full info about an access rule (returned from queries).
@@ -2180,9 +2188,19 @@ pub enum AccessRequest {
         /// `updated_by_id` on every successful update.
         #[serde(default)]
         actor_uuid: Option<String>,
+        /// The `updated_at` of the version this edit was made from: another
+        /// version is not written over
+        /// (`shared::mcp_policy::RULE_CHANGED_SINCE`). `None`: not checked.
+        #[serde(default)]
+        held: Option<String>,
     },
     DeleteAccessRule {
         uuid: String,
+        /// The MCP rule as the audit log has it. An MCP rule is deleted
+        /// only when it is still this version
+        /// (`shared::mcp_policy::RULE_CHANGED_SINCE`).
+        #[serde(default)]
+        announced: Option<AnnouncedRule>,
     },
 
     CreateVaubanGroup {
@@ -2205,6 +2223,11 @@ pub enum AccessRequest {
     },
     DeleteVaubanGroup {
         uuid: String,
+        /// The MCP rules the audit log says go with the group: another one,
+        /// or another version, keeps the group
+        /// (`shared::mcp_policy::RULE_CHANGED_SINCE`).
+        #[serde(default)]
+        announced: Vec<AnnouncedRule>,
     },
 
     AddGroupMember {
@@ -2263,6 +2286,11 @@ pub enum AccessRequest {
     },
     DeleteAssetGroup {
         uuid: String,
+        /// The MCP rules the audit log says go with the group: another one,
+        /// or another version, keeps the group
+        /// (`shared::mcp_policy::RULE_CHANGED_SINCE`).
+        #[serde(default)]
+        announced: Vec<AnnouncedRule>,
     },
 
     ListUserGroupOptions {
@@ -2675,6 +2703,12 @@ pub enum AccessRequest {
         tool: String,
         arguments_json: String,
         now_unix: f64,
+        /// The mission the call was checked against in the proxy: any other
+        /// one answers `mission_changed`.
+        mandate_id: String,
+        /// Unique name of this run, chosen by the proxy: what an Allow puts
+        /// in flight, and what a settle names.
+        run_id: String,
     },
     /// Memorize JSON-RPC body after successful upstream (idempotent replay).
     CommitMcpMandateStep {
@@ -2833,6 +2867,20 @@ pub enum AccessRequest {
     IssueDbProbe {
         user_uuid: String,
         asset_uuid: String,
+    },
+    /// Mission Seal: settle the step in flight named by `call_digest`.
+    /// `outcome` is `committed` (with `result_json`), `not_sent` or
+    /// `unknown` (the call left Vauban, result unknown: the mission is
+    /// interrupted). Caller = proxy_mcp only. Appended at END.
+    SettleMcpMandateStep {
+        session_id: String,
+        call_digest: String,
+        outcome: String,
+        result_json: String,
+        /// The mission the step belongs to: a settle never touches another.
+        mandate_id: String,
+        /// The run `CheckStepAuthorized` was allowed under.
+        run_id: String,
     },
 }
 
@@ -3306,7 +3354,7 @@ pub enum AuditEventType {
     /// (possible MITM / IP squatting). Security-critical: emitted via
     /// `emit_audit_critical` and NEVER cached.
     VaultHostIdentityMismatch,
-    // ---- appended for MCP Lot 1a (audit / WORM proofs) ----
+    // ---- appended for MCP v1 (audit / WORM proofs) ----
     // Appended at the end to keep existing wire discriminants stable.
     /// MCP session envelope materialized in the L7 gateway.
     McpSessionOpened,
@@ -3415,11 +3463,17 @@ pub enum AuditEventType {
     /// The API was asked to test the connection of an asset. Details
     /// carry the asset, the key and the outcome code.
     AssetConnectionTested,
+    // ---- appended for contestation claims ----
+    /// A contestation's claim changed hands without a decision: released
+    /// after 24 h (`change: "expired"`) or taken over by an administrator
+    /// (`change: "taken_over"`). Details carry the contestation, the
+    /// reviewer before and after.
+    McpContestationClaimChanged,
 }
 
 impl AuditEventType {
     /// Number of variants. Pinned by `audit_event_type_count_is_pinned`.
-    pub const COUNT: usize = 93;
+    pub const COUNT: usize = 94;
 
     /// Every variant, for table-driven tests and drift checks.
     pub const ALL: [AuditEventType; Self::COUNT] = [
@@ -3516,6 +3570,7 @@ impl AuditEventType {
         AuditEventType::ApiKeyIssued,
         AuditEventType::AssetAnchorPinned,
         AuditEventType::AssetConnectionTested,
+        AuditEventType::McpContestationClaimChanged,
     ];
 
     /// Coarse category, for log pivoting and the drift test. EXHAUSTIVE match
@@ -3611,6 +3666,7 @@ impl AuditEventType {
             | AuditEventType::McpAccessDecision
             | AuditEventType::McpContestationOpened
             | AuditEventType::McpContestationResolved
+            | AuditEventType::McpContestationClaimChanged
             | AuditEventType::McpToolCallUpstreamFailed
             | AuditEventType::McpToolDefinitionDrift => "mcp",
             AuditEventType::ApiKeyRevoked
@@ -4247,6 +4303,9 @@ pub enum Message {
         require_seal: bool,
         /// Visit-start unix seconds; proxy YYYY/MM recording dir (not `now()`).
         recording_open_unix: u64,
+        /// Vauban username of `user_id`. Sent upstream with the user and
+        /// visit UUIDs when `forward_identity_headers` is set.
+        user_name: String,
     },
     McpSessionOpened {
         request_id: u64,
@@ -4309,6 +4368,9 @@ pub enum Message {
         plan_story_json: String,
         mandate_id: String,
         sealed_digest: String,
+        /// The call's arguments as the approver reads them
+        /// (`mcp_args_view`). Empty for a plan: its steps carry them.
+        arguments_view: String,
     },
     /// Proxy → Web: session entered/left `suspended` (envelope auto-suspend, etc.).
     McpSessionStateNotify {
@@ -5425,7 +5487,6 @@ pub enum Message {
         request_id: u64,
         code: Option<String>,
     },
-
     // ========== Live session monitoring (appended at END) ==========
     /// Ask for a complete picture of an RDP session (Web -> ProxyRdp).
     ///
@@ -5461,6 +5522,96 @@ pub enum Message {
         png_data: Vec<u8>,
         /// true on the last tile of the picture.
         last: bool,
+    },
+
+    // ========== MCP and bound vault verbs (appended at END) ==========
+    /// One part of a `tool_constraints_json` too large for one message
+    /// (Web -> ProxyMcp), sent before the `McpSessionOpen` that names it
+    /// under `__vauban_constraints_parts`. The proxy joins the parts,
+    /// checks their digest, and refuses an open whose parts are missing.
+    /// Appended at END.
+    McpSessionCards {
+        session_id: String,
+        part: u32,
+        parts: u32,
+        chunk: String,
+    },
+    /// Web wrote the catalogue change of a `McpToolDefinitionDrift`
+    /// (Web -> ProxyMcp): the proxy stops resending that report.
+    /// Appended at END.
+    McpToolDefinitionDriftAck {
+        asset_id: String,
+        tool: String,
+        live_fp: String,
+        /// The approval the report was about: visits of one server may hold
+        /// several.
+        approved_fp: String,
+    },
+    /// The proxy could not compare a server's tools after its retries
+    /// (ProxyMcp -> Web): every tool of the asset is refused until a
+    /// comparison succeeds. Web audits it and mails the approvers.
+    /// Appended at END.
+    McpServerUnverifiable {
+        session_id: String,
+        asset_id: String,
+        detail: String,
+    },
+    /// The asset's identity signing key for one visit (Web -> Proxy-MCP),
+    /// sent before its `McpSessionOpen` when the asset forwards identity:
+    /// the composite seed as vault ciphertext only, labelled for the asset
+    /// ([`crate::mcp_secret`]), never in clear. The proxy decrypts it and signs `X-Vauban-Identity`
+    /// on every upstream request. Appended at END.
+    McpSessionSigningKey {
+        session_id: String,
+        key_blob: Vec<u8>,
+        /// The public key the asset page shows (base64url). The proxy
+        /// refuses the open when it is not the one of the seed.
+        public_key: String,
+    },
+    /// Retired (index 152): sealed an MCP secret for its asset in a key
+    /// domain of its own. Nobody sends it and every service ignores it; the
+    /// variant stays so that the ones after it keep their index (ADR 004).
+    RetiredVaultEncryptBound,
+    /// Retired (index 153): opened what index 152 sealed. Same rule.
+    RetiredVaultDecryptBound,
+    /// The digests of a recording its proxy just sealed (ProxyMcp -> Web).
+    /// Web keeps them away from the recording's folder and compares the
+    /// files with them whenever they are read. Appended at END.
+    McpRecordingSealed {
+        session_id: String,
+        /// BLAKE3 (hex) of `session.mcp.jsonl`.
+        journal_blake3: String,
+        /// BLAKE3 (hex) of `session.cast`.
+        replay_blake3: String,
+    },
+    /// What became of a tool call waiting for a human (Proxy-MCP -> Web):
+    /// the answer to an `McpHitlDecision` (its `request_id`), or a request
+    /// closed without one (`request_id` 0: it expired, its visit ended).
+    /// Web tells the supervisor, the requester and the audit what is said
+    /// here, never the button pressed. Appended at END.
+    McpHitlOutcome {
+        request_id: u64,
+        session_id: String,
+        pending_id: String,
+        /// `approved` | `denied` | `not_applied` | `closed`
+        /// (`shared::mcp_hitl_outcome`).
+        outcome: String,
+        /// Why, when it is not what was asked; empty otherwise.
+        reason: String,
+        /// The call still waits for a decision.
+        still_pending: bool,
+    },
+    /// Who a discovery is made for (Web -> Proxy-MCP), sent before its
+    /// `McpDiscover` when the asset forwards identity: the administrator's
+    /// name, the asset's signing key as vault ciphertext and the public key
+    /// its page shows. The proxy signs
+    /// the discovery's requests as it signs a visit's. Appended at END.
+    McpDiscoverIdentity {
+        /// The `session_id` of the discovery.
+        session_id: String,
+        user_name: String,
+        key_blob: Vec<u8>,
+        public_key: String,
     },
 }
 
@@ -5521,6 +5672,7 @@ impl Message {
             | Message::McpSessionSuspend { request_id, .. }
             | Message::McpSessionResume { request_id, .. }
             | Message::McpHitlDecision { request_id, .. }
+            | Message::McpHitlOutcome { request_id, .. }
             | Message::IacsTunnelSnapshotRequest { request_id, .. }
             | Message::IacsTunnelSnapshotResponse { request_id, .. }
             | Message::RecordingFileUnlinkRequest { request_id, .. }
@@ -5918,7 +6070,7 @@ mod tests {
         // and ALL together when appending a variant (never reorder existing
         // ones -- bincode encodes the index).
         assert_eq!(AuditEventType::ALL.len(), AuditEventType::COUNT);
-        assert_eq!(AuditEventType::COUNT, 93);
+        assert_eq!(AuditEventType::COUNT, 94);
     }
 
     #[test]
@@ -6714,6 +6866,8 @@ mod tests {
                 tool: "echo".into(),
                 arguments_json: "{}".into(),
                 now_unix: 2.0,
+                mandate_id: "m".into(),
+                run_id: "r".into(),
             },
             AccessRequest::CommitMcpMandateStep {
                 session_id: "s".into(),
@@ -6801,6 +6955,8 @@ mod tests {
             tool: "echo".into(),
             arguments_json: "{}".into(),
             now_unix: 1.0,
+            mandate_id: "m".into(),
+            run_id: "r".into(),
         };
         let commit = AccessRequest::CommitMcpMandateStep {
             session_id: "s".into(),
@@ -6859,6 +7015,7 @@ mod tests {
             recording_open_unix: 1_700_000_000,
             transport: "direct".into(),
             require_seal: true,
+            user_name: "alice".into(),
         };
         assert_eq!(open.request_id(), Some(9));
         let decoded: Message = deserialize(&serialize(&open));
@@ -6895,6 +7052,7 @@ mod tests {
             plan_story_json: "{}".into(),
             mandate_id: "m1".into(),
             sealed_digest: "dd".into(),
+            arguments_view: "{}".into(),
         };
         let decoded: Message = deserialize(&serialize(&pending));
         assert!(matches!(decoded, Message::McpHitlPendingNotify { .. }));
@@ -7691,6 +7849,17 @@ mod tests {
         assert_eq!(serialize(&AuditEventType::DbMandateIssued), vec![84]);
         assert_eq!(serialize(&AuditEventType::DbMandateRevoked), vec![85]);
         assert_eq!(AuditEventType::ALL[85], AuditEventType::DbMandateRevoked);
+        // The MCP contestation event came after the releases that added
+        // these, the live monitoring events and those of the asset API, so
+        // it follows them all.
+        assert_eq!(
+            serialize(&AuditEventType::McpContestationClaimChanged),
+            vec![93]
+        );
+        assert_eq!(
+            AuditEventType::ALL.last(),
+            Some(&AuditEventType::McpContestationClaimChanged)
+        );
         assert_eq!(AuditEventType::DbMandateIssued.category(), "session");
         assert_eq!(AuditEventType::DbMandateRevoked.category(), "session");
     }
@@ -7812,6 +7981,24 @@ mod tests {
                 base + 1 + u8::try_from(offset).expect("small")
             );
         }
+        // The Mission Seal settle verb follows the SQL verbs of 0.9.65,
+        // the last of them being the probe.
+        let probe = AccessRequest::IssueDbProbe {
+            user_uuid: "u".into(),
+            asset_uuid: "a".into(),
+        };
+        let settle = AccessRequest::SettleMcpMandateStep {
+            session_id: "s".into(),
+            call_digest: "d".into(),
+            outcome: "not_sent".into(),
+            result_json: String::new(),
+            mandate_id: "m".into(),
+            run_id: "r".into(),
+        };
+        assert_eq!(
+            bincode_variant_index(&serialize(&settle)),
+            bincode_variant_index(&serialize(&probe)) + 1
+        );
 
         let pruned = AccessResponse::McpRuleToolsPruned { rules_changed: 0 };
         let base = bincode_variant_index(&serialize(&pruned));
@@ -10341,9 +10528,11 @@ mod tests {
                     mcp_drift_iam: "suspend_group".to_string(),
                 },
                 actor_uuid: None,
+                held: None,
             },
             AccessRequest::DeleteAccessRule {
                 uuid: "u".to_string(),
+                announced: None,
             },
             AccessRequest::CreateVaubanGroup {
                 name: "g".to_string(),
@@ -10361,6 +10550,7 @@ mod tests {
             },
             AccessRequest::DeleteVaubanGroup {
                 uuid: "u".to_string(),
+                announced: Vec::new(),
             },
             AccessRequest::AddGroupMember {
                 group_id: 1,
@@ -10404,6 +10594,7 @@ mod tests {
             },
             AccessRequest::DeleteAssetGroup {
                 uuid: "u".to_string(),
+                announced: Vec::new(),
             },
             AccessRequest::ListUserGroupOptions { page: p },
             AccessRequest::ListAssetGroupOptions {
@@ -10607,12 +10798,16 @@ mod tests {
                     uuid: "u".into(),
                     data: dummy_data,
                     actor_uuid: None,
+                    held: None,
                 },
             ),
             (
                 "DeleteAccessRule",
                 6,
-                AccessRequest::DeleteAccessRule { uuid: "u".into() },
+                AccessRequest::DeleteAccessRule {
+                    uuid: "u".into(),
+                    announced: None,
+                },
             ),
             (
                 "CreateVaubanGroup",
@@ -10649,7 +10844,10 @@ mod tests {
             (
                 "DeleteVaubanGroup",
                 12,
-                AccessRequest::DeleteVaubanGroup { uuid: "u".into() },
+                AccessRequest::DeleteVaubanGroup {
+                    uuid: "u".into(),
+                    announced: Vec::new(),
+                },
             ),
             (
                 "AddGroupMember",
@@ -10724,7 +10922,10 @@ mod tests {
             (
                 "DeleteAssetGroup",
                 21,
-                AccessRequest::DeleteAssetGroup { uuid: "u".into() },
+                AccessRequest::DeleteAssetGroup {
+                    uuid: "u".into(),
+                    announced: Vec::new(),
+                },
             ),
             (
                 "ListUserGroupOptions",

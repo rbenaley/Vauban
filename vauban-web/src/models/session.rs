@@ -458,6 +458,13 @@ pub struct ProxySession {
     /// Mandate an `sftp` session was opened with. `None` for every other
     /// session type (CHECK `proxy_sessions_sftp_mandate_chk`).
     pub sftp_mandate_id: Option<i32>,
+    /// The user who made the decision that ended the visit (`decision_id`);
+    /// `None` when no human made it, or before this column existed.
+    pub decision_by_id: Option<i32>,
+    /// The user whose group member removal took this visit's source away
+    /// (stamped before the removal); excluded from reviewing a
+    /// contestation of its cut like `decision_by_id`.
+    pub decision_removal_by_id: Option<i32>,
     /// Mandate a SQL connection was opened with. `None` for every other
     /// session type and for an access request waiting for approval
     /// (CHECK `proxy_sessions_db_links_type_chk`).
@@ -599,6 +606,8 @@ mod tests {
             decision_source_group_id: None,
             decision_source_group_ids: None,
             sftp_mandate_id: None,
+            decision_by_id: None,
+            decision_removal_by_id: None,
             db_mandate_id: None,
             db_transport_id: None,
         }

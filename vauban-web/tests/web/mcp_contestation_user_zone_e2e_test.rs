@@ -563,3 +563,95 @@ async fn contestation_mails_reviewers_on_open_and_the_subject_on_resolve() {
 
     test_db::cleanup(&mut conn).await;
 }
+
+/// A contestation whose reviewers' mail cannot be queued (a reviewer's
+/// name would inject a mail header) is still opened: the failure is
+/// logged as an error, never shown to the subject as a refusal.
+#[tokio::test]
+#[serial]
+async fn a_contestation_whose_reviewer_mail_fails_is_still_opened() {
+    use vauban_web::schema::{access_contestations, email_outbox, users};
+    let app = TestApp::spawn().await;
+    let mut conn = app.get_conn().await;
+    let subject = create_test_user(&mut conn, &app.auth_service, &unique_name("uz_mailf")).await;
+    let reviewer =
+        create_admin_user(&mut conn, &app.auth_service, &unique_name("uz_mailf_rev")).await;
+    let (session_uuid, _) = seed_terminated_mcp(&mut conn, subject.user.id, reviewer.user.id).await;
+    diesel::update(users::table.filter(users::id.eq(reviewer.user.id)))
+        .set(users::username.eq("test_bad\r\nBcc: x"))
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    let mut state = app.app_state.clone();
+    state.mailer = vauban_web::services::mailer::Mailer::new(
+        std::sync::Arc::new(tokio::sync::Notify::new()),
+        true,
+        5,
+    );
+    let server = axum_test::TestServer::new(crate::common::build_test_router(state)).unwrap();
+
+    let csrf = app.generate_csrf_token();
+    let opened = server
+        .post(&format!("/sessions/{session_uuid}/contest"))
+        .add_header(COOKIE, auth_csrf_cookie(&subject.token, &csrf))
+        .form(&[
+            ("csrf_token", csrf.as_str()),
+            (
+                "open_reason",
+                "The drift was a false positive on a documented tool",
+            ),
+        ])
+        .await;
+    assert!(matches!(opened.status_code().as_u16(), 302 | 303));
+    let flash = crate::common::flash_of(&opened);
+    assert!(flash.contains("Contestation opened"), "{flash}");
+    let rows: i64 = access_contestations::table
+        .filter(access_contestations::session_uuid.eq(session_uuid))
+        .count()
+        .get_result(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(rows, 1, "opened");
+    let mailed: i64 = email_outbox::table
+        .filter(email_outbox::event_kind.eq("mcp.contestation_opened"))
+        .filter(email_outbox::recipient.eq(&reviewer.user.email))
+        .count()
+        .get_result(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(mailed, 0, "the bad recipient is not queued");
+    test_db::cleanup(&mut conn).await;
+}
+
+/// SECURITY: contesting the session of somebody else and contesting none get
+/// the same answer: this page does not tell which identifiers exist.
+#[tokio::test]
+#[serial]
+async fn attack_a_contestation_does_not_tell_whose_session_exists() {
+    let app = TestApp::spawn().await;
+    let mut conn = app.get_conn().await;
+    let subject = create_test_user(&mut conn, &app.auth_service, &unique_name("uz_or_s")).await;
+    let prober = create_test_user(&mut conn, &app.auth_service, &unique_name("uz_or_p")).await;
+    let reviewer = create_admin_user(&mut conn, &app.auth_service, &unique_name("uz_or_r")).await;
+    let (theirs, _) = seed_terminated_mcp(&mut conn, subject.user.id, reviewer.user.id).await;
+    let mut answers = Vec::new();
+    for session in [theirs, Uuid::new_v4()] {
+        let csrf = app.generate_csrf_token();
+        let resp = app
+            .server
+            .post(&format!("/sessions/{session}/contest"))
+            .add_header(AUTHORIZATION, app.auth_header(&prober.token))
+            .add_header(COOKIE, auth_csrf_cookie(&prober.token, &csrf))
+            .form(&[
+                ("csrf_token", csrf.as_str()),
+                ("open_reason", "I would like to know whether it exists"),
+            ])
+            .await;
+        let to = resp.headers().get(LOCATION).cloned();
+        let said = crate::common::flash_of(&resp);
+        answers.push((resp.status_code(), to, said, resp.text()));
+    }
+    assert!(answers[0].2.contains("Session not found"), "{answers:?}");
+    assert_eq!(answers[0], answers[1]);
+    crate::common::test_db::cleanup(&mut conn).await;
+}

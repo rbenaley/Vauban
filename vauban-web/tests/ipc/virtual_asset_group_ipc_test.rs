@@ -163,7 +163,10 @@ async fn c3_asset_group_info_kind_field_correct() {
         .expect("get virtual");
     assert_eq!(v_info.kind, ASSET_GROUP_KIND_ALL);
 
-    client.delete_asset_group(&static_grp.uuid).await.ok();
+    client
+        .delete_asset_group(&static_grp.uuid, Vec::new())
+        .await
+        .ok();
 }
 
 // =====================================================================
@@ -232,8 +235,8 @@ async fn c4_create_access_rule_on_virtual_group() {
         .expect("query group");
     assert_eq!(virtual_uuid.to_string(), ALL_ASSETS_GROUP_UUID);
 
-    client.delete_access_rule(&rule.uuid).await.ok();
-    client.delete_vauban_group(&ug.uuid).await.ok();
+    client.delete_access_rule(&rule.uuid, None).await.ok();
+    client.delete_vauban_group(&ug.uuid, Vec::new()).await.ok();
 }
 
 // =====================================================================
@@ -283,7 +286,9 @@ async fn c6_delete_virtual_asset_group_is_refused() {
     let app = TestApp::spawn().await;
     let client = app.access_ipc_client().await;
 
-    let res = client.delete_asset_group(ALL_ASSETS_GROUP_UUID).await;
+    let res = client
+        .delete_asset_group(ALL_ASSETS_GROUP_UUID, Vec::new())
+        .await;
     assert!(res.is_err(), "deleting the virtual group MUST fail; got Ok");
 
     // Singleton survives.

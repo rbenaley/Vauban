@@ -103,8 +103,9 @@ fn build_pool() -> TestPool {
         .parent()
         .expect("workspace root")
         .join("config");
-    let config = Config::load_with_environment(config_dir, Environment::Testing)
+    let mut config = Config::load_with_environment(config_dir, Environment::Testing)
         .expect("load testing config");
+    crate::common::use_given_database(&mut config);
     let manager =
         AsyncDieselConnectionManager::<AsyncPgConnection>::new(config.database.url.expose_secret());
     Pool::builder(manager)
@@ -200,6 +201,7 @@ async fn cleanup(pool: &TestPool, group_uuid: &str, user_ids: &[i32]) {
         pool,
         AccessRequest::DeleteVaubanGroup {
             uuid: group_uuid.to_string(),
+            announced: Vec::new(),
         },
     )
     .await;
@@ -300,6 +302,7 @@ async fn run_scenario(ops: Vec<Op>) {
         &pool,
         AccessRequest::DeleteVaubanGroup {
             uuid: group.uuid.clone(),
+            announced: Vec::new(),
         },
     )
     .await;

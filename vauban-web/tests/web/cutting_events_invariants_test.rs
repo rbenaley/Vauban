@@ -11,21 +11,29 @@
 use std::path::{Path, PathBuf};
 
 /// Shared seams that end or tighten live sessions in DB **and** proxy.
-const SEAMS: [&str; 9] = [
+const SEAMS: [&str; 12] = [
     "terminate_live_session",
     "api::sessions::terminate_session(",
     "terminate_open_sessions_on_asset",
     "end_visits_on_reconfigured_asset",
+    "end_visits_on_asset",
     "notify_policy_changed",
     "revoke_sessions_for_rule_change",
+    "revoke_sessions_for_tool_disapproval",
     "deactivate_user(",
     "after_api_key_invalidated(",
     "cascade_terminate_grant_sessions(",
+    "revoke_visits_of_grant(",
 ];
 
 /// The single list of events that take access away: (source file under
 /// `src/`, function, what it removes).
 const CUTTING_EVENTS: &[(&str, &str, &str)] = &[
+    (
+        "handlers/web/mcp_discover.rs",
+        "disapprove_mcp_tool_web",
+        "disapproving an MCP tool (its visits end)",
+    ),
     (
         "handlers/web/users.rs",
         "update_user_web",
@@ -294,6 +302,7 @@ fn asset_delete_ends_every_open_session_on_every_protocol() {
     let delete = fn_body(prod(&assets), "delete_asset_web").expect("delete_asset_web");
     assert!(
         delete.contains("session_termination::terminate_open_sessions_on_asset")
+            && delete.contains("rule_revoke::end_visits_on_asset")
             && delete.contains("REASON_ASSET_DELETED"),
         "asset delete must end its open sessions through the shared seam"
     );
@@ -325,8 +334,29 @@ fn lost_terminates_are_resent_by_the_safety_net() {
         "REASON_ASSET_RECONFIGURED",
         "ACTOR_MCP_RECHECK",
         "session_ttl_clamped",
+        // Every MCP visit ended, whatever ended it.
+        "session_type.eq(SessionType::Mcp)",
     ] {
         assert!(net.contains(verb), "the safety net must use `{verb}`");
+    }
+    // Every closing sentence an administrator's cut stores must be picked
+    // up again: one `*_PREFIX` of access_rule_revoke per kind.
+    let kinds = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../shared/src/access_rule_revoke.rs"),
+    )
+    .expect("access_rule_revoke.rs");
+    let prefixes: Vec<&str> = kinds
+        .lines()
+        .filter_map(|l| l.strip_prefix("pub const "))
+        .filter_map(|l| l.split(':').next())
+        .filter(|name| name.ends_with("PREFIX"))
+        .collect();
+    assert!(prefixes.len() >= 2, "{prefixes:?}");
+    for prefix in prefixes {
+        assert!(
+            net.contains(&format!("access_rule_revoke::{prefix}")),
+            "the safety net must resend visits closed with `{prefix}`"
+        );
     }
     let loop_src = read("services/policy_recheck.rs");
     assert!(
@@ -350,9 +380,15 @@ fn a_cut_visit_takes_its_hitl_calls_with_it() {
     let client = read("ipc/proxy_mcp.rs");
     let terminate = fn_body(prod(&client), "terminate_session").expect("terminate_session");
     let drop_at = terminate
-        .find("e.session_id != session_id")
+        .find("self.hitl.forget_visit(session_id)")
         .expect("terminating a visit must drop its HITL pendings from the web queue");
-    let send_at = terminate.find("send_fire_and_forget").expect("IPC send");
+    let queue = read("ipc/mcp_hitl_queue.rs");
+    let forget = fn_body(prod(&queue), "forget_visit").expect("forget_visit");
+    assert!(
+        forget.contains("e.session_id != session_id") && forget.contains("sid != session_id"),
+        "the visit's open and claimed calls both leave the queue"
+    );
+    let send_at = terminate.find("self.send(Rank::").expect("IPC send");
     assert!(
         drop_at < send_at,
         "drop the pendings before the IPC send, so a lost send cannot leave them approvable"
@@ -397,6 +433,11 @@ fn mcp_rule_writes_revoke_covered_visits_and_leave_other_rules_on_recheck() {
     }
 
     let web = read("handlers/web/access_rules.rs");
+    let delete = fn_body(prod(&web), "delete_access_rule_web").expect("delete");
+    assert!(
+        delete.contains("change.end_covered(") && delete.contains("change.failed_rule("),
+        "an MCP rule deleted here ends its visits too"
+    );
     for func in [
         "create_access_rule_web",
         "update_access_rule_web",
@@ -430,7 +471,24 @@ fn mcp_rule_writes_revoke_covered_visits_and_leave_other_rules_on_recheck() {
 
     let seam = read("services/rule_revoke.rs");
     let body = fn_body(prod(&seam), "revoke_sessions_for_rule_change").expect("seam");
-    assert!(body.contains("terminate_live_session(") && body.contains("wire_reason"));
+    assert!(body.contains("cut_listed(") && body.contains("wire_reason"));
+    let grant = fn_body(prod(&seam), "revoke_visits_of_grant").expect("grant");
+    assert!(grant.contains("cut_listed("));
+    let (_, listed) = prod(&seam).split_once("async fn cut_listed<").unwrap();
+    let (listed, _) = listed.split_once("\n}\n").unwrap();
+    assert!(
+        listed.contains("end_all(") && listed.contains("end_visits("),
+        "now, or once listed"
+    );
+    let visits = fn_body(prod(&seam), "end_visits").expect("end_visits");
+    assert!(visits.contains("end_all("));
+    let all = fn_body(prod(&seam), "end_all").expect("end_all");
+    assert!(
+        all.contains("end_each(") && all.contains("until_it_is("),
+        "asked again for as long as it takes: nothing else looks for these visits"
+    );
+    let each = fn_body(prod(&seam), "end_each").expect("end_each");
+    assert!(each.contains("terminate_live_session("));
     let select = fn_body(prod(&seam), "covered_ticket_ids").expect("select");
     assert!(
         select.contains("ticket.mcp"),
@@ -441,7 +499,32 @@ fn mcp_rule_writes_revoke_covered_visits_and_leave_other_rules_on_recheck() {
             prod(&read("services/session_termination.rs")),
             "resend_lost_terminates"
         )
-        .is_some_and(|b| b.contains("Session closed because the access rule %")),
+        .is_some_and(|b| b.contains("access_rule_revoke::SENTENCE_PREFIX")),
         "a lost MCP rule-change IPC is resent"
     );
+}
+
+/// Both background loops leave the decisions of their cuts to another task:
+/// a slow audit never holds the pass after.
+#[test]
+fn background_passes_never_wait_for_the_audit() {
+    for (file, func) in [
+        ("services/mcp_recheck.rs", "spawn_recheck"),
+        ("services/policy_recheck.rs", "spawn_policy_recheck"),
+    ] {
+        let src = read(file);
+        let body = fn_body(prod(&src), func).unwrap_or_else(|| panic!("{func} missing"));
+        assert!(body.contains("cut_then_decide_apart(&state, "), "{func}");
+        assert!(!body.contains("decide_undecided_cuts("), "{func}");
+    }
+}
+
+/// Once the visit is open the Connect page waits for nothing: a browser that
+/// leaves meanwhile would leave a visit whose ticket nobody has.
+#[test]
+fn the_connect_page_waits_for_nothing_after_the_open() {
+    let src = read("handlers/web/mcp.rs");
+    let body = fn_body(prod(&src), "connect_mcp").expect("connect_mcp");
+    let (_, after) = body.split_once("match open_on_proxy(").expect("the open");
+    assert_eq!(after.matches(".await").count(), 1, "the open itself");
 }

@@ -62,6 +62,18 @@ pub struct RecordingFileResult {
     pub file: Option<std::fs::File>,
 }
 
+impl RecordingFileResult {
+    /// The file, `None` when there is no such file. `Err`: it could not be
+    /// opened or handed over, which says nothing of whether it is there.
+    pub fn file_if_any(self) -> Result<Option<std::fs::File>, String> {
+        match (self.success, self.file, self.error) {
+            (true, Some(file), _) => Ok(Some(file)),
+            (_, _, Some(e)) if e == shared::recording_open::FILE_NOT_FOUND => Ok(None),
+            (_, _, e) => Err(e.unwrap_or_else(|| "refused without a reason".to_string())),
+        }
+    }
+}
+
 /// Result of a recording delete request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RecordingDeleteResult {
@@ -930,5 +942,40 @@ mod tests {
             .await
             .expect_err("send fail");
         assert_eq!(client.pending_counts_for_test(), (0, 0, 0));
+    }
+}
+
+#[cfg(test)]
+mod file_if_any_tests {
+    use super::RecordingFileResult;
+
+    /// Only the supervisor's own code means "no such file".
+    #[test]
+    fn attack_a_refusal_is_not_an_absence() {
+        let of = |success, error: Option<&str>, file| {
+            RecordingFileResult {
+                success,
+                error: error.map(str::to_string),
+                file,
+            }
+            .file_if_any()
+            .map(|f| f.is_some())
+        };
+        let file = || std::fs::File::open("/dev/null").ok();
+        assert_eq!(of(true, None, file()), Ok(true));
+        assert_eq!(
+            of(false, Some(shared::recording_open::FILE_NOT_FOUND), None),
+            Ok(false)
+        );
+        for e in [
+            "open: Too many open files",
+            "recv_fd failed",
+            "invalid path: x",
+        ] {
+            assert_eq!(of(false, Some(e), None), Err(e.to_string()));
+        }
+        assert!(of(false, None, None).is_err());
+        assert!(of(true, None, None).is_err());
+        assert!(of(false, None, file()).is_err(), "a refusal gives no file");
     }
 }

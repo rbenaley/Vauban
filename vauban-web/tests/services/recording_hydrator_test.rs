@@ -339,6 +339,8 @@ async fn test_hydrator_integrity_bundle_constructible() {
         height: 24,
         segment_count: None,
         codec: None,
+        incomplete: false,
+        replay_blake3: None,
     };
 }
 
@@ -794,6 +796,7 @@ async fn test_bootstrap_exits_immediately_on_empty_backlog() {
         "recordings".to_string(),
         Duration::from_secs(300),
         app.app_state.broadcast.clone(),
+        None,
     );
     let r = tokio::time::timeout(Duration::from_secs(5), join).await;
     assert!(r.is_ok(), "bootstrap must exit in <5s on an empty backlog");
@@ -1120,4 +1123,126 @@ async fn test_hydrate_session_id_signature_compiles() {
     {
     }
     _assert(|h, id| Box::pin(async move { h.hydrate_session_id(id).await }));
+}
+
+/// Audit: an MCP recording whose own seal says it is not whole was kept
+/// like any other. The flag the page reads is set, never cleared, and a
+/// whole recording of any protocol leaves it as it was.
+#[tokio::test]
+async fn an_incomplete_mcp_seal_marks_its_visit() {
+    use vauban_web::schema::proxy_sessions::dsl;
+    use vauban_web::services::recording_hydrator::DieselHydratorDb;
+    use vauban_web_evidence::hydrator::HydratorDb;
+
+    let app = TestApp::spawn().await;
+    let mut conn = app.get_conn().await;
+    let user = create_simple_admin_user(&mut conn, &unique_name("hyd_lossy")).await;
+    let asset = create_simple_ssh_asset(&mut conn, &unique_name("hyd-lossy"), user).await;
+    let seal = |partial: bool| {
+        format!(
+            r#"{{"format":"mcp-jsonl-v1","blake3_hex":"{}","total_bytes":1,"total_events":1,"duration_ms":1,"partial":{partial}}}"#,
+            "a".repeat(64)
+        )
+    };
+    for (already, partial, kept) in [
+        (false, false, false),
+        (false, true, true),
+        (true, false, true),
+    ] {
+        let id = create_recorded_session_with_type(&mut conn, user, asset, "mcp").await;
+        diesel::update(dsl::proxy_sessions.find(id))
+            .set(dsl::recording_lossy.eq(already))
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        let bundle = parse_meta(SessionType::Mcp, &seal(partial)).unwrap();
+        DieselHydratorDb::new(app.app_state.db_pool.clone())
+            .persist_bundle(id, &bundle)
+            .await
+            .unwrap();
+        let lossy: bool = dsl::proxy_sessions
+            .find(id)
+            .select(dsl::recording_lossy)
+            .first(&mut conn)
+            .await
+            .unwrap();
+        assert_eq!(lossy, kept, "{already} {partial}");
+    }
+    // The database is away: the write is refused, whatever the protocol.
+    let dead = crate::web::mcp_failure_paths_e2e_test::dead_pool(app).db_pool;
+    let mut bundle = parse_meta(SessionType::Mcp, &seal(false)).unwrap();
+    for format in [bundle.format.clone(), "asciicast-v2".into()] {
+        bundle.format = format;
+        let refused = DieselHydratorDb::new(dead.clone())
+            .persist_bundle(1, &bundle)
+            .await;
+        assert!(refused.unwrap_err().starts_with("pool: "));
+    }
+}
+
+/// A recording with no MCP seal keeps the digest its folder says.
+#[tokio::test]
+async fn a_recording_that_is_not_mcp_keeps_the_digest_of_its_folder() {
+    use vauban_web::schema::proxy_sessions::dsl;
+    use vauban_web::services::recording_hydrator::DieselHydratorDb;
+    use vauban_web_evidence::hydrator::HydratorDb;
+
+    let app = TestApp::spawn().await;
+    let mut conn = app.get_conn().await;
+    let user = create_simple_admin_user(&mut conn, &unique_name("hyd_ssh")).await;
+    let asset = create_simple_ssh_asset(&mut conn, &unique_name("hyd-ssh"), user).await;
+    let id = create_recorded_session_with_type(&mut conn, user, asset, "ssh").await;
+    let digest = "b".repeat(64);
+    let meta = format!(
+        r#"{{"format":"mcp-jsonl-v1","blake3_hex":"{digest}","total_bytes":1,"total_events":1,"duration_ms":1}}"#
+    );
+    let mut bundle = parse_meta(SessionType::Mcp, &meta).unwrap();
+    bundle.format = "asciicast-v2".into();
+    DieselHydratorDb::new(app.app_state.db_pool.clone())
+        .persist_bundle(id, &bundle)
+        .await
+        .unwrap();
+    let kept: Option<String> = dsl::proxy_sessions
+        .find(id)
+        .select(dsl::recording_blake3)
+        .first(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(kept, Some(digest));
+}
+
+/// Audit: a recording is marked unreadable only once its seal was read: with
+/// the database away, or the reading cut, it stays to do.
+#[tokio::test]
+#[serial_test::serial]
+async fn an_mcp_recording_whose_seal_cannot_be_read_is_not_marked_corrupt() {
+    use crate::common::RowHold;
+    use vauban_web::schema::proxy_sessions::dsl;
+    use vauban_web::services::recording_hydrator::DieselHydratorDb;
+    use vauban_web_evidence::hydrator::HydratorDb;
+
+    let app = TestApp::spawn().await;
+    let mut conn = app.get_conn().await;
+    let user = create_simple_admin_user(&mut conn, &unique_name("hyd_unread")).await;
+    let asset = create_simple_ssh_asset(&mut conn, &unique_name("hyd-unread"), user).await;
+    let id = create_recorded_session_with_type(&mut conn, user, asset, "mcp").await;
+    let dead = crate::web::mcp_failure_paths_e2e_test::dead_pool(app).db_pool;
+    let refused = DieselHydratorDb::new(dead).mark_finalized_corrupt(id).await;
+    assert!(refused.unwrap_err().starts_with("pool: "));
+
+    let mut hold = RowHold::lock_table(app, "mcp_recording_seals").await;
+    let live = DieselHydratorDb::new(app.app_state.db_pool.clone());
+    let (refused, ()) = tokio::join!(
+        live.mark_finalized_corrupt(id),
+        hold.cancel_waiter("SELECT \"mcp_recording_seals\"")
+    );
+    hold.commit().await;
+    assert!(refused.unwrap_err().starts_with("read seal: "));
+    let done: Option<chrono::DateTime<chrono::Utc>> = dsl::proxy_sessions
+        .find(id)
+        .select(dsl::recording_finalized_at)
+        .first(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(done, None);
 }

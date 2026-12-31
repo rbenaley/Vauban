@@ -396,8 +396,8 @@ async fn mcp_audit_fixes_restore_falls_back_to_singular_stamp() {
     )
     .await
     .expect("singular stamp fallback");
-    assert_eq!(restored.len(), 1);
-    assert_eq!(restored[0].0, ug_id);
+    assert_eq!(restored.groups.len(), 1);
+    assert_eq!(restored.groups[0].id, ug_id);
 
     test_db::cleanup(&mut conn).await;
 }

@@ -15,6 +15,7 @@ pub mod db_assets_test;
 pub mod provision_connection_test;
 pub mod provision_credentials_test;
 pub mod provision_key_test;
+pub mod provision_mcp_test;
 pub mod provision_scope_battle_test;
 pub mod provision_scope_test;
 pub mod provisioning_prereq_test;

@@ -10,6 +10,7 @@ use tracing::{debug, error, info};
 
 use crate::AppState;
 use crate::db::DbPool;
+use crate::models::session::SessionType;
 use crate::schema::{api_keys, auth_sessions, proxy_sessions};
 
 /// Interval for cleanup tasks (30 seconds).
@@ -63,8 +64,8 @@ pub async fn start_cleanup_tasks(state: AppState, idle_timeout_secs: u64) {
 
 /// One pass of all cleanup operations. Runs on every tick of the
 /// shared periodic scheduler. Any per-operation error is logged but
-/// never aborts the loop.
-async fn run_cleanup_pass(state: &AppState, idle_timeout_secs: u64) {
+/// never aborts the loop. Public so the integration tests run a real pass.
+pub async fn run_cleanup_pass(state: &AppState, idle_timeout_secs: u64) {
     let db_pool = &state.db_pool;
     // SFTP mandates whose opening window ended since the previous
     // tick: their lists reload and show "Window closed". One tick of
@@ -147,6 +148,14 @@ async fn run_cleanup_pass(state: &AppState, idle_timeout_secs: u64) {
             }
         }
         Err(e) => error!(error = %e, "Failed to expire stale approved sessions"),
+    }
+
+    // Contestation claims left without a decision go back to the queue
+    // (each release audited), so an absent reviewer never holds one.
+    match crate::handlers::web::release_expired_contestation_claims(state, Utc::now()).await {
+        Ok(0) => {}
+        Ok(n) => info!(released = n, "Released expired contestation claims"),
+        Err(e) => error!(error = %e, "Failed to release expired contestation claims"),
     }
 
     // Expire sessions stuck in "connecting" for too long.
@@ -276,6 +285,9 @@ async fn cleanup_expired_or_idle_sessions(
 /// Deletes keys that are either:
 /// - Expired (expires_at < now)
 /// - Marked as inactive (is_active = false)
+///
+/// A key that opened an MCP visit still open is kept until that visit ends:
+/// the check that ends it reads there whether the key expired or was revoked.
 async fn cleanup_expired_api_keys(db_pool: &DbPool) -> Result<usize, String> {
     use diesel_async::RunQueryDsl;
 
@@ -284,11 +296,17 @@ async fn cleanup_expired_api_keys(db_pool: &DbPool) -> Result<usize, String> {
     // Delete expired API keys (where expires_at is set and in the past)
     // OR inactive API keys
     let deleted = diesel::delete(
-        api_keys::table.filter(
-            api_keys::is_active
-                .eq(false)
-                .or(api_keys::expires_at.lt(Some(Utc::now()))),
-        ),
+        api_keys::table
+            .filter(
+                api_keys::is_active
+                    .eq(false)
+                    .or(api_keys::expires_at.lt(Some(Utc::now()))),
+            )
+            .filter(diesel::dsl::sql::<diesel::sql_types::Bool>(
+                "NOT EXISTS (SELECT 1 FROM proxy_sessions s WHERE s.session_type = 'mcp' \
+             AND s.status IN ('connecting', 'active', 'suspended', 'approved') \
+             AND s.metadata->>'api_key_id' = api_keys.uuid::text)",
+            )),
     )
     .execute(&mut conn)
     .await
@@ -312,6 +330,9 @@ async fn terminate_expired_proxy_sessions(db_pool: &DbPool) -> Result<Vec<i32>, 
     let terminated_ids: Vec<i32> = diesel::update(
         proxy_sessions::table
             .filter(proxy_sessions::status.eq("active"))
+            // The MCP proxy and the policy recheck end an expired MCP visit:
+            // they give the end its reason and close it on the proxy.
+            .filter(proxy_sessions::session_type.ne(SessionType::Mcp))
             .filter(proxy_sessions::expires_at.le(now)),
     )
     .set((

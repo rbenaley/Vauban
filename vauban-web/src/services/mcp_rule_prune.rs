@@ -25,6 +25,15 @@ pub async fn asset_group_ids_of(
         .await
 }
 
+/// [`asset_group_ids_of`] on a connection of its own, given back before
+/// vauban-access is asked.
+async fn groups_of(state: &AppState, asset_id: i32) -> Result<Vec<i32>, String> {
+    let mut conn = state.db_pool.get().await.map_err(|e| e.to_string())?;
+    asset_group_ids_of(&mut conn, asset_id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
 /// Prune scope for a change on `groups`: those groups plus the virtual
 /// « All assets » group, whose approved set is every live MCP asset.
 pub fn scope_with_virtual(mut groups: Vec<i32>) -> Vec<i32> {
@@ -63,13 +72,8 @@ pub async fn prune_after_change(state: &AppState, groups: Vec<i32>, reason: &'st
 }
 
 /// [`prune_after_change`] for one asset: its current groups.
-pub async fn prune_after_asset_change(
-    state: &AppState,
-    conn: &mut AsyncPgConnection,
-    asset_id: i32,
-    reason: &'static str,
-) {
-    match asset_group_ids_of(conn, asset_id).await {
+pub async fn prune_after_asset_change(state: &AppState, asset_id: i32, reason: &'static str) {
+    match groups_of(state, asset_id).await {
         Ok(groups) => prune_after_change(state, groups, reason).await,
         Err(e) => tracing::error!(
             reason,
@@ -78,6 +82,38 @@ pub async fn prune_after_asset_change(
             "MCP rule tools prune skipped: asset groups lookup failed; leftover names stay inert until the next prune"
         ),
     }
+}
+
+/// Prune the rules of `asset_id`'s groups and say whether it worked.
+///
+/// Approve calls it **before** writing: a name a failed prune left on a
+/// rule for a tool that was not approved would otherwise become a live
+/// grant the moment the tool is approved. If the rules cannot be cleaned,
+/// the approval is not saved.
+pub async fn prune_before_asset_change(state: &AppState, asset_id: i32) -> Result<u32, String> {
+    let groups = groups_of(state, asset_id).await?;
+    let scope = scope_with_virtual(groups);
+    if scope.is_empty() {
+        return Ok(0);
+    }
+    state
+        .access_client
+        .prune_mcp_rule_tools(Some(scope))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// Prune the rules of a group **before** an MCP server joins it.
+///
+/// The server brings its approved tools: a name a failed prune left on a
+/// rule of this group would become a live grant the moment it joins. If the
+/// rules cannot be cleaned, the server is not added.
+pub async fn prune_before_join(state: &AppState, asset_group_id: i32) -> Result<u32, String> {
+    state
+        .access_client
+        .prune_mcp_rule_tools(Some(scope_with_virtual(vec![asset_group_id])))
+        .await
+        .map_err(|e| e.to_string())
 }
 
 #[cfg(test)]

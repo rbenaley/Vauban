@@ -484,9 +484,14 @@ pub(crate) fn validate_email_format(email: &str) -> Result<(), String> {
 }
 
 // Credentials of an asset: one implementation for the forms and the API.
+pub use crate::services::asset_credentials::{
+    MCP_UPSTREAM_SECRET_CONTROL_CHARS, MCP_UPSTREAM_SECRET_NEEDS_VAULT,
+    MCP_UPSTREAM_SECRET_REMOVE_AND_SET,
+};
 pub(crate) use crate::services::asset_credentials::{
-    apply_mcp_tls_spki, build_connection_config, compute_updated_connection_config,
-    normalize_rdp_auth_mode, validate_auth_inputs, validate_required_credentials,
+    apply_mcp_tls_spki, apply_mcp_upstream_secret_removal, build_connection_config,
+    compute_updated_connection_config, form_password, normalize_rdp_auth_mode,
+    validate_auth_inputs, validate_required_credentials,
 };
 
 /// Check whether a value looks like an encrypted ciphertext from vauban-vault.

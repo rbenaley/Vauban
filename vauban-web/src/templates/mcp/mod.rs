@@ -35,6 +35,7 @@ pub struct McpAccessRuleItem {
     pub user_group_name: String,
     pub asset_group_name: String,
     pub is_active: bool,
+    pub require_approval: bool,
     pub tools_summary: String,
     pub mixed: bool,
 }
@@ -47,24 +48,33 @@ pub struct McpAccessRuleForm {
     pub asset_group_id: String,
     pub valid_from: String,
     pub valid_until: String,
+    pub require_approval: bool,
     pub is_active: bool,
     pub priority: String,
     /// Product default `suspend_group` (see [`Default`]).
     pub mcp_drift_iam: String,
     /// Edited rule (empty on create): the matrix reload keeps its modes.
     pub rule_uuid: String,
+    /// The other protocols the edited rule grants (`rdp, ssh`); empty for a
+    /// rule of MCP alone.
+    pub other_protocols: String,
+    /// The version of the rule the page shows, sent back with the form.
+    pub version: String,
 }
 
 impl Default for McpAccessRuleForm {
     fn default() -> Self {
         Self {
             rule_uuid: String::new(),
+            other_protocols: String::new(),
+            version: String::new(),
             name: String::new(),
             description: String::new(),
             user_group_id: String::new(),
             asset_group_id: String::new(),
             valid_from: String::new(),
             valid_until: String::new(),
+            require_approval: false,
             is_active: false,
             priority: String::new(),
             mcp_drift_iam: shared::mcp_drift_iam::default_mcp_drift_iam(),
@@ -77,6 +87,8 @@ impl Default for McpAccessRuleForm {
 #[template(path = "mcp/access_matrix.html")]
 pub struct McpAccessMatrixTemplate {
     pub sections: Vec<McpMatrixSection>,
+    /// The tools could not be read: the page says so, and shows none.
+    pub tools_unreadable: bool,
 }
 
 #[derive(Template)]
@@ -112,6 +124,8 @@ pub struct McpAccessCreateTemplate {
     pub user_groups: Vec<GroupOption>,
     pub asset_groups: Vec<GroupOption>,
     pub sections: Vec<McpMatrixSection>,
+    /// The tools could not be read: the page says so, and shows none.
+    pub tools_unreadable: bool,
 }
 
 #[derive(Template)]
@@ -132,6 +146,8 @@ pub struct McpAccessEditTemplate {
     pub user_groups: Vec<GroupOption>,
     pub asset_groups: Vec<GroupOption>,
     pub sections: Vec<McpMatrixSection>,
+    /// The tools could not be read: the page says so, and shows none.
+    pub tools_unreadable: bool,
 }
 
 #[derive(Template)]
@@ -156,10 +172,14 @@ pub struct McpAccessDetailTemplate {
     pub priority: i32,
     pub valid_from: Option<String>,
     pub valid_until: Option<String>,
+    /// A visit opens only under an approved access request.
+    pub require_approval: bool,
     pub mixed: bool,
     pub other_protocols_label: String,
     /// Same matrix as the edit form — modes from this access rule only.
     pub sections: Vec<McpMatrixSection>,
+    /// The tools could not be read: the page says so, and shows none.
+    pub tools_unreadable: bool,
     pub mcp_drift_iam: String,
     pub mcp_drift_iam_label: String,
 }

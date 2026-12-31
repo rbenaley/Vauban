@@ -17,8 +17,18 @@
     </div>
 
     <div id="contestation-ws-trigger" class="hidden"
-         hx-get="/sessions/mcp/contestations"
+         hx-get="/sessions/mcp/contestations?page={{ pagination.current_page }}"
          hx-trigger="htmx:wsAfterMessage[detail.message&&detail.message.indexOf('mcp_contestation_')>-1] from:body throttle:500ms"
+         hx-select="#contestation-list-container"
+         hx-target="#contestation-list-container"
+         hx-swap="outerHTML">
+    </div>
+    {# The throttle drops what follows the first event: this one reloads once
+       more after the last. One element cannot carry both (htmx shares the
+       timer between the triggers of an element). #}
+    <div id="contestation-ws-trigger-last" class="hidden"
+         hx-get="/sessions/mcp/contestations?page={{ pagination.current_page }}"
+         hx-trigger="htmx:wsAfterMessage[detail.message&&detail.message.indexOf('mcp_contestation_')>-1] from:body delay:700ms"
          hx-select="#contestation-list-container"
          hx-target="#contestation-list-container"
          hx-swap="outerHTML">
@@ -27,7 +37,7 @@
     <div id="contestation-list-container">
     <div class="bg-white dark:bg-gray-800 shadow rounded-lg overflow-hidden" data-testid="contestation-list">
         <div class="px-4 py-3 sm:px-6 border-b border-gray-200 dark:border-gray-700">
-            <h3 class="text-sm font-semibold text-gray-900 dark:text-white">Recent contestations</h3>
+            <h3 class="text-sm font-semibold text-gray-900 dark:text-white">Waiting for a decision first, then the latest decided</h3>
         </div>
         {% if items.is_empty() %}
         <p class="px-4 py-8 text-sm text-center text-gray-500 dark:text-gray-400">
@@ -69,6 +79,21 @@
             </li>
             {% endfor %}
         </ul>
+        {% endif %}
+        {% if pagination.total_pages > 1 %}
+        <nav aria-label="Pagination" class="flex flex-wrap items-center justify-between gap-2 px-4 py-3 sm:px-6 border-t border-gray-200 dark:border-gray-700">
+            <p class="text-sm text-gray-700 dark:text-gray-300">
+                Showing {{ pagination.start_index }} to {{ pagination.end_index }} of {{ pagination.total_items }}
+            </p>
+            <div class="flex gap-2">
+                {% if pagination.has_previous %}
+                <a href="/sessions/mcp/contestations?page={{ pagination.current_page - 1 }}" class="relative inline-flex items-center rounded-md border border-gray-300 bg-white px-4 py-2 text-sm font-medium text-gray-700 hover:bg-gray-50 dark:bg-gray-700 dark:border-gray-600 dark:text-gray-300">Previous</a>
+                {% endif %}
+                {% if pagination.has_next %}
+                <a href="/sessions/mcp/contestations?page={{ pagination.current_page + 1 }}" class="relative inline-flex items-center rounded-md border border-gray-300 bg-white px-4 py-2 text-sm font-medium text-gray-700 hover:bg-gray-50 dark:bg-gray-700 dark:border-gray-600 dark:text-gray-300">Next</a>
+                {% endif %}
+            </div>
+        </nav>
         {% endif %}
     </div>
     </div>

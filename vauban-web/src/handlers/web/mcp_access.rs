@@ -10,6 +10,7 @@ use crate::handlers::web::access_rules::{
 };
 use crate::handlers::web::{load_mcp_group_catalog, load_mcp_tools_for_asset_group};
 use crate::services::mcp_discover::GroupCatalogTool;
+use crate::services::mcp_rule_audit::RuleChange;
 use crate::templates::assets::access_rule_create::GroupOption;
 use crate::templates::mcp::{
     McpAccessCreateTemplate, McpAccessDetailTemplate, McpAccessEditTemplate, McpAccessListTemplate,
@@ -25,6 +26,8 @@ pub struct McpAccessDeleteForm {
 }
 
 struct McpAccessFormFields {
+    /// The version of the rule the page showed (edit only).
+    version: Option<String>,
     csrf_token: String,
     name: String,
     description: Option<String>,
@@ -32,6 +35,7 @@ struct McpAccessFormFields {
     asset_group_id: i32,
     valid_from: Option<String>,
     valid_until: Option<String>,
+    require_approval: Option<String>,
     is_active: Option<String>,
     priority: Option<String>,
     /// One mode per tool (`mcp_tool_mode[echo]=hitl`). Last value wins.
@@ -65,6 +69,7 @@ fn parse_mcp_tool_mode_key(key: &str) -> Option<&str> {
 
 fn parse_mcp_access_form(bytes: &[u8]) -> McpAccessFormFields {
     let mut f = McpAccessFormFields {
+        version: None,
         csrf_token: String::new(),
         name: String::new(),
         description: None,
@@ -72,6 +77,7 @@ fn parse_mcp_access_form(bytes: &[u8]) -> McpAccessFormFields {
         asset_group_id: 0,
         valid_from: None,
         valid_until: None,
+        require_approval: None,
         is_active: None,
         priority: None,
         mcp_tool_modes: Vec::new(),
@@ -81,12 +87,14 @@ fn parse_mcp_access_form(bytes: &[u8]) -> McpAccessFormFields {
         let v = value.into_owned();
         match key.as_ref() {
             "csrf_token" => f.csrf_token = v,
+            "version" => f.version = Some(v),
             "name" => f.name = v,
             "description" => f.description = Some(v),
             "user_group_id" => f.user_group_id = v.parse().unwrap_or(0),
             "asset_group_id" => f.asset_group_id = v.parse().unwrap_or(0),
             "valid_from" => f.valid_from = Some(v),
             "valid_until" => f.valid_until = Some(v),
+            "require_approval" => f.require_approval = Some(v),
             "is_active" => f.is_active = Some(v),
             "priority" => f.priority = Some(v),
             "mcp_drift_iam" => f.mcp_drift_iam = v,
@@ -194,20 +202,30 @@ fn with_unposted_modes(
     out
 }
 
+/// The tools a rule on this asset group may name. A catalogue that cannot
+/// be read is an error, not an empty one: the rule would be saved without
+/// its tools, and its visits cut.
 async fn approved_names_for_group(
     state: &AppState,
     asset_group_id: i32,
-) -> std::collections::HashSet<String> {
-    let mut conn = match state.db_pool.get().await {
-        Ok(c) => c,
-        Err(_) => return std::collections::HashSet::new(),
+) -> Result<std::collections::HashSet<String>, String> {
+    let read = async {
+        let mut conn = state.db_pool.get().await.map_err(|e| e.to_string())?;
+        load_mcp_tools_for_asset_group(&mut conn, asset_group_id)
+            .await
+            .map_err(|e| e.to_string())
     };
-    load_mcp_tools_for_asset_group(&mut conn, asset_group_id)
-        .await
-        .unwrap_or_default()
-        .into_iter()
-        .map(|t| t.name)
-        .collect()
+    let tools = read.await.map_err(|error| {
+        tracing::error!(error, "approved MCP tools unreadable, rule not saved");
+        "The approved tools could not be read. Nothing was saved, try again.".to_string()
+    })?;
+    Ok(tools.into_iter().map(|t| t.name).collect())
+}
+
+/// `Some` when the refusal is a rule already on these two groups.
+fn pair_taken(msg: &str) -> Option<&'static str> {
+    crate::services::mcp_rule_audit::is_pair_taken(msg)
+        .then_some("A rule for this user group / asset group combination already exists")
 }
 
 /// Derive the three SQL columns from one select per tool.
@@ -360,7 +378,7 @@ fn sections_from_group_catalog(
         let asset_label = t.asset_names.join(" · ");
         let tool = McpMatrixTool {
             name: t.name,
-            description: t.description,
+            description: shared::mcp_args_view::visible(&t.description),
             mode,
             asset_label,
             shared: shared_name,
@@ -397,20 +415,28 @@ fn sections_from_group_catalog(
     sections
 }
 
+/// The matrix of a group, or `None` when its tools cannot be read: the page
+/// then says so, never that there is no tool.
 async fn matrix_sections(
     state: &AppState,
     asset_group_id: i32,
     allowed: Option<&[String]>,
     hitl: Option<&[String]>,
     plan: Option<&[String]>,
-) -> Vec<McpMatrixSection> {
-    let Ok(mut conn) = state.db_pool.get().await else {
-        return Vec::new();
+) -> Option<Vec<McpMatrixSection>> {
+    let read = async {
+        let mut conn = state.db_pool.get().await.map_err(|e| e.to_string())?;
+        load_mcp_group_catalog(&mut conn, asset_group_id)
+            .await
+            .map_err(|e| e.to_string())
     };
-    let catalog = load_mcp_group_catalog(&mut conn, asset_group_id)
-        .await
-        .unwrap_or_default();
-    sections_from_group_catalog(catalog, allowed, hitl, plan)
+    match read.await {
+        Ok(catalog) => Some(sections_from_group_catalog(catalog, allowed, hitl, plan)),
+        Err(error) => {
+            tracing::error!(asset_group_id, error, "MCP tool matrix not read");
+            None
+        }
+    }
 }
 
 /// Counts **modes**, not SQL array lengths. HITL / Require plan names
@@ -451,6 +477,7 @@ fn rule_item(info: &AccessRuleInfo) -> McpAccessRuleItem {
         user_group_name: info.user_group_name.clone(),
         asset_group_name: info.asset_group_name.clone(),
         is_active: info.is_active,
+        require_approval: info.require_approval,
         tools_summary: tools_summary_from_columns(
             info.mcp_allowed_tools.as_deref(),
             info.mcp_hitl_tools.as_deref(),
@@ -483,14 +510,17 @@ pub async fn mcp_access_list(
             "/sessions/mcp",
         );
     }
+    // The review page sends who cannot supervise back here.
+    let back = if perms.sessions_supervise {
+        "/sessions/mcp"
+    } else {
+        "/sessions"
+    };
     let infos = match state.access_client.list_access_rules().await {
         Ok(v) => v,
         Err(e) => {
             tracing::error!(error = %e, "MCP access list failed");
-            return flash_redirect(
-                flash.error("Failed to load MCP access rules"),
-                "/sessions/mcp",
-            );
+            return flash_redirect(flash.error("Failed to load MCP access rules"), back);
         }
     };
     let mut rules: Vec<McpAccessRuleItem> = infos
@@ -524,10 +554,7 @@ pub async fn mcp_access_list(
         Ok(html) => Html(html).into_response(),
         Err(e) => {
             tracing::error!(error = %e, "MCP access list render failed");
-            flash_redirect(
-                flash.error("Failed to render MCP access rules"),
-                "/sessions/mcp",
-            )
+            flash_redirect(flash.error("Failed to render MCP access rules"), back)
         }
     }
 }
@@ -581,7 +608,8 @@ pub async fn mcp_access_create_form(
         },
         user_groups,
         asset_groups,
-        sections,
+        tools_unreadable: sections.is_none(),
+        sections: sections.unwrap_or_default(),
     };
     match template.render() {
         Ok(html) => Html(html).into_response(),
@@ -619,19 +647,32 @@ pub async fn mcp_access_matrix(
         .and_then(|s| s.trim().parse().ok())
         .unwrap_or(0);
     let rule = match q.rule.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        Some(uuid) => load_mcp_rule(&state, uuid).await.ok(),
-        None => None,
+        Some(uuid) => load_mcp_rule(&state, uuid).await.map(Some),
+        None => Ok(None),
     };
-    let sections = matrix_sections(
-        &state,
-        asset_group_id,
-        rule.as_ref().and_then(|r| r.mcp_allowed_tools.as_deref()),
-        rule.as_ref().and_then(|r| r.mcp_hitl_tools.as_deref()),
-        rule.as_ref()
-            .and_then(|r| r.mcp_require_plan_tools.as_deref()),
-    )
-    .await;
-    match (McpAccessMatrixTemplate { sections }).render() {
+    // A rule that cannot be read is not a rule that names no tool.
+    let sections = match rule {
+        Ok(rule) => {
+            let of = |pick: fn(&AccessRuleInfo) -> Option<&[String]>| rule.as_ref().and_then(pick);
+            matrix_sections(
+                &state,
+                asset_group_id,
+                of(|r| r.mcp_allowed_tools.as_deref()),
+                of(|r| r.mcp_hitl_tools.as_deref()),
+                of(|r| r.mcp_require_plan_tools.as_deref()),
+            )
+            .await
+        }
+        Err(e) => {
+            tracing::error!(error = %e, "MCP tool matrix: rule not read");
+            None
+        }
+    };
+    let page = McpAccessMatrixTemplate {
+        tools_unreadable: sections.is_none(),
+        sections: sections.unwrap_or_default(),
+    };
+    match page.render() {
         Ok(html) => Html(html).into_response(),
         Err(e) => {
             tracing::error!(error = %e, "MCP access matrix render failed");
@@ -642,6 +683,38 @@ pub async fn mcp_access_matrix(
                 .into_response()
         }
     }
+}
+
+/// [`parse_datetime`] for a form that must not lose a date: a blank field
+/// is no date, a filled one that cannot be read (an hour the clock change
+/// skips, for example) is an error, never "no end".
+fn read_datetime(
+    label: &str,
+    s: &Option<String>,
+    tz: chrono_tz::Tz,
+) -> Result<Option<chrono::DateTime<chrono::Utc>>, String> {
+    let s = s.as_deref().map(str::trim).filter(|v| !v.is_empty());
+    let Some(s) = s else {
+        return Ok(None);
+    };
+    parse_datetime(&Some(s.to_string()), tz)
+        .map(Some)
+        .ok_or_else(|| {
+            format!(
+                "{label} is not a date and time that exists in your time zone. Nothing was saved."
+            )
+        })
+}
+
+/// "Valid from" and "Valid until" as stored, or why one of them is refused.
+fn validity_from_form(
+    form: &McpAccessFormFields,
+    tz: chrono_tz::Tz,
+) -> Result<(Option<String>, Option<String>), String> {
+    Ok((
+        to_rfc3339_opt(&read_datetime("Valid from", &form.valid_from, tz)?),
+        to_rfc3339_opt(&read_datetime("Valid until", &form.valid_until, tz)?),
+    ))
 }
 
 pub async fn create_mcp_access_rule_web(
@@ -667,17 +740,21 @@ pub async fn create_mcp_access_rule_web(
             "/sessions/mcp/access",
         );
     }
-    if form.name.trim().is_empty() {
-        return flash_redirect(
-            flash.error("Rule name is required"),
-            "/sessions/mcp/access/new",
-        );
+    if let Some(refusal) = rule_name_refusal(&form.name) {
+        return flash_redirect(flash.error(refusal), "/sessions/mcp/access/new");
     }
     let mcp_drift_iam = match mcp_drift_iam_from_form(&form.mcp_drift_iam) {
         Ok(v) => v,
         Err(msg) => return (axum::http::StatusCode::BAD_REQUEST, msg).into_response(),
     };
-    let approved = approved_names_for_group(&state, form.asset_group_id).await;
+    let (valid_from, valid_until) = match validity_from_form(&form, browser_tz.0) {
+        Ok(v) => v,
+        Err(msg) => return flash_redirect(flash.error(msg), "/sessions/mcp/access/new"),
+    };
+    let approved = match approved_names_for_group(&state, form.asset_group_id).await {
+        Ok(v) => v,
+        Err(msg) => return flash_redirect(flash.error(msg), "/sessions/mcp/access/new"),
+    };
     let (mcp_allowed_tools, mcp_hitl_tools, mcp_require_plan_tools) = {
         let (a, h, p) = columns_from_modes(&form.mcp_tool_modes);
         (
@@ -692,10 +769,10 @@ pub async fn create_mcp_access_rule_web(
         user_group_id: form.user_group_id,
         asset_group_id: form.asset_group_id,
         allowed_protocols: vec!["mcp".into()],
-        valid_from: to_rfc3339_opt(&parse_datetime(&form.valid_from, browser_tz.0)),
-        valid_until: to_rfc3339_opt(&parse_datetime(&form.valid_until, browser_tz.0)),
+        valid_from,
+        valid_until,
         require_mfa: false,
-        require_approval: false,
+        require_approval: form.require_approval.is_some(),
         max_session_duration: None,
         is_active: form.is_active.is_some(),
         priority: form
@@ -708,19 +785,34 @@ pub async fn create_mcp_access_rule_web(
         mcp_require_plan_tools,
         mcp_drift_iam,
     };
+    if let Some(refusal) = rule_description_refusal(data.description.as_deref(), None) {
+        return flash_redirect(flash.error(refusal), "/sessions/mcp/access/new");
+    }
+    let change = RuleChange::creation(&data, &auth_user.uuid);
+    if let Err(said) = change.announce(&state).await {
+        return flash_redirect(flash.error(said), "/sessions/mcp/access/new");
+    }
     match state
         .access_client
-        .create_access_rule(data, Some(auth_user.uuid.clone()))
+        .create_access_rule(data.clone(), Some(auth_user.uuid.clone()))
         .await
     {
         Ok(info) => {
-            let _ = crate::services::rule_revoke::revoke_sessions_for_rule_change(
+            audit_whole_rule(
+                &state,
+                shared::messages::AuditEventType::AccessRuleCreated,
+                &info.uuid,
+                &data,
+                &auth_user.uuid,
+            );
+            crate::services::rule_revoke::revoke_sessions_for_rule_change(
                 &state,
                 &info.name,
                 &[crate::services::rule_revoke::RuleCohort {
                     user_group_id: info.user_group_id,
                     asset_group_id: info.asset_group_id,
                 }],
+                crate::services::session_termination::decided_by(&state, &auth_user.uuid).await,
             )
             .await;
             flash_redirect(
@@ -729,33 +821,94 @@ pub async fn create_mcp_access_rule_web(
             )
         }
         Err(AppError::Ipc(ref msg)) if is_tools_refusal(msg) => {
+            change.not_written(&state).await;
             flash_redirect(flash.error(msg.clone()), "/sessions/mcp/access/new")
-        }
-        Err(AppError::Ipc(ref msg))
-            if msg.to_lowercase().contains("unique")
-                || msg.to_lowercase().contains("already exists") =>
-        {
-            flash_redirect(
-                flash.error("A rule for this user group / asset group combination already exists"),
-                "/sessions/mcp/access/new",
-            )
         }
         Err(e) => {
             tracing::error!(error = %e, "MCP access create failed");
-            flash_redirect(
-                flash.error("Failed to create MCP access rule"),
-                "/sessions/mcp/access/new",
-            )
+            let made = change.failed_rule(&state, &e, &auth_user.uuid).await;
+            let said = failed_change_sentence(&e, made, "Failed to create MCP access rule");
+            flash_redirect(flash.error(said), "/sessions/mcp/access/new")
         }
     }
 }
+
+/// The longest description of an MCP rule. Longer, the rule would not fit in
+/// a message: no list could show it, and no page could open or delete it.
+pub const RULE_DESCRIPTION_MAX: usize = 2000;
+
+/// Why a description is refused; the one the rule `held` already is not.
+pub fn rule_description_refusal(
+    description: Option<&str>,
+    held: Option<&str>,
+) -> Option<&'static str> {
+    let long = description.is_some_and(|d| d.chars().count() > RULE_DESCRIPTION_MAX);
+    (long && description != held).then_some("The description may have at most 2000 characters.")
+}
+
+/// What the administrator reads of a change of a rule that ended with
+/// `error`: `failed`, unless it may have been made all the same.
+fn failed_change_sentence(
+    error: &AppError,
+    maybe_made: bool,
+    failed: &'static str,
+) -> &'static str {
+    if maybe_made {
+        RULE_CHANGE_UNKNOWN
+    } else {
+        pair_taken(&error.to_string()).unwrap_or(failed)
+    }
+}
+
+/// Shown when vauban-access did not say whether a change of a rule was made.
+pub const RULE_CHANGE_UNKNOWN: &str = "The answer was lost: this change may have been saved. Look at the MCP access rules before you try again.";
+
+/// Longest name of a rule, in characters: what its column holds.
+pub const RULE_NAME_MAX: usize = 100;
+
+/// Why the name of a rule is refused, before anything is announced.
+pub fn rule_name_refusal(name: &str) -> Option<String> {
+    if name.trim().is_empty() {
+        return Some("Rule name is required".into());
+    }
+    // As it is stored: an escaped character counts for more than one.
+    (sanitize(name).chars().count() > RULE_NAME_MAX)
+        .then(|| format!("Rule name must be at most {RULE_NAME_MAX} characters"))
+}
+
+/// The audit line of an MCP rule just created: what it grants.
+fn audit_whole_rule(
+    state: &AppState,
+    event_type: shared::messages::AuditEventType,
+    rule_uuid: &str,
+    data: &AccessRuleData,
+    actor_uuid: &str,
+) {
+    crate::services::emit_audit(
+        state,
+        crate::ipc::AuditEvent::new(
+            event_type,
+            crate::services::mcp_attribute_diff::mcp_rule_whole_details(rule_uuid, data),
+        )
+        .user(actor_uuid.to_string()),
+    );
+}
+
+/// Shown when the rule changed since the edit page was read.
+pub const RULE_CHANGED_MESSAGE: &str = "This rule was changed since the page was loaded. Nothing was saved: check it as it is now and make the change again.";
 
 async fn load_mcp_rule(state: &AppState, uuid_str: &str) -> Result<AccessRuleInfo, String> {
     let info = state
         .access_client
         .get_access_rule(uuid_str)
         .await
-        .map_err(|_| "Access rule not found".to_string())?;
+        .map_err(|e| {
+            if crate::services::mcp_rule_audit::is_not_found(&e) {
+                return "Access rule not found".to_string();
+            }
+            tracing::error!(error = %e, "MCP access rule not read");
+            "The rule could not be read: nothing was changed, try again".to_string()
+        })?;
     if !allows_mcp(&info.allowed_protocols) {
         return Err("Not an MCP access rule".to_string());
     }
@@ -816,9 +969,11 @@ pub async fn mcp_access_detail(
         priority: info.priority,
         valid_from: format_rfc3339_to_display(&info.valid_from, browser_tz.0),
         valid_until: format_rfc3339_to_display(&info.valid_until, browser_tz.0),
+        require_approval: info.require_approval,
         mixed: is_mixed(&info.allowed_protocols),
         other_protocols_label: other_protocols_label(&info.allowed_protocols),
-        sections,
+        tools_unreadable: sections.is_none(),
+        sections: sections.unwrap_or_default(),
         mcp_drift_iam: info.mcp_drift_iam.clone(),
         mcp_drift_iam_label: shared::mcp_drift_iam::McpDriftIam::parse_or_default(
             &info.mcp_drift_iam,
@@ -894,14 +1049,18 @@ pub async fn mcp_access_edit_form(
             asset_group_id: info.asset_group_id.to_string(),
             valid_from: format_rfc3339_to_local(&info.valid_from, browser_tz.0),
             valid_until: format_rfc3339_to_local(&info.valid_until, browser_tz.0),
+            require_approval: info.require_approval,
             is_active: info.is_active,
             priority: info.priority.to_string(),
             mcp_drift_iam: shared::mcp_drift_iam::normalize_mcp_drift_iam(&info.mcp_drift_iam),
             rule_uuid: uuid_str.clone(),
+            other_protocols: other_protocols_label(&info.allowed_protocols),
+            version: info.updated_at,
         },
         user_groups,
         asset_groups,
-        sections,
+        tools_unreadable: sections.is_none(),
+        sections: sections.unwrap_or_default(),
     };
     match template.render() {
         Ok(html) => Html(html).into_response(),
@@ -939,14 +1098,30 @@ pub async fn update_mcp_access_rule_web(
         Ok(v) => v,
         Err(msg) => return flash_redirect(flash.error(msg), "/sessions/mcp/access"),
     };
-    if form.name.trim().is_empty() {
-        return flash_redirect(flash.error("Rule name is required"), &edit_url);
+    // Saved over another version than the one it shows, the page would put
+    // back what somebody changed since: a tool taken away, a group.
+    if form
+        .version
+        .as_deref()
+        .is_some_and(|v| v != before.updated_at)
+    {
+        return flash_redirect(flash.error(RULE_CHANGED_MESSAGE), &edit_url);
+    }
+    if let Some(refusal) = rule_name_refusal(&form.name) {
+        return flash_redirect(flash.error(refusal), &edit_url);
     }
     let mcp_drift_iam = match mcp_drift_iam_from_form(&form.mcp_drift_iam) {
         Ok(v) => v,
         Err(msg) => return (axum::http::StatusCode::BAD_REQUEST, msg).into_response(),
     };
-    let approved = approved_names_for_group(&state, form.asset_group_id).await;
+    let (valid_from, valid_until) = match validity_from_form(&form, browser_tz.0) {
+        Ok(v) => v,
+        Err(msg) => return flash_redirect(flash.error(msg), &edit_url),
+    };
+    let approved = match approved_names_for_group(&state, form.asset_group_id).await {
+        Ok(v) => v,
+        Err(msg) => return flash_redirect(flash.error(msg), &edit_url),
+    };
     let (mcp_allowed_tools, mcp_hitl_tools, mcp_require_plan_tools) = {
         let modes = with_unposted_modes(
             &form.mcp_tool_modes,
@@ -968,10 +1143,10 @@ pub async fn update_mcp_access_rule_web(
         user_group_id: form.user_group_id,
         asset_group_id: form.asset_group_id,
         allowed_protocols: before.allowed_protocols.clone(),
-        valid_from: to_rfc3339_opt(&parse_datetime(&form.valid_from, browser_tz.0)),
-        valid_until: to_rfc3339_opt(&parse_datetime(&form.valid_until, browser_tz.0)),
+        valid_from,
+        valid_until,
         require_mfa: before.require_mfa,
-        require_approval: before.require_approval,
+        require_approval: form.require_approval.is_some(),
         max_session_duration: before.max_session_duration,
         is_active: form.is_active.is_some(),
         priority: form
@@ -984,31 +1159,25 @@ pub async fn update_mcp_access_rule_web(
         mcp_require_plan_tools,
         mcp_drift_iam,
     };
+    let held = before.description.as_deref();
+    if let Some(refusal) = rule_description_refusal(data.description.as_deref(), held) {
+        return flash_redirect(flash.error(refusal), &edit_url);
+    }
+    let change = RuleChange::edit(&before, &data, &auth_user.uuid);
+    if let Err(said) = change.announce(&state).await {
+        return flash_redirect(flash.error(said), &edit_url);
+    }
     match state
         .access_client
-        .update_access_rule(&uuid_str, data.clone(), Some(auth_user.uuid.clone()))
+        .update_mcp_access_rule(
+            &uuid_str,
+            data.clone(),
+            Some(auth_user.uuid.clone()),
+            before.updated_at.clone(),
+        )
         .await
     {
         Ok(_) => {
-            let changes = crate::services::mcp_attribute_diff::mcp_rule_tool_changes(
-                before.mcp_allowed_tools.as_deref(),
-                data.mcp_allowed_tools.as_deref(),
-                before.mcp_hitl_tools.as_deref(),
-                data.mcp_hitl_tools.as_deref(),
-                before.mcp_require_plan_tools.as_deref(),
-                data.mcp_require_plan_tools.as_deref(),
-            );
-            let details = crate::services::mcp_attribute_diff::access_rule_updated_details(
-                &uuid_str, &data.name, &changes,
-            );
-            crate::services::emit_audit(
-                &state,
-                crate::ipc::AuditEvent::new(
-                    shared::messages::AuditEventType::AccessRuleUpdated,
-                    details,
-                )
-                .user(auth_user.uuid.clone()),
-            );
             let mut cohorts = vec![crate::services::rule_revoke::RuleCohort {
                 user_group_id: before.user_group_id,
                 asset_group_id: before.asset_group_id,
@@ -1021,8 +1190,11 @@ pub async fn update_mcp_access_rule_web(
                     asset_group_id: data.asset_group_id,
                 });
             }
-            let _ = crate::services::rule_revoke::revoke_sessions_for_rule_change(
-                &state, &data.name, &cohorts,
+            crate::services::rule_revoke::revoke_sessions_for_rule_change(
+                &state,
+                &data.name,
+                &cohorts,
+                crate::services::session_termination::decided_by(&state, &auth_user.uuid).await,
             )
             .await;
             flash_redirect(
@@ -1030,12 +1202,19 @@ pub async fn update_mcp_access_rule_web(
                 &format!("/sessions/mcp/access/{uuid_str}"),
             )
         }
+        Err(AppError::Conflict(_)) => {
+            change.not_written(&state).await;
+            flash_redirect(flash.error(RULE_CHANGED_MESSAGE), &edit_url)
+        }
         Err(AppError::Ipc(ref msg)) if is_tools_refusal(msg) => {
+            change.not_written(&state).await;
             flash_redirect(flash.error(msg.clone()), &edit_url)
         }
         Err(e) => {
             tracing::error!(error = %e, "MCP access update failed");
-            flash_redirect(flash.error("Failed to update MCP access rule"), &edit_url)
+            let made = change.failed_rule(&state, &e, &auth_user.uuid).await;
+            let said = failed_change_sentence(&e, made, "Failed to update MCP access rule");
+            flash_redirect(flash.error(said), &edit_url)
         }
     }
 }
@@ -1043,7 +1222,7 @@ pub async fn update_mcp_access_rule_web(
 #[allow(clippy::too_many_arguments)]
 pub async fn delete_mcp_access_rule_web(
     State(state): State<AppState>,
-    _auth_user: WebAuthUser,
+    auth_user: WebAuthUser,
     perms: crate::auth::PermissionContext,
     incoming_flash: IncomingFlash,
     jar: CookieJar,
@@ -1072,15 +1251,28 @@ pub async fn delete_mcp_access_rule_web(
             return htmx_or_flash_redirect(&headers, flash.error(msg), "/sessions/mcp/access");
         }
     };
-    match state.access_client.delete_access_rule(&uuid_str).await {
+    let change = RuleChange::deletion(&previous, &auth_user.uuid);
+    if let Err(said) = change.announce(&state).await {
+        return htmx_or_flash_redirect(
+            &headers,
+            flash.error(said),
+            &format!("/sessions/mcp/access/{uuid_str}"),
+        );
+    }
+    match state
+        .access_client
+        .delete_access_rule(&uuid_str, change.announced_rule())
+        .await
+    {
         Ok(()) => {
-            let _ = crate::services::rule_revoke::revoke_sessions_for_rule_change(
+            crate::services::rule_revoke::revoke_sessions_for_rule_change(
                 &state,
                 &previous.name,
                 &[crate::services::rule_revoke::RuleCohort {
                     user_group_id: previous.user_group_id,
                     asset_group_id: previous.asset_group_id,
                 }],
+                crate::services::session_termination::decided_by(&state, &auth_user.uuid).await,
             )
             .await;
             htmx_or_flash_redirect(
@@ -1089,11 +1281,21 @@ pub async fn delete_mcp_access_rule_web(
                 "/sessions/mcp/access",
             )
         }
-        Err(e) => {
-            tracing::error!(error = %e, "MCP access delete failed");
+        Err(AppError::Conflict(said)) => {
+            change.not_written(&state).await;
             htmx_or_flash_redirect(
                 &headers,
-                flash.error("Failed to delete MCP access rule"),
+                flash.error(said),
+                &format!("/sessions/mcp/access/{uuid_str}"),
+            )
+        }
+        Err(e) => {
+            tracing::error!(error = %e, "MCP access delete failed");
+            let made = change.failed_rule(&state, &e, &auth_user.uuid).await;
+            let said = failed_change_sentence(&e, made, "Failed to delete MCP access rule");
+            htmx_or_flash_redirect(
+                &headers,
+                flash.error(said),
                 &format!("/sessions/mcp/access/{uuid_str}"),
             )
         }
@@ -1103,6 +1305,33 @@ pub async fn delete_mcp_access_rule_web(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A blank tool name in the posted modes is ignored; the "All assets"
+    /// group is listed first, the others by name.
+    #[test]
+    fn blank_tool_names_are_ignored_and_the_virtual_group_comes_first() {
+        let (allow, hitl, plan) = columns_from_modes(&[
+            ("  ".into(), "allow".into()),
+            ("echo".into(), "allow".into()),
+        ]);
+        assert_eq!(allow, Some(vec!["echo".to_string()]));
+        assert_eq!((hitl, plan), (None, None));
+
+        let option = |id: i32, name: &str, kind: &str| IpcGroupOption {
+            id,
+            name: name.into(),
+            uuid: String::new(),
+            kind: kind.into(),
+        };
+        let groups = map_groups(vec![
+            option(2, "zeta", "static"),
+            option(1, "All assets", ASSET_GROUP_KIND_ALL),
+            option(3, "Alpha", "static"),
+        ]);
+        let names: Vec<&str> = groups.iter().map(|g| g.name.as_str()).collect();
+        assert_eq!(names, ["All assets", "Alpha", "zeta"]);
+        assert!(groups[0].is_virtual);
+    }
 
     #[test]
     fn access_rule_data_json_defaults_mcp_drift_iam() {
@@ -1319,6 +1548,21 @@ mod tests {
         assert!(sections[0].badge_label.is_empty());
     }
 
+    /// A tool whose asset has no name is still shown.
+    #[test]
+    fn a_tool_of_an_unnamed_asset_is_not_hidden() {
+        let catalog = vec![GroupCatalogTool {
+            name: "echo".into(),
+            description: String::new(),
+            descriptions_diverge: false,
+            asset_names: vec![],
+        }];
+        let sections = sections_from_group_catalog(catalog, None, None, None);
+        assert_eq!(sections.len(), 1);
+        assert_eq!(sections[0].heading, "Unnamed asset");
+        assert_eq!(sections[0].tools[0].name, "echo");
+    }
+
     #[test]
     fn matrix_never_invents_require_plan_from_catalogue_only_tools() {
         let catalog = vec![GroupCatalogTool {
@@ -1450,5 +1694,78 @@ mod tests {
             tools_label(Some(&["echo".into(), "write".into()]), "all"),
             "echo, write"
         );
+    }
+
+    #[test]
+    fn a_blank_date_is_no_date_and_an_unreadable_one_is_an_error() {
+        let paris = chrono_tz::Europe::Paris;
+        for blank in [None, Some(String::new()), Some("  ".to_string())] {
+            assert_eq!(read_datetime("Valid until", &blank, paris), Ok(None));
+        }
+        // 02:30 does not exist in Paris on the night the clock goes forward.
+        for bad in ["2027-03-28T02:30", "2027-02-30T10:00", "tomorrow"] {
+            let err = read_datetime("Valid until", &Some(bad.into()), paris).unwrap_err();
+            assert_eq!(
+                err,
+                "Valid until is not a date and time that exists in your time zone. Nothing was saved."
+            );
+        }
+        let read = read_datetime("Valid until", &Some("2027-07-01T12:00".into()), paris);
+        assert_eq!(
+            read.unwrap().unwrap().to_rfc3339(),
+            "2027-07-01T10:00:00+00:00"
+        );
+    }
+
+    /// Both saves take "Require approval" from the form, and the one form
+    /// the two pages share has the box: a rule never keeps a stored value
+    /// the page does not show.
+    #[test]
+    fn both_saves_read_the_approval_box_of_the_shared_form() {
+        let src = include_str!("mcp_access.rs");
+        let code = src.split("#[cfg(test)]\nmod tests").next().unwrap();
+        assert_eq!(
+            code.matches("require_approval: form.require_approval.is_some()")
+                .count(),
+            2
+        );
+        for page in [
+            include_str!("../../../templates/mcp/access_create.html"),
+            include_str!("../../../templates/mcp/access_edit.html"),
+        ] {
+            assert!(page.contains(r#"{% include "mcp/access_form_fields.html" %}"#));
+        }
+        let form = include_str!("../../../templates/mcp/access_form_fields.html");
+        assert_eq!(form.matches(r#"name="require_approval""#).count(), 1);
+    }
+
+    proptest::proptest! {
+        /// Whatever else is posted and in whatever order, the box is on
+        /// exactly when its field is there.
+        #[test]
+        fn the_approval_box_is_on_exactly_when_posted(
+            mut fields in proptest::collection::vec(("[a-z_]{1,20}", ".{0,20}"), 0..8),
+            ticked in proptest::bool::ANY,
+            at in 0usize..8,
+        ) {
+            fields.retain(|(k, _)| k != "require_approval");
+            if ticked {
+                fields.insert(at.min(fields.len()), ("require_approval".into(), "true".into()));
+            }
+            let body = url::form_urlencoded::Serializer::new(String::new())
+                .extend_pairs(&fields)
+                .finish();
+            let form = parse_mcp_access_form(body.as_bytes());
+            proptest::prop_assert_eq!(form.require_approval.is_some(), ticked);
+        }
+
+        /// Whatever is typed in the field, only a blank one means "no date".
+        #[test]
+        fn a_filled_date_is_never_read_as_no_date(
+            typed in "[0-9T: -]{0,20}|20[0-9]{2}-[01][0-9]-[0-3][0-9]T[0-2][0-9]:[0-5][0-9]"
+        ) {
+            let read = read_datetime("d", &Some(typed.clone()), chrono_tz::Europe::Paris);
+            proptest::prop_assert_eq!(read == Ok(None), typed.trim().is_empty());
+        }
     }
 }

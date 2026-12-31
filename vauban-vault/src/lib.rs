@@ -7,6 +7,8 @@
 //! Re-exported modules:
 //! - `crypto`: AES-256-GCM encrypt/decrypt primitives
 //! - `keyring`: HKDF-SHA3-256 key derivation and versioned keyring
+//! - `legacy_mcp_seal`: reads the former format of MCP secrets, for the
+//!   offline migration only; the service never uses it
 
 // Relax strict clippy lints in test code where unwrap/expect/panic are idiomatic
 #![cfg_attr(
@@ -22,3 +24,4 @@
 
 pub mod crypto;
 pub mod keyring;
+pub mod legacy_mcp_seal;

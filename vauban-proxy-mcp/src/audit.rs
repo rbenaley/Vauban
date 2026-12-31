@@ -13,9 +13,11 @@
 //! MCP audit + JSONL session recording (06 — Preuves).
 //!
 //! - Typed audit events over the supervisor `ProxyMcp -> Audit` pipe.
-//!   A client-visible success waits until `send` on that pipe accepts the
-//!   event. A full, closed, or timed-out pipe refuses the visit; the event
-//!   stays at the head of a bounded queue and is not discarded.
+//!   A client-visible success waits until the event is accepted in the
+//!   queue of that pipe. A full, closed, or timed-out queue refuses the
+//!   visit; the event stays at the head of a bounded queue and is not
+//!   discarded. A process that ends by itself waits for the answers to what
+//!   it accepted (`McpAudit::all_told`).
 //! - Per-session JSONL under `YYYY/MM/{uuid}/session.mcp.jsonl` (+ `meta.json`),
 //!   via supervisor FD lease when wired (fail-closed; no local open escape),
 //!   else local lab open when no lease channel.
@@ -27,15 +29,15 @@ use crate::mcp_recording::{FinalizeStats, McpRecording, RecordingLeaseTx};
 use serde_json::{Value, json};
 use shared::json_redact::redact_sensitive_json;
 use shared::messages::{AuditEventType, Message};
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::os::unix::io::RawFd;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::mpsc;
 use tokio::sync::mpsc::error::TrySendError;
-use tokio::sync::oneshot;
+use tokio::sync::{Notify, oneshot};
 use tracing::{debug, error, info, warn};
 
 /// Longest a full Audit queue may hold one WORM event before the visit is refused.
@@ -72,6 +74,10 @@ pub enum ToolCallOutcome {
     Ok,
     UpstreamError,
     Timeout,
+    /// Refused while it waited for the connection: never sent.
+    Refused,
+    /// The agent left before the answer: the call may have run.
+    Unknown,
 }
 
 impl ToolCallOutcome {
@@ -80,8 +86,72 @@ impl ToolCallOutcome {
             Self::Ok => "ok",
             Self::UpstreamError => "upstream_error",
             Self::Timeout => "timeout",
+            Self::Refused => "refused",
+            Self::Unknown => "unknown",
         }
     }
+}
+
+/// Why a call is refused while vauban-audit writes no event
+/// (`data.detail` of `recording_sync_failed`, frozen).
+pub const AUDIT_REFUSES_EVENTS: &str = "vauban-audit refuses audit events";
+
+/// Decisions of a refused `tools/call`: its arguments are kept as a digest.
+pub const REFUSED_DECISIONS: [&str; 4] = ["deny", "hitl_deny", "suspended", "throttle"];
+
+/// A decision that stops the call: its WORM line is true even when the
+/// visit's journal misses it. An allowed or replayed call whose line is lost
+/// is refused instead, so the WORM log must not say it was served.
+fn is_refusal(decision: &str) -> bool {
+    REFUSED_DECISIONS.contains(&decision) || decision == "hitl_pending"
+}
+
+/// A refusal the visit's journal could not take (full, sealed, disk error)
+/// still goes to the WORM log, saying why the journal misses it.
+fn note_missed_line(session_id: &str, e: &std::io::Error, event: &mut Value) {
+    JSONL_APPEND_FAILED_TOTAL.fetch_add(1, Ordering::Relaxed);
+    error!(session_id, error = %e, "refusal not appended to the visit JSONL");
+    event["jsonl_error"] = json!(e.to_string());
+}
+
+/// Size and BLAKE3 of the arguments a refused call sent.
+pub fn args_digest(args: &Value) -> Value {
+    let s = args.to_string();
+    json!({
+        "bytes": s.len(),
+        "blake3": blake3::hash(s.as_bytes()).to_hex().to_string(),
+    })
+}
+
+/// Largest `details` of a WORM event. The pipe to vauban-audit refuses a
+/// message over [`shared::ipc::MAX_MESSAGE_SIZE`]; the rest of the message
+/// (ids, type) fits in the margin.
+const MAX_WORM_DETAILS_BYTES: usize = shared::ipc::MAX_MESSAGE_SIZE - 8 * 1024;
+/// A field over this is recorded in the WORM log by its size and BLAKE3
+/// once the event is over [`MAX_WORM_DETAILS_BYTES`].
+const MAX_WORM_FIELD_BYTES: usize = 4 * 1024;
+
+/// The `details` text of a WORM event, or `None` when even its digest form
+/// cannot be carried. An event over the bound keeps its short fields; each
+/// long one becomes `{bytes, blake3, oversized: true}`, the digest being
+/// of the redacted value the visit's JSONL holds.
+fn worm_details(redacted: Value) -> Option<String> {
+    let whole = redacted.to_string();
+    if whole.len() <= MAX_WORM_DETAILS_BYTES {
+        return Some(whole);
+    }
+    let Value::Object(mut fields) = redacted else {
+        return None;
+    };
+    for value in fields.values_mut() {
+        if value.to_string().len() > MAX_WORM_FIELD_BYTES {
+            let mut digest = args_digest(value);
+            digest["oversized"] = json!(true);
+            *value = digest;
+        }
+    }
+    let short = Value::Object(fields).to_string();
+    (short.len() <= MAX_WORM_DETAILS_BYTES).then_some(short)
 }
 
 /// Objects/arrays are redacted in place; scalars are replaced by a digest.
@@ -93,7 +163,7 @@ fn redact_response(r: &Value) -> Value {
             json!({
                 "content_type": "application/json",
                 "byte_length": s.len(),
-                "sha256": blake3::hash(s.as_bytes()).to_hex().to_string(),
+                "blake3": blake3::hash(s.as_bytes()).to_hex().to_string(),
             })
         }
     }
@@ -110,6 +180,301 @@ struct McpAuditInner {
     recording: McpRecording,
     last_ts: AtomicU64,
     worm: Arc<WormOverflow>,
+    coalesced: Arc<RefusalCoalescer>,
+    /// The same windows for the visit's JSONL ([`is_coalesced_jsonl_refusal`]).
+    jsonl_coalesced: Arc<RefusalCoalescer>,
+    clock: Clock,
+    /// Recordings being ended and sealed right now.
+    sealing: Arc<AtomicU64>,
+    /// Web, told the digests of each recording once sealed.
+    web: Arc<OnceLock<mpsc::UnboundedSender<Message>>>,
+}
+
+/// One recording being sealed: counted until dropped.
+struct Sealing(Arc<AtomicU64>);
+
+impl Sealing {
+    fn start(count: &Arc<AtomicU64>) -> Self {
+        count.fetch_add(1, Ordering::SeqCst);
+        Self(Arc::clone(count))
+    }
+}
+
+impl Drop for Sealing {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Retryable refused lines of one visit ([`is_retryable_refusal`]: a
+/// throttle, a paused visit, a refusal Vauban or the server causes, a
+/// poll of a pending call, a replay from the cache) that reach the WORM
+/// log in a window. The rest are counted in one coalesced WORM line: an
+/// agent retrying in a loop cannot fill the WORM queue every proxy
+/// shares. The visit's JSONL keeps as many of its retryable refusals
+/// ([`is_coalesced_jsonl_refusal`]) a window, and counts the rest in the
+/// same coalesced line: an agent retrying in a loop cannot fill its own
+/// recording and end on `recording_limit` (wire, frozen).
+pub const THROTTLE_WORM_PER_WINDOW: u32 = 10;
+/// The window of [`THROTTLE_WORM_PER_WINDOW`], in seconds.
+pub const THROTTLE_WORM_WINDOW_SECS: u32 = 60;
+/// `event` of the coalesced line when every line it counts was throttled
+/// (wire, frozen).
+pub const THROTTLE_COALESCED_EVENT: &str = "mcp_throttle_coalesced";
+/// `event` of the coalesced line when it counts other retryable refusals
+/// too, with a count per decision and reason (wire, frozen).
+pub const REFUSALS_COALESCED_EVENT: &str = "mcp_refusals_coalesced";
+/// `event` of the WORM line of a secret the vault did not open for a
+/// reason other than its seal: a vault error or a vault that did not
+/// answer (wire, frozen).
+pub const SECRET_UNOPENED_EVENT: &str = "mcp_secret_unopened";
+/// How long a finished visit is remembered, so a refused line racing its
+/// end opens no window that nothing would ever close.
+const FINISHED_VISIT_KEEP_SECS: f64 = 600.0;
+
+/// Refusals Vauban or the server cause, which an agent is right to
+/// retry: access unreachable or without the mission, a step still in
+/// flight, a server that changed or cannot be verified, a paused visit,
+/// a call whose rules changed while it waited, a request of a tunnel
+/// visit sent on the direct door, a request past the visit's share of
+/// the relay. Also what a client that does not speak like Vauban sends
+/// again and again: a method Vauban does not relay, a request before
+/// `initialize`.
+pub(crate) const RETRYABLE_DENY_REASONS: [&str; 11] = [
+    "pdp_unavailable",
+    "step_inflight",
+    "server_unverifiable",
+    "tool_definition_drift",
+    "session_suspended",
+    crate::relay_recheck::REFUSED_WHILE_WAITING,
+    "tunnel_required",
+    crate::relay_busy::RELAY_BUSY,
+    "method_not_found",
+    "initialize_required",
+    crate::mission_memory::MISSION_IN_PROGRESS,
+];
+
+/// A line an agent retrying in a loop repeats: a throttle, a paused
+/// visit, a refusal listed in [`RETRYABLE_DENY_REASONS`], a poll of a
+/// call still waiting for approval (`hitl_pending`) or a done step
+/// answered from the cache (`mandate_replay`): the pending and the
+/// step's own line already reached the WORM log. Their WORM copies are
+/// coalesced; the JSONL coalesces only the refusals among them
+/// ([`is_coalesced_jsonl_refusal`]). A policy refusal never is.
+pub(crate) fn is_retryable_refusal(decision: &str, reason: &str) -> bool {
+    match decision {
+        "throttle" | "suspended" | "hitl_pending" | "mandate_replay" => true,
+        "deny" | "hitl_deny" => RETRYABLE_DENY_REASONS.contains(&reason),
+        _ => false,
+    }
+}
+
+/// A refused line whose JSONL copy is coalesced: a throttle (the
+/// envelope's or `relay_busy`), a paused visit, or a refusal listed in
+/// [`RETRYABLE_DENY_REASONS`]. A poll of a pending call and a replay
+/// from the cache are no refusal and are always written; a policy
+/// refusal is always written in full.
+pub(crate) fn is_coalesced_jsonl_refusal(decision: &str, reason: &str) -> bool {
+    match decision {
+        "throttle" | "suspended" => true,
+        "deny" | "hitl_deny" => RETRYABLE_DENY_REASONS.contains(&reason),
+        _ => false,
+    }
+}
+
+/// Lines kept out of the WORM log, by decision and reason.
+type Suppressed = BTreeMap<(String, String), u64>;
+
+/// One visit's window of retryable refused WORM lines.
+#[derive(Debug, Default, Clone, PartialEq)]
+struct RefusalWindow {
+    start: f64,
+    /// The last line seen: an idle window with nothing counted is swept.
+    last: f64,
+    sent: u32,
+    suppressed: Suppressed,
+    /// The visit ended then: its lines go to the WORM log uncounted and
+    /// no window is opened for it again.
+    finished_at: Option<f64>,
+}
+
+/// What becomes of one retryable refused line's WORM copy.
+#[derive(Debug, PartialEq, Eq)]
+enum CoalescedWorm {
+    Send,
+    /// Kept out: counted for the window's summary.
+    Skip,
+    /// A new window: the last one's counts first, then this line.
+    SummaryThenSend(Suppressed),
+}
+
+#[derive(Default)]
+struct CoalescerState {
+    windows: HashMap<String, RefusalWindow>,
+    last_sweep: f64,
+}
+
+#[derive(Default)]
+struct RefusalCoalescer {
+    state: Mutex<CoalescerState>,
+}
+
+impl RefusalCoalescer {
+    fn lock(&self) -> std::sync::MutexGuard<'_, CoalescerState> {
+        self.state.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn gate(&self, session_id: &str, decision: &str, reason: &str, now: f64) -> CoalescedWorm {
+        let mut st = self.lock();
+        st.sweep(now);
+        let win = st
+            .windows
+            .entry(session_id.to_string())
+            .or_insert(RefusalWindow {
+                start: now,
+                ..RefusalWindow::default()
+            });
+        if win.finished_at.is_some() {
+            return CoalescedWorm::Send;
+        }
+        win.last = now;
+        if now - win.start >= f64::from(THROTTLE_WORM_WINDOW_SECS) {
+            let suppressed = std::mem::take(&mut win.suppressed);
+            win.start = now;
+            win.sent = 1;
+            return if suppressed.is_empty() {
+                CoalescedWorm::Send
+            } else {
+                CoalescedWorm::SummaryThenSend(suppressed)
+            };
+        }
+        if win.sent < THROTTLE_WORM_PER_WINDOW {
+            win.sent += 1;
+            CoalescedWorm::Send
+        } else {
+            *win.suppressed
+                .entry((decision.to_string(), reason.to_string()))
+                .or_default() += 1;
+            CoalescedWorm::Skip
+        }
+    }
+
+    /// A summary the audit pipe lost: its counts go back to the visit's
+    /// window, for the next summary. False when the visit has ended.
+    fn restore(&self, session_id: &str, counts: Suppressed) -> bool {
+        let mut st = self.lock();
+        match st.windows.get_mut(session_id) {
+            Some(win) if win.finished_at.is_none() => {
+                for (kind, n) in counts {
+                    *win.suppressed.entry(kind).or_default() += n;
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// The visit ended: what its last window kept out. The visit is
+    /// remembered as finished, so a line racing its end opens no window.
+    fn take(&self, session_id: &str, now: f64) -> Suppressed {
+        let finished = RefusalWindow {
+            finished_at: Some(now),
+            ..RefusalWindow::default()
+        };
+        self.lock()
+            .windows
+            .insert(session_id.to_string(), finished)
+            .map(|w| w.suppressed)
+            .unwrap_or_default()
+    }
+}
+
+impl CoalescerState {
+    /// Once a window: forget the visits finished long ago, and the idle
+    /// windows with nothing counted (a later line opens a fresh one).
+    fn sweep(&mut self, now: f64) {
+        let window = f64::from(THROTTLE_WORM_WINDOW_SECS);
+        if now - self.last_sweep < window {
+            return;
+        }
+        self.last_sweep = now;
+        self.windows.retain(|_, w| match w.finished_at {
+            Some(at) => now - at < FINISHED_VISIT_KEEP_SECS,
+            None => !w.suppressed.is_empty() || now - w.last < 2.0 * window,
+        });
+    }
+}
+
+/// The coalesced line of `counts`: `mcp_throttle_coalesced` when every
+/// line was throttled, else `mcp_refusals_coalesced` with a count per
+/// decision and reason.
+fn coalesced_summary(session_id: &str, counts: &Suppressed) -> (AuditEventType, Value) {
+    let total: u64 = counts.values().sum();
+    let mut ev = json!({
+        "ts": McpAudit::rfc3339_now(),
+        "session_id": session_id,
+        "suppressed": total,
+        "window_seconds": THROTTLE_WORM_WINDOW_SECS,
+    });
+    if counts.keys().all(|(decision, _)| decision == "throttle") {
+        ev["event"] = json!(THROTTLE_COALESCED_EVENT);
+        return (AuditEventType::McpToolCallThrottled, ev);
+    }
+    ev["event"] = json!(REFUSALS_COALESCED_EVENT);
+    ev["counts"] = counts
+        .iter()
+        .map(|((decision, reason), n)| {
+            json!({"decision": decision, "reason": reason, "suppressed": n})
+        })
+        .collect();
+    (AuditEventType::McpToolCallDenied, ev)
+}
+
+/// A WORM event refused to its caller; `kept` when it still waits in the
+/// queue and a later drain may deliver it.
+#[derive(Debug)]
+struct WormRefused {
+    why: &'static str,
+    kept: bool,
+}
+
+impl From<WormRefused> for std::io::Error {
+    fn from(r: WormRefused) -> Self {
+        std::io::Error::other(r.why)
+    }
+}
+
+/// Seconds since the epoch, as the WORM coalescing reads them. Tests
+/// freeze or move it; production reads the system clock.
+#[derive(Clone, Default)]
+pub(crate) struct Clock {
+    #[cfg(test)]
+    frozen: Arc<Mutex<Option<f64>>>,
+}
+
+impl Clock {
+    pub(crate) fn now(&self) -> f64 {
+        #[cfg(test)]
+        if let Some(t) = *self.frozen.lock().unwrap_or_else(|p| p.into_inner()) {
+            return t;
+        }
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0.0, |d| d.as_secs_f64())
+    }
+
+    /// Stop the clock at `at` (tests only).
+    #[cfg(test)]
+    pub(crate) fn freeze(&self, at: f64) {
+        *self.frozen.lock().unwrap() = Some(at);
+    }
+
+    /// Move a frozen clock forward (tests only).
+    #[cfg(test)]
+    pub(crate) fn advance(&self, secs: f64) {
+        let mut t = self.frozen.lock().unwrap();
+        *t = Some(t.expect("a frozen clock") + secs);
+    }
 }
 
 /// Events waiting for room on the Audit pipe, kept in emission order.
@@ -120,6 +485,43 @@ struct WormOverflow {
     state: Mutex<OverflowState>,
     dropped: AtomicU64,
     send_timeout_ms: AtomicU64,
+    /// vauban-audit refused an event (`AuditNack`) and has accepted none
+    /// since.
+    refusing: AtomicBool,
+    /// An event was accepted after a refusal.
+    accepting: Notify,
+    /// Events, by timestamp, whose answer from vauban-audit is waited for:
+    /// `true` once it is written.
+    awaited: Mutex<HashMap<u64, oneshot::Sender<bool>>>,
+    /// Events written on the pipe and not answered yet, in order.
+    unanswered: Mutex<VecDeque<(u64, std::time::Instant)>>,
+    /// Events go to a real pipe, which answers them.
+    #[cfg(test)]
+    piped: AtomicBool,
+}
+
+/// Longest time vauban-audit may leave an event unanswered. Past it no call
+/// runs: the pipe outlives a stopped vauban-audit (the supervisor keeps both
+/// ends for the next one), so nothing else says that nobody reads it.
+const AUDIT_ANSWER_WITHIN: Duration = Duration::from_secs(5);
+
+/// Longest wait for vauban-audit's answer to a seal.
+const SEAL_ANSWER_WAIT: Duration = Duration::from_secs(2);
+
+/// Longest wait for vauban-audit's answer to a decision or a resume, which
+/// is applied only once it is written.
+const DECISION_ANSWER_WAIT: Duration = Duration::from_secs(2);
+
+/// Wait before a refused seal is sent again: doubled each time, between
+/// these two.
+const SEAL_RETRY_FIRST: Duration = Duration::from_secs(1);
+const SEAL_RETRY_LAST: Duration = Duration::from_secs(60);
+
+/// The WORM line of a sealed recording, kept until vauban-audit wrote it.
+struct SealLine {
+    session_id: String,
+    user_id: Option<String>,
+    details: Value,
 }
 
 struct Queued {
@@ -148,6 +550,38 @@ impl WormOverflow {
         self.state.lock().unwrap_or_else(|p| p.into_inner())
     }
 
+    fn lock_awaited(&self) -> std::sync::MutexGuard<'_, HashMap<u64, oneshot::Sender<bool>>> {
+        self.awaited.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Ask to be told when vauban-audit answers the event `timestamp`.
+    fn await_answer(&self, timestamp: u64) -> oneshot::Receiver<bool> {
+        let (tx, rx) = oneshot::channel();
+        self.lock_awaited().insert(timestamp, tx);
+        rx
+    }
+
+    /// vauban-audit wrote the event, or it is lost.
+    fn answered(&self, timestamp: u64, written: bool) {
+        if let Some(waiting) = self.lock_awaited().remove(&timestamp) {
+            let _ = waiting.send(written);
+        }
+    }
+
+    /// A test sink reads the events and has no pipe to answer on: it writes
+    /// every one, unless the test says that vauban-audit refuses them.
+    #[cfg(test)]
+    fn answer_without_a_pipe(&self, timestamp: u64) {
+        if !self.piped.load(Ordering::SeqCst) {
+            self.answered(timestamp, !self.refusing.load(Ordering::SeqCst));
+        }
+    }
+
+    /// No answer comes any more: who waits for one is told so.
+    fn no_more_answers(&self) {
+        self.lock_awaited().clear();
+    }
+
     /// A caller was told the event is not recorded. The event itself stays queued.
     fn note_refused(&self, event_type: AuditEventType, why: &'static str) {
         self.dropped.fetch_add(1, Ordering::Relaxed);
@@ -155,10 +589,98 @@ impl WormOverflow {
         error!(?event_type, why, total, "MCP audit event refused");
     }
 
-    fn park_locked(&self, st: &mut OverflowState, event_type: AuditEventType, msg: Message) {
+    /// vauban-audit did not write an event it was sent: the event is lost,
+    /// and no call runs until it writes one again ([`Self::confirmed`]).
+    fn note_nack(&self, timestamp: u64, why: &str) {
+        self.refusing.store(true, Ordering::SeqCst);
+        self.dropped.fetch_add(1, Ordering::Relaxed);
+        let total = WORM_DROPPED_TOTAL.fetch_add(1, Ordering::Relaxed) + 1;
+        error!(timestamp, error = %why, total, "vauban-audit refused an MCP audit event: calls wait for one it accepts");
+    }
+
+    fn note_ack(&self) {
+        if self.refusing.swap(false, Ordering::SeqCst) {
+            info!("vauban-audit accepts MCP audit events again");
+        }
+        self.accepting.notify_waiters();
+    }
+
+    fn lock_unanswered(&self) -> std::sync::MutexGuard<'_, VecDeque<(u64, std::time::Instant)>> {
+        self.unanswered.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// The event `timestamp` goes on the pipe.
+    fn on_the_pipe(&self, timestamp: u64) {
+        self.lock_unanswered()
+            .push_back((timestamp, std::time::Instant::now()));
+    }
+
+    /// vauban-audit answers in order: the events before `timestamp` still
+    /// without an answer went with a vauban-audit that stopped.
+    fn off_the_pipe(&self, timestamp: u64) {
+        let mut lost = {
+            let mut q = self.lock_unanswered();
+            match q.iter().position(|(t, _)| *t == timestamp) {
+                Some(at) => q.drain(..=at).collect::<Vec<_>>(),
+                None => return,
+            }
+        };
+        lost.pop();
+        for (timestamp, _) in lost {
+            self.dropped.fetch_add(1, Ordering::Relaxed);
+            let total = WORM_DROPPED_TOTAL.fetch_add(1, Ordering::Relaxed) + 1;
+            error!(
+                timestamp,
+                total, "vauban-audit stopped without answering an MCP audit event"
+            );
+            self.answered(timestamp, false);
+        }
+    }
+
+    /// Nothing waits for `tx`, in it, or for an answer.
+    fn is_all_told(&self, tx: &mpsc::Sender<Message>) -> bool {
+        self.lock().queue.is_empty()
+            && tx.capacity() == tx.max_capacity()
+            && self.lock_unanswered().is_empty()
+    }
+
+    /// vauban-audit has left an event unanswered for too long.
+    fn is_mute(&self) -> bool {
+        self.lock_unanswered()
+            .front()
+            .is_some_and(|(_, since)| since.elapsed() > AUDIT_ANSWER_WITHIN)
+    }
+
+    /// `true` unless vauban-audit is refusing events, or answers none. Then the event just
+    /// sent is its chance to answer: waits for an accepted one, for at
+    /// most the time an event may wait for room.
+    async fn confirmed(&self) -> bool {
+        let wait = Duration::from_millis(self.send_timeout_ms.load(Ordering::Relaxed));
+        tokio::time::timeout(wait, async {
+            loop {
+                let accepted = self.accepting.notified();
+                tokio::pin!(accepted);
+                accepted.as_mut().enable();
+                if !self.refusing.load(Ordering::SeqCst) && !self.is_mute() {
+                    return;
+                }
+                accepted.await;
+            }
+        })
+        .await
+        .is_ok()
+    }
+
+    /// Keep an event the closed channel refused. True when it is queued.
+    fn park_locked(
+        &self,
+        st: &mut OverflowState,
+        event_type: AuditEventType,
+        msg: Message,
+    ) -> bool {
         if st.queue.len() >= WORM_OVERFLOW_MAX {
             self.note_refused(event_type, "overflow full");
-            return;
+            return false;
         }
         st.queue.push_back(Queued {
             event_type,
@@ -166,6 +688,7 @@ impl WormOverflow {
             ack: None,
         });
         self.note_refused(event_type, "audit channel closed");
+        true
     }
 
     fn fail_waiters(&self, st: &mut OverflowState, why: &'static str) {
@@ -183,15 +706,18 @@ impl WormOverflow {
         tx: &mpsc::Sender<Message>,
         event_type: AuditEventType,
         mut msg: Message,
-    ) -> Result<(), &'static str> {
+    ) -> Result<(), WormRefused> {
         let (ack_rx, start_drain) = {
             let mut st = self.lock();
             if st.queue.is_empty() && !st.running {
                 match tx.try_send(msg) {
                     Ok(()) => return Ok(()),
                     Err(TrySendError::Closed(returned)) => {
-                        self.park_locked(&mut st, event_type, returned);
-                        return Err("audit channel closed");
+                        let kept = self.park_locked(&mut st, event_type, returned);
+                        return Err(WormRefused {
+                            why: "audit channel closed",
+                            kept,
+                        });
                     }
                     Err(TrySendError::Full(returned)) => msg = returned,
                 }
@@ -199,7 +725,10 @@ impl WormOverflow {
             if st.queue.len() >= WORM_OVERFLOW_MAX {
                 drop(st);
                 self.note_refused(event_type, "overflow full");
-                return Err("overflow full");
+                return Err(WormRefused {
+                    why: "overflow full",
+                    kept: false,
+                });
             }
             let (ack_tx, ack_rx) = oneshot::channel();
             st.queue.push_back(Queued {
@@ -211,7 +740,10 @@ impl WormOverflow {
                 (ack_rx, false)
             } else if tokio::runtime::Handle::try_current().is_err() {
                 self.fail_waiters(&mut st, "no runtime to wait for room");
-                return Err("no runtime to wait for room");
+                return Err(WormRefused {
+                    why: "no runtime to wait for room",
+                    kept: true,
+                });
             } else {
                 st.running = true;
                 (ack_rx, true)
@@ -222,28 +754,33 @@ impl WormOverflow {
             let tx = tx.clone();
             tokio::spawn(async move { this.drain(tx).await });
         }
+        // A waiter is refused only with its event put back in the queue.
         match ack_rx.await {
             Ok(Ok(())) => Ok(()),
-            Ok(Err(why)) => Err(why),
-            Err(_closed) => Err("audit drain dropped the waiter"),
+            Ok(Err(why)) => Err(WormRefused { why, kept: true }),
+            Err(_closed) => Err(WormRefused {
+                why: "audit drain dropped the waiter",
+                kept: false,
+            }),
         }
     }
 
     async fn drain(self: &Arc<Self>, tx: mpsc::Sender<Message>) {
         let wait = Duration::from_millis(self.send_timeout_ms.load(Ordering::Relaxed));
         loop {
-            let queued = {
+            {
                 let mut st = self.lock();
-                match st.queue.pop_front() {
-                    Some(item) => item,
-                    None => {
-                        st.running = false;
-                        return;
-                    }
+                if st.queue.is_empty() {
+                    st.running = false;
+                    return;
                 }
-            };
+            }
+            // An event leaves the queue once there is room for it.
             match tokio::time::timeout(wait, tx.reserve()).await {
                 Ok(Ok(permit)) => {
+                    let Some(queued) = self.lock().queue.pop_front() else {
+                        continue;
+                    };
                     permit.send(queued.msg);
                     if let Some(ack) = queued.ack {
                         let _ = ack.send(Ok(()));
@@ -251,17 +788,16 @@ impl WormOverflow {
                 }
                 Ok(Err(_closed)) => {
                     let mut st = self.lock();
-                    st.queue.push_front(queued);
                     self.fail_waiters(&mut st, "audit channel closed");
                     st.running = false;
                     return;
                 }
                 Err(_elapsed) => {
+                    // Their callers are refused; the events still leave, in
+                    // order, once there is room: nothing else may come after
+                    // them to push them out.
                     let mut st = self.lock();
-                    st.queue.push_front(queued);
                     self.fail_waiters(&mut st, "timed out waiting for room");
-                    st.running = false;
-                    return;
                 }
             }
         }
@@ -273,15 +809,47 @@ impl WormOverflow {
     }
 }
 
+/// How long a process that ends by itself waits for vauban-audit.
+pub(crate) const LAST_WORDS: Duration = Duration::from_secs(2);
+
 impl McpAudit {
     pub fn from_env(lease_tx: Option<RecordingLeaseTx>) -> Self {
         Self::with_recording(McpRecording::from_env(lease_tx))
+    }
+
+    /// Wait until vauban-audit has answered every event this process
+    /// accepted, `within` at most. `false`: some may be lost with it.
+    pub(crate) async fn all_told(&self, within: Duration) -> bool {
+        let Some(tx) = &self.inner.audit_tx else {
+            return true;
+        };
+        let told = async {
+            // Twice: an event is in neither place while the writer takes it.
+            let mut looks = 0;
+            while looks < 2 {
+                looks = if self.inner.worm.is_all_told(tx) {
+                    looks + 1
+                } else {
+                    0
+                };
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::time::timeout(within, told).await.is_ok()
     }
 
     /// Hub over an explicit recording root, without the environment.
     #[cfg(test)]
     pub(crate) fn with_recording_dir(dir: std::path::PathBuf) -> Self {
         Self::with_recording(McpRecording::with_storage(dir, None))
+    }
+
+    /// As when vauban-audit refuses events: they leave, none is accepted.
+    #[cfg(test)]
+    pub(crate) fn refuse_events(&self) {
+        let worm = &self.inner.worm;
+        worm.send_timeout_ms.store(50, Ordering::Relaxed);
+        worm.refusing.store(true, Ordering::SeqCst);
     }
 
     /// Test helper: inject a recording hub (failing FD lease, temp dir, …).
@@ -293,6 +861,11 @@ impl McpAudit {
                 recording,
                 last_ts: AtomicU64::new(0),
                 worm: WormOverflow::new(),
+                coalesced: Arc::default(),
+                jsonl_coalesced: Arc::default(),
+                clock: Clock::default(),
+                sealing: Arc::default(),
+                web: Arc::default(),
             }),
         }
     }
@@ -323,8 +896,23 @@ impl McpAudit {
                 recording: self.inner.recording.clone(),
                 last_ts: AtomicU64::new(self.inner.last_ts.load(Ordering::SeqCst)),
                 worm: Arc::clone(&self.inner.worm),
+                coalesced: Arc::clone(&self.inner.coalesced),
+                jsonl_coalesced: Arc::clone(&self.inner.jsonl_coalesced),
+                clock: self.inner.clock.clone(),
+                sealing: Arc::clone(&self.inner.sealing),
+                web: Arc::clone(&self.inner.web),
             }),
         }
+    }
+
+    /// Tell web the digests of every recording sealed from now on.
+    pub fn tell_web(&self, tx: mpsc::UnboundedSender<Message>) {
+        let _ = self.inner.web.set(tx);
+    }
+
+    /// The visit's recording reached its cap.
+    pub fn recording_full(&self, session_id: &str) -> bool {
+        self.inner.recording.is_full(session_id)
     }
 
     #[cfg(test)]
@@ -333,7 +921,7 @@ impl McpAudit {
     }
 
     #[cfg(test)]
-    fn set_worm_send_timeout(&self, d: Duration) {
+    pub(crate) fn set_worm_send_timeout(&self, d: Duration) {
         self.inner
             .worm
             .send_timeout_ms
@@ -354,12 +942,88 @@ impl McpAudit {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0);
-        self.inner
-            .last_ts
-            .try_update(Ordering::SeqCst, Ordering::SeqCst, |prev| {
-                Some(now.max(prev + 1))
-            })
-            .unwrap_or(now)
+        // The atomic gives back the value before: this line's own time is the
+        // one it wrote.
+        let last = &self.inner.last_ts;
+        let next = |prev: u64| now.max(prev + 1);
+        let prev = last.try_update(Ordering::SeqCst, Ordering::SeqCst, |prev| Some(next(prev)));
+        next(prev.unwrap_or_else(|same| same))
+    }
+
+    /// The clock the WORM coalescing reads.
+    #[cfg(test)]
+    pub(crate) fn clock(&self) -> &Clock {
+        &self.inner.clock
+    }
+
+    /// The WORM copy of a line, unless it is a retryable refusal
+    /// ([`is_retryable_refusal`]) past the visit's share of the window
+    /// ([`THROTTLE_WORM_PER_WINDOW`]); the first such line of a new window
+    /// brings the last one's counts. Counts the audit pipe lost go back to
+    /// the window. The line itself is already in the visit's JSONL.
+    async fn emit_worm_coalesced(
+        &self,
+        event_type: AuditEventType,
+        user_id: Option<String>,
+        session_id: &str,
+        decision: &str,
+        reason: &str,
+        details: Value,
+    ) -> std::io::Result<()> {
+        if is_retryable_refusal(decision, reason) {
+            let now = self.inner.clock.now();
+            match self.inner.coalesced.gate(session_id, decision, reason, now) {
+                CoalescedWorm::Skip => return Ok(()),
+                CoalescedWorm::SummaryThenSend(counts) => {
+                    if let Err(refused) = self
+                        .emit_coalesced_summary(session_id, user_id.clone(), &counts)
+                        .await
+                    {
+                        // This line did not leave either: it is counted.
+                        let mut owed = if refused.kept {
+                            Suppressed::new()
+                        } else {
+                            counts
+                        };
+                        let own = (decision.to_string(), reason.to_string());
+                        *owed.entry(own).or_default() += 1;
+                        self.give_back(session_id, owed);
+                        return Err(refused.into());
+                    }
+                }
+                CoalescedWorm::Send => {}
+            }
+        }
+        self.emit_worm(event_type, user_id, Some(session_id.to_string()), details)
+            .await
+    }
+
+    /// The counts of a summary the audit pipe lost go back to the visit's
+    /// window. A visit that ended meanwhile takes none back: the count is
+    /// logged as lost, never dropped silently. Returns the count lost.
+    fn give_back(&self, session_id: &str, counts: Suppressed) -> u64 {
+        let suppressed: u64 = counts.values().sum();
+        if self.inner.coalesced.restore(session_id, counts) {
+            return 0;
+        }
+        error!(
+            session_id,
+            suppressed, "MCP coalesced count lost: the visit ended before the audit pipe took it"
+        );
+        suppressed
+    }
+
+    /// The counts of the retryable refused lines a window kept out of the
+    /// WORM log.
+    async fn emit_coalesced_summary(
+        &self,
+        session_id: &str,
+        user_id: Option<String>,
+        counts: &Suppressed,
+    ) -> Result<(), WormRefused> {
+        let (event_type, ev) = coalesced_summary(session_id, counts);
+        self.send_worm(event_type, user_id, Some(session_id.to_string()), ev)
+            .await
     }
 
     async fn emit_worm(
@@ -369,7 +1033,7 @@ impl McpAudit {
         session_id: Option<String>,
         details: Value,
     ) -> std::io::Result<()> {
-        let Some(tx) = self.inner.audit_tx.clone() else {
+        if self.inner.audit_tx.is_none() {
             self.inner
                 .worm
                 .note_refused(event_type, "audit ipc not attached");
@@ -377,27 +1041,131 @@ impl McpAudit {
                 std::io::ErrorKind::NotConnected,
                 "audit ipc not attached",
             ));
+        }
+        self.send_worm(event_type, user_id, session_id, details)
+            .await
+            .map_err(Into::into)
+    }
+
+    /// [`Self::emit_worm`], and wait until vauban-audit wrote the event: for
+    /// what is applied only once it is recorded. An error does not say the
+    /// line will never be written (it may still be queued, or answered
+    /// late): the caller corrects it.
+    async fn emit_worm_written(
+        &self,
+        event_type: AuditEventType,
+        user_id: Option<String>,
+        session_id: Option<String>,
+        details: Value,
+    ) -> std::io::Result<()> {
+        let worm = &self.inner.worm;
+        let timestamp = self.next_timestamp();
+        let answer = worm.await_answer(timestamp);
+        if let Err(refused) = self
+            .send_worm_at(timestamp, event_type, user_id, session_id, details)
+            .await
+        {
+            worm.answered(timestamp, false);
+            return Err(refused.into());
+        }
+        #[cfg(test)]
+        worm.answer_without_a_pipe(timestamp);
+        match tokio::time::timeout(DECISION_ANSWER_WAIT, answer).await {
+            Ok(Ok(true)) => Ok(()),
+            Ok(_) => Err(std::io::Error::other("vauban-audit did not write it")),
+            Err(_) => {
+                worm.answered(timestamp, false);
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "vauban-audit did not answer",
+                ))
+            }
+        }
+    }
+
+    /// [`Self::emit_worm`], saying whether a refused event is still queued.
+    async fn send_worm(
+        &self,
+        event_type: AuditEventType,
+        user_id: Option<String>,
+        session_id: Option<String>,
+        details: Value,
+    ) -> Result<(), WormRefused> {
+        let timestamp = self.next_timestamp();
+        self.send_worm_at(timestamp, event_type, user_id, session_id, details)
+            .await
+    }
+
+    async fn send_worm_at(
+        &self,
+        timestamp: u64,
+        event_type: AuditEventType,
+        user_id: Option<String>,
+        session_id: Option<String>,
+        details: Value,
+    ) -> Result<(), WormRefused> {
+        let Some(tx) = self.inner.audit_tx.clone() else {
+            self.inner
+                .worm
+                .note_refused(event_type, "audit ipc not attached");
+            return Err(WormRefused {
+                why: "audit ipc not attached",
+                kept: false,
+            });
         };
-        let redacted = redact_sensitive_json(&details);
-        let details_s = redacted.to_string();
+        let Some(details_s) = worm_details(redact_sensitive_json(&details)) else {
+            let why = "audit event too large";
+            self.inner.worm.note_refused(event_type, why);
+            return Err(WormRefused { why, kept: false });
+        };
         let msg = Message::AuditEvent {
-            timestamp: self.next_timestamp(),
+            timestamp,
             event_type,
             user_id,
             session_id,
             source_ip: None,
             details: details_s,
         };
-        self.inner
-            .worm
-            .accept(&tx, event_type, msg)
-            .await
-            .map_err(std::io::Error::other)
+        self.inner.worm.accept(&tx, event_type, msg).await
     }
 
     /// Append one redacted JSONL line and sync. Spec: sync before client success.
     pub fn append_jsonl(&self, session_id: &str, event: Value) -> std::io::Result<()> {
         self.inner.recording.append_jsonl(session_id, event)
+    }
+
+    /// The JSONL line of a refused request, unless it is a retryable
+    /// refusal ([`is_coalesced_jsonl_refusal`]) past the visit's share of
+    /// the window ([`THROTTLE_WORM_PER_WINDOW`]): then it is only counted.
+    /// The first such line of a new window brings the last one's counts,
+    /// in the coalesced line the WORM log reads; counts a refused write
+    /// lost go back to the window.
+    fn append_refusal_jsonl(
+        &self,
+        session_id: &str,
+        decision: &str,
+        reason: &str,
+        event: Value,
+    ) -> std::io::Result<()> {
+        if is_coalesced_jsonl_refusal(decision, reason) {
+            let now = self.inner.clock.now();
+            match self
+                .inner
+                .jsonl_coalesced
+                .gate(session_id, decision, reason, now)
+            {
+                CoalescedWorm::Skip => return Ok(()),
+                CoalescedWorm::SummaryThenSend(counts) => {
+                    let (_, summary) = coalesced_summary(session_id, &counts);
+                    if let Err(e) = self.append_jsonl(session_id, summary) {
+                        self.inner.jsonl_coalesced.restore(session_id, counts);
+                        return Err(e);
+                    }
+                }
+                CoalescedWorm::Send => {}
+            }
+        }
+        self.append_jsonl(session_id, event)
     }
 
     /// Security events also reach the WORM log, so the relay goes on; a lost
@@ -407,6 +1175,12 @@ impl McpAudit {
             JSONL_APPEND_FAILED_TOTAL.fetch_add(1, Ordering::Relaxed);
             error!(session_id, error = %e, "security event not appended to the visit JSONL");
         }
+    }
+
+    /// The visit is about to be known and its recording is not open yet
+    /// (`McpRecording::expect_session`).
+    pub fn expect_recording(&self, session_id: &str) {
+        self.inner.recording.expect_session(session_id);
     }
 
     pub async fn record_session_opened(
@@ -431,7 +1205,8 @@ impl McpAudit {
             m.insert("session_id".into(), json!(session_id));
             m.insert("event".into(), json!("session_open"));
         }
-        if let Err(e) = self.append_jsonl(session_id, ev.clone()) {
+        if let Err(e) = self.inner.recording.opened(session_id, ev.clone()) {
+            JSONL_APPEND_FAILED_TOTAL.fetch_add(1, Ordering::Relaxed);
             error!(session_id, error = %e, "JSONL session_open write failed");
             self.inner.recording.abort_session(session_id);
             return Err(e);
@@ -443,6 +1218,9 @@ impl McpAudit {
             ev,
         )
         .await?;
+        if !self.inner.worm.confirmed().await {
+            return Err(std::io::Error::other(AUDIT_REFUSES_EVENTS));
+        }
         Ok(())
     }
 
@@ -472,7 +1250,14 @@ impl McpAudit {
         args: Option<&Value>,
         response: Option<&Value>,
     ) -> std::io::Result<()> {
-        let args_r = args.map(redact_sensitive_json);
+        // A refused call keeps only the size and digest of what was sent:
+        // a secret tried on a refused tool is never recorded, and a flood
+        // of refused calls cannot fill the record with payloads.
+        let args_r = match args {
+            Some(a) if REFUSED_DECISIONS.contains(&decision) => Some(args_digest(a)),
+            Some(a) => Some(redact_sensitive_json(a)),
+            None => None,
+        };
         let resp_r = response.map(redact_response);
         let event = json!({
             "ts": Self::rfc3339_now(),
@@ -484,27 +1269,40 @@ impl McpAudit {
             "args": args_r,
             "response": resp_r,
         });
-        self.append_jsonl(session_id, event.clone())?;
+        let mut event = event;
+        let line = event.clone();
+        let written = self.append_refusal_jsonl(session_id, decision, reason_code, line);
+        if let Err(e) = &written {
+            if !is_refusal(decision) {
+                return written;
+            }
+            note_missed_line(session_id, e, &mut event);
+        }
 
         let event_type = match decision {
             "deny" | "hitl_deny" | "suspended" => AuditEventType::McpToolCallDenied,
             "throttle" => AuditEventType::McpToolCallThrottled,
             "hitl_pending" => AuditEventType::McpHitlPending,
-            "hitl_allow" => AuditEventType::McpToolCallAllowed,
             _ => AuditEventType::McpToolCallAllowed,
         };
-        self.emit_worm(
+        let told = self.emit_worm_coalesced(
             event_type,
             user_id.map(str::to_string),
-            Some(session_id.to_string()),
+            session_id,
+            decision,
+            reason_code,
             event,
-        )
-        .await?;
-        Ok(())
+        );
+        // The journal's own error first: it is why the caller refuses.
+        let told = told.await;
+        written.and(told)
     }
 
     /// Phase 1 of an allowed tools/call: synced before any upstream byte.
-    /// Err → the caller must refuse without contacting the upstream.
+    /// Err → the caller must refuse without contacting the upstream, also
+    /// while vauban-audit refuses events.
+    /// `forwarded`: what else of the body the server receives
+    /// (`request_body::recorded_fields`).
     pub async fn record_tool_call_intent(
         &self,
         session_id: &str,
@@ -512,8 +1310,9 @@ impl McpAudit {
         tool_name: &str,
         decision: &str,
         args: Option<&Value>,
+        forwarded: serde_json::Map<String, Value>,
     ) -> std::io::Result<()> {
-        let event = json!({
+        let mut event = json!({
             "ts": Self::rfc3339_now(),
             "session_id": session_id,
             "event": "tools/call",
@@ -522,6 +1321,15 @@ impl McpAudit {
             "decision": decision,
             "args": args.map(redact_sensitive_json),
         });
+        // The agent writes the text the masks are found in: the record says
+        // how much they hide, and whether it reads like a command.
+        if let Some((chars, commands)) = args.and_then(shared::mcp_args_view::masked_part) {
+            event["args_masked_chars"] = json!(chars);
+            event["args_masked_commands"] = json!(commands);
+        }
+        if let Value::Object(m) = &mut event {
+            m.extend(forwarded);
+        }
         self.append_jsonl(session_id, event.clone())?;
         self.emit_worm(
             AuditEventType::McpToolCallAllowed,
@@ -530,10 +1338,16 @@ impl McpAudit {
             event,
         )
         .await?;
+        if !self.inner.worm.confirmed().await {
+            return Err(std::io::Error::other(AUDIT_REFUSES_EVENTS));
+        }
         Ok(())
     }
 
     /// Phase 2: what the upstream did with the call announced by the intent.
+    /// `rpc_id` is the request's: with it, two identical calls made at once
+    /// each keep their own result.
+    #[allow(clippy::too_many_arguments)]
     pub async fn record_tool_call_result(
         &self,
         session_id: &str,
@@ -542,28 +1356,58 @@ impl McpAudit {
         outcome: ToolCallOutcome,
         reason_code: &str,
         response: Option<&Value>,
+        rpc_id: &Value,
     ) -> std::io::Result<()> {
         let event = json!({
             "ts": Self::rfc3339_now(),
             "session_id": session_id,
             "event": "tools/call",
             "phase": TOOL_CALL_PHASE_RESULT,
+            "rpc_id": crate::request_body::recorded_id(rpc_id),
             "tool_name": tool_name,
             "outcome": outcome.as_str(),
             "reason_code": reason_code,
             "response": response.map(redact_response),
         });
-        self.append_jsonl(session_id, event.clone())?;
-        if outcome != ToolCallOutcome::Ok {
-            self.emit_worm(
-                AuditEventType::McpToolCallUpstreamFailed,
-                user_id.map(str::to_string),
-                Some(session_id.to_string()),
-                event,
-            )
-            .await?;
+        let event_type = match outcome {
+            ToolCallOutcome::Ok => AuditEventType::McpToolCallAllowed,
+            ToolCallOutcome::Refused => AuditEventType::McpToolCallDenied,
+            ToolCallOutcome::UpstreamError
+            | ToolCallOutcome::Timeout
+            | ToolCallOutcome::Unknown => AuditEventType::McpToolCallUpstreamFailed,
+        };
+        // Owed whatever the cap: the intent is on record, so is its result.
+        if let Err(e) = self.inner.recording.append_owed(session_id, event.clone()) {
+            // The recording was sealed while the call ran (the visit ended,
+            // its recording full): the result still reaches the WORM log,
+            // saying why it is missing from the visit's JSONL.
+            JSONL_APPEND_FAILED_TOTAL.fetch_add(1, Ordering::Relaxed);
+            error!(session_id, error = %e, "tool call result not appended to the visit JSONL");
+            let mut kept = event;
+            kept["jsonl_error"] = json!(e.to_string());
+            if let Err(w) = self
+                .emit_worm(
+                    event_type,
+                    user_id.map(str::to_string),
+                    Some(session_id.to_string()),
+                    kept,
+                )
+                .await
+            {
+                error!(session_id, error = %w, "tool call result refused by the WORM log too");
+            }
+            return Err(e);
         }
-        Ok(())
+        if matches!(outcome, ToolCallOutcome::Ok) {
+            return Ok(());
+        }
+        self.emit_worm(
+            event_type,
+            user_id.map(str::to_string),
+            Some(session_id.to_string()),
+            event,
+        )
+        .await
     }
 
     /// A live upstream definition no longer matches the approved
@@ -595,6 +1439,58 @@ impl McpAudit {
         Ok(())
     }
 
+    /// A server sent more change signals in a minute than
+    /// `server_watch::NOISY_SIGNALS_PER_MINUTE` (once per hour per server).
+    pub async fn record_server_noisy(
+        &self,
+        session_id: &str,
+        user_id: Option<&str>,
+        asset_id: &str,
+        per_minute_above: u32,
+    ) -> std::io::Result<()> {
+        let ev = json!({
+            "ts": Self::rfc3339_now(),
+            "session_id": session_id,
+            "event": "mcp_server_noisy",
+            "asset_id": asset_id,
+            "signals_per_minute_above": per_minute_above,
+        });
+        self.append_security_event(session_id, ev.clone());
+        self.emit_worm(
+            AuditEventType::McpToolDefinitionDrift,
+            user_id.map(str::to_string),
+            Some(session_id.to_string()),
+            ev,
+        )
+        .await
+    }
+
+    /// A server whose tools cannot be compared: every tool of it is
+    /// refused until a comparison succeeds. JSONL and WORM.
+    pub async fn record_server_unverifiable(
+        &self,
+        session_id: &str,
+        user_id: Option<&str>,
+        asset_id: &str,
+        detail: &str,
+    ) -> std::io::Result<()> {
+        let ev = json!({
+            "ts": Self::rfc3339_now(),
+            "session_id": session_id,
+            "event": "mcp_server_unverifiable",
+            "asset_id": asset_id,
+            "detail": detail,
+        });
+        self.append_security_event(session_id, ev.clone());
+        self.emit_worm(
+            AuditEventType::McpToolDefinitionDrift,
+            user_id.map(str::to_string),
+            Some(session_id.to_string()),
+            ev,
+        )
+        .await
+    }
+
     pub fn record_method(
         &self,
         session_id: &str,
@@ -612,6 +1508,50 @@ impl McpAudit {
             }
         }
         self.append_jsonl(session_id, event)
+    }
+
+    /// A refused request other than `tools/call`: its line (as
+    /// [`Self::record_method`]) also reaches the WORM log, coalesced like a
+    /// refused call ([`is_retryable_refusal`]), so a refusal is never
+    /// traced in the visit's JSONL alone. `extra` carries `decision` and
+    /// `reason`.
+    pub async fn record_method_refused(
+        &self,
+        session_id: &str,
+        user_id: Option<&str>,
+        event: &str,
+        extra: Value,
+    ) -> std::io::Result<()> {
+        let mut line = json!({
+            "ts": Self::rfc3339_now(),
+            "session_id": session_id,
+            "event": event,
+        });
+        if let (Value::Object(dst), Value::Object(src)) = (&mut line, extra) {
+            dst.extend(src);
+        }
+        let decision = line["decision"].as_str().unwrap_or_default().to_string();
+        let reason = line["reason"].as_str().unwrap_or_default().to_string();
+        let written = self.append_refusal_jsonl(session_id, &decision, &reason, line.clone());
+        if let Err(e) = &written {
+            note_missed_line(session_id, e, &mut line);
+        }
+        let event_type = match decision.as_str() {
+            "throttle" => AuditEventType::McpToolCallThrottled,
+            "upstream_error" => AuditEventType::McpToolCallUpstreamFailed,
+            _ => AuditEventType::McpToolCallDenied,
+        };
+        let told = self.emit_worm_coalesced(
+            event_type,
+            user_id.map(str::to_string),
+            session_id,
+            &decision,
+            &reason,
+            line,
+        );
+        // The journal's own error first: it is why the caller refuses.
+        let told = told.await;
+        written.and(told)
     }
 
     pub async fn record_privilege_escalation(
@@ -639,6 +1579,99 @@ impl McpAudit {
         )
         .await?;
         Ok(())
+    }
+
+    /// An open whose bearer or identity key is missing, in clear, or not
+    /// this asset's: no label (an SSH password), another asset's, the
+    /// asset's other secret, an unreadable label, or a ciphertext the
+    /// vault's key does not open (`reason: "vault_refused_seal"`). Never
+    /// the ciphertext nor the opened text. WORM only: the visit has no
+    /// recording.
+    pub async fn record_secret_refused(
+        &self,
+        session_id: &str,
+        user_id: &str,
+        asset_id: &str,
+        refused: &crate::vault::SecretRefused,
+    ) -> std::io::Result<()> {
+        self.emit_secret_refused(session_id, user_id, asset_id, refused, false)
+            .await
+    }
+
+    /// The same refusal on an admin's discovery (`McpDiscover`): the line
+    /// of an open plus `"discovery": true`. Never the ciphertext.
+    pub async fn record_discover_secret_refused(
+        &self,
+        session_id: &str,
+        user_id: &str,
+        asset_id: &str,
+        refused: &crate::vault::SecretRefused,
+    ) -> std::io::Result<()> {
+        self.emit_secret_refused(session_id, user_id, asset_id, refused, true)
+            .await
+    }
+
+    async fn emit_secret_refused(
+        &self,
+        session_id: &str,
+        user_id: &str,
+        asset_id: &str,
+        refused: &crate::vault::SecretRefused,
+        discovery: bool,
+    ) -> std::io::Result<()> {
+        let mut ev = json!({
+            "ts": Self::rfc3339_now(),
+            "session_id": session_id,
+            "event": "mcp_secret_refused",
+            "reason_code": "mcp_secret_not_sealed_for_asset",
+            "asset_id": asset_id,
+            "secret_kind": refused.secret.as_str(),
+            "reason": refused.reason,
+        });
+        if discovery {
+            ev["discovery"] = json!(true);
+        }
+        self.emit_worm(
+            AuditEventType::McpPrivilegeEscalationAttempt,
+            Some(user_id.to_string()),
+            Some(session_id.to_string()),
+            ev,
+        )
+        .await
+    }
+
+    /// A secret the vault did not open for a reason other than its key:
+    /// `reason: "vault_error"` (a capability denied, an unknown key
+    /// version) or `"vault_unavailable"` (its pipe closed or stalled past
+    /// the deadline). The open fails closed and this line says so, as an
+    /// access denied, never as a forgery. `"discovery": true` on an
+    /// admin's discovery. Never the ciphertext nor the vault's sentence.
+    pub async fn record_secret_unopened(
+        &self,
+        session_id: &str,
+        user_id: &str,
+        asset_id: &str,
+        unopened: &crate::vault::SecretRefused,
+        discovery: bool,
+    ) -> std::io::Result<()> {
+        let mut ev = json!({
+            "ts": Self::rfc3339_now(),
+            "session_id": session_id,
+            "event": SECRET_UNOPENED_EVENT,
+            "asset_id": asset_id,
+            "secret_kind": unopened.secret.as_str(),
+            "reason": unopened.reason,
+        });
+        if discovery {
+            ev["discovery"] = json!(true);
+        }
+        self.emit_worm(
+            AuditEventType::AccessDenied,
+            Some(user_id.to_string()),
+            Some(session_id.to_string()),
+            ev,
+        )
+        .await
     }
 
     /// Envelope `alert` path: WORM `mcp_envelope_threshold` (dedup done by caller).
@@ -694,6 +1727,30 @@ impl McpAudit {
         Ok(())
     }
 
+    /// Corrects a pause recorded before it applied, which the audit did not
+    /// confirm: the visit goes on.
+    pub async fn record_session_suspend_not_applied(
+        &self,
+        session_id: &str,
+        user_id: Option<&str>,
+        actor_user_id: Option<&str>,
+    ) -> std::io::Result<()> {
+        let ev = json!({
+            "ts": Self::rfc3339_now(),
+            "session_id": session_id,
+            "event": "mcp_session_suspend_not_applied",
+            "actor_user_id": actor_user_id,
+        });
+        self.append_security_event(session_id, ev.clone());
+        self.emit_worm(
+            AuditEventType::McpSessionSuspended,
+            user_id.map(str::to_string),
+            Some(session_id.to_string()),
+            ev,
+        )
+        .await
+    }
+
     pub async fn record_session_resumed(
         &self,
         session_id: &str,
@@ -707,7 +1764,7 @@ impl McpAudit {
             "actor_user_id": actor_user_id,
         });
         self.append_security_event(session_id, ev.clone());
-        self.emit_worm(
+        self.emit_worm_written(
             AuditEventType::McpSessionResumed,
             user_id.map(str::to_string),
             Some(session_id.to_string()),
@@ -715,6 +1772,30 @@ impl McpAudit {
         )
         .await?;
         Ok(())
+    }
+
+    /// Corrects a resume recorded before it applied whose visit ended (or
+    /// was resumed) meanwhile: nothing was resumed.
+    pub async fn record_session_resume_not_applied(
+        &self,
+        session_id: &str,
+        user_id: Option<&str>,
+        actor_user_id: &str,
+    ) -> std::io::Result<()> {
+        let ev = json!({
+            "ts": Self::rfc3339_now(),
+            "session_id": session_id,
+            "event": "mcp_session_resume_not_applied",
+            "actor_user_id": actor_user_id,
+        });
+        self.append_security_event(session_id, ev.clone());
+        self.emit_worm(
+            AuditEventType::McpSessionResumed,
+            user_id.map(str::to_string),
+            Some(session_id.to_string()),
+            ev,
+        )
+        .await
     }
 
     pub async fn record_hitl_pending(
@@ -746,6 +1827,32 @@ impl McpAudit {
         Ok(())
     }
 
+    /// Closes a request recorded and never opened: the audit did not confirm
+    /// it, or its agent left meanwhile.
+    pub async fn record_hitl_not_opened(
+        &self,
+        session_id: &str,
+        user_id: Option<&str>,
+        pending_id: &str,
+    ) -> std::io::Result<()> {
+        let ev = json!({
+            "ts": Self::rfc3339_now(),
+            "session_id": session_id,
+            "event": "mcp_hitl_pending_not_opened",
+            "pending_id": pending_id,
+        });
+        self.append_security_event(session_id, ev.clone());
+        self.emit_worm(
+            AuditEventType::McpHitlPending,
+            user_id.map(str::to_string),
+            Some(session_id.to_string()),
+            ev,
+        )
+        .await
+    }
+
+    /// `overridden`: why an approval was recorded as a denial (the plan
+    /// could not be sealed, another mission of the visit is active).
     #[allow(clippy::too_many_arguments)]
     pub async fn record_hitl_decided(
         &self,
@@ -756,8 +1863,9 @@ impl McpAudit {
         actor_user_id: &str,
         mandate_id: &str,
         sealed_digest: &str,
+        overridden: Option<&str>,
     ) -> std::io::Result<()> {
-        let ev = json!({
+        let mut ev = json!({
             "ts": Self::rfc3339_now(),
             "session_id": session_id,
             "event": "mcp_hitl_decided",
@@ -767,8 +1875,11 @@ impl McpAudit {
             "mandate_id": mandate_id,
             "sealed_digest": sealed_digest,
         });
+        if let Some(why) = overridden {
+            ev["overridden"] = json!(why);
+        }
         self.append_security_event(session_id, ev.clone());
-        self.emit_worm(
+        self.emit_worm_written(
             AuditEventType::McpHitlDecided,
             user_id.map(str::to_string),
             Some(session_id.to_string()),
@@ -776,6 +1887,35 @@ impl McpAudit {
         )
         .await?;
         Ok(())
+    }
+
+    /// Corrects a HITL decision recorded before it applied whose call
+    /// stopped waiting meanwhile (the visit ended, the call expired):
+    /// nothing was decided.
+    pub async fn record_hitl_decided_not_applied(
+        &self,
+        session_id: &str,
+        user_id: Option<&str>,
+        pending_id: &str,
+        decision: &str,
+        actor_user_id: &str,
+    ) -> std::io::Result<()> {
+        let ev = json!({
+            "ts": Self::rfc3339_now(),
+            "session_id": session_id,
+            "event": "mcp_hitl_decided_not_applied",
+            "pending_id": pending_id,
+            "decision": decision,
+            "actor_user_id": actor_user_id,
+        });
+        self.append_security_event(session_id, ev.clone());
+        self.emit_worm(
+            AuditEventType::McpHitlDecided,
+            user_id.map(str::to_string),
+            Some(session_id.to_string()),
+            ev,
+        )
+        .await
     }
 
     pub async fn record_hitl_expired(
@@ -828,7 +1968,14 @@ impl McpAudit {
         Ok(())
     }
 
-    /// Finalize JSONL + meta.json → WORM `McpRecordingFinalized`.
+    /// Wait until every recording being ended is sealed.
+    pub async fn sealed(&self) {
+        while self.inner.sealing.load(Ordering::SeqCst) > 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }
+
+    /// [`Self::seal`] in a task of its own.
     pub fn finalize_recording(
         &self,
         session_id: &str,
@@ -840,48 +1987,153 @@ impl McpAudit {
         let sid = session_id.to_string();
         let uid = user_id.map(str::to_string);
         let reason = reason.to_string();
+        let sealing = Sealing::start(&self.inner.sealing);
         tokio::spawn(async move {
-            let stats = this.inner.recording.finalize(&sid, &reason, partial).await;
-            let Some(FinalizeStats {
-                blake3_hex,
-                cast_blake3_hex,
-                relative_jsonl,
-                relative_cast,
-                relative_meta,
-                total_bytes,
-                total_events,
-                partial,
-                equivalence_verified,
-            }) = stats
-            else {
-                debug!(session_id = %sid, "MCP finalize produced no stats (already finalized)");
-                return;
-            };
-            let details = json!({
-                "session_id": sid,
-                "path": relative_jsonl,
-                "cast_path": relative_cast,
-                "meta_path": relative_meta,
-                "blake3": blake3_hex,
-                "cast_blake3": cast_blake3_hex,
-                "equivalence_verified": equivalence_verified,
-                "total_bytes": total_bytes,
-                "total_events": total_events,
-                "partial": partial,
-                "reason": reason,
-            });
-            if let Err(e) = this
-                .emit_worm(
-                    AuditEventType::McpRecordingFinalized,
-                    uid,
-                    Some(sid.clone()),
-                    details,
-                )
+            let _sealing = sealing;
+            this.seal(sid, uid, &reason, partial).await;
+        });
+    }
+
+    /// Finalize JSONL + meta.json → WORM `McpRecordingFinalized`.
+    pub async fn seal(&self, sid: String, uid: Option<String>, reason: &str, partial: bool) {
+        // The refused lines the visit's last window kept out of the
+        // WORM log are counted before its end is.
+        let counts = self.inner.coalesced.take(&sid, self.inner.clock.now());
+        if !counts.is_empty()
+            && let Err(e) = self
+                .emit_coalesced_summary(&sid, uid.clone(), &counts)
                 .await
-            {
-                error!(session_id = %sid, error = %e, "MCP recording WORM finalize refused");
-            } else {
-                info!(session_id = %sid, "MCP recording WORM finalize emitted");
+        {
+            let suppressed: u64 = counts.values().sum();
+            error!(session_id = %sid, why = e.why, suppressed, "MCP coalesced count refused by the audit pipe");
+        }
+        // The refused lines its JSONL only counted are on record
+        // before its end, whatever the recording's cap.
+        let counts = self
+            .inner
+            .jsonl_coalesced
+            .take(&sid, self.inner.clock.now());
+        if !counts.is_empty() {
+            let (_, summary) = coalesced_summary(&sid, &counts);
+            if let Err(e) = self.inner.recording.append_owed(&sid, summary) {
+                JSONL_APPEND_FAILED_TOTAL.fetch_add(1, Ordering::Relaxed);
+                let suppressed: u64 = counts.values().sum();
+                error!(session_id = %sid, error = %e, suppressed, "MCP coalesced count not appended to the visit JSONL");
+            }
+        }
+        let stats = self.inner.recording.finalize(&sid, reason, partial).await;
+        let Some(FinalizeStats {
+            blake3_hex,
+            cast_blake3_hex,
+            relative_jsonl,
+            relative_cast,
+            relative_meta,
+            total_bytes,
+            total_events,
+            partial,
+            equivalence_verified,
+            refused_events,
+        }) = stats
+        else {
+            debug!(session_id = %sid, "MCP finalize produced no stats (already finalized)");
+            return;
+        };
+        if let Some(web) = self.inner.web.get() {
+            // A web that is gone reads them in `meta.json` when it is back.
+            let _ = web.send(Message::McpRecordingSealed {
+                session_id: sid.clone(),
+                journal_blake3: blake3_hex.clone(),
+                replay_blake3: cast_blake3_hex.clone(),
+            });
+        }
+        let details = json!({
+            "session_id": sid,
+            "path": relative_jsonl,
+            "cast_path": relative_cast,
+            "meta_path": relative_meta,
+            "blake3": blake3_hex,
+            "cast_blake3": cast_blake3_hex,
+            "equivalence_verified": equivalence_verified,
+            "total_bytes": total_bytes,
+            "total_events": total_events,
+            "partial": partial,
+            "refused_events": refused_events,
+            "reason": reason,
+        });
+        let line = SealLine {
+            session_id: sid,
+            user_id: uid,
+            details,
+        };
+        let Some(mut answer) = self.send_seal(&line).await else {
+            self.insist(line, None);
+            return;
+        };
+        // Sealed once vauban-audit has it: a proxy that stops now would
+        // leave with the line still in its queue.
+        match tokio::time::timeout(SEAL_ANSWER_WAIT, &mut answer).await {
+            Ok(Ok(true)) => {}
+            Ok(_) => self.insist(line, None),
+            Err(_) => self.insist(line, Some(answer)),
+        }
+    }
+
+    /// Send the line of a seal. Its answer, unless it is lost already.
+    async fn send_seal(&self, line: &SealLine) -> Option<oneshot::Receiver<bool>> {
+        let timestamp = self.next_timestamp();
+        let answer = self.inner.worm.await_answer(timestamp);
+        let sent = self
+            .send_worm_at(
+                timestamp,
+                AuditEventType::McpRecordingFinalized,
+                line.user_id.clone(),
+                Some(line.session_id.clone()),
+                line.details.clone(),
+            )
+            .await;
+        let sid = line.session_id.as_str();
+        match sent {
+            Ok(()) => info!(session_id = %sid, "MCP recording WORM finalize emitted"),
+            Err(e) => {
+                error!(session_id = %sid, error = %e.why, kept = e.kept, "MCP recording WORM finalize refused");
+                // Kept, it still leaves the queue once: it is not sent twice.
+                if !e.kept {
+                    self.inner.worm.answered(timestamp, false);
+                    return None;
+                }
+            }
+        }
+        Some(answer)
+    }
+
+    /// Send the line of a seal again until vauban-audit wrote it: without
+    /// it nothing says the recording was not changed since. In a task of its
+    /// own, which neither a visit nor the stop of the proxy waits for.
+    fn insist(&self, line: SealLine, mut answer: Option<oneshot::Receiver<bool>>) {
+        let Some(tx) = self.inner.audit_tx.clone() else {
+            return;
+        };
+        let this = self.clone();
+        tokio::spawn(async move {
+            let mut wait = SEAL_RETRY_FIRST;
+            loop {
+                // Bounded: a vauban-audit that stopped took the line with it.
+                if let Some(answer) = answer.take()
+                    && matches!(
+                        tokio::time::timeout(SEAL_RETRY_LAST, answer).await,
+                        Ok(Ok(true))
+                    )
+                {
+                    info!(session_id = %line.session_id, "MCP recording seal written by vauban-audit");
+                    return;
+                }
+                if tx.is_closed() {
+                    error!(session_id = %line.session_id, "MCP recording seal lost: vauban-audit is gone");
+                    return;
+                }
+                tokio::time::sleep(wait).await;
+                wait = (wait * 2).min(SEAL_RETRY_LAST);
+                answer = this.send_seal(&line).await;
             }
         });
     }
@@ -930,18 +2182,93 @@ pub fn open_audit_channel() -> Option<shared::ipc::IpcChannel> {
 }
 
 /// Spawn the Audit IPC drain task; return an mpsc sender for emitters.
-pub fn spawn_audit_writer(channel: shared::ipc::IpcChannel) -> mpsc::Sender<Message> {
+///
+/// vauban-audit answers every event with `AuditAck` or `AuditNack` on the
+/// same pipe. A reader thread consumes them: left unread, they fill the pipe
+/// and vauban-audit blocks on its write, which stops the audit of every
+/// service. A Nack is an event lost: it is counted, and `audit` lets no
+/// call through until vauban-audit accepts an event again.
+pub fn spawn_audit_writer(
+    channel: shared::ipc::IpcChannel,
+    audit: &McpAudit,
+) -> mpsc::Sender<Message> {
+    let worm = Arc::clone(&audit.inner.worm);
+    let sent = Arc::clone(&worm);
+    #[cfg(test)]
+    worm.piped.store(true, Ordering::SeqCst);
+    let channel = std::sync::Arc::new(channel);
+    let reader = std::sync::Arc::clone(&channel);
+    let spawned = std::thread::Builder::new()
+        .name("mcp-audit-acks".into())
+        .spawn(move || drain_audit_replies(&reader, &worm));
+    if let Err(e) = spawned {
+        warn!(error = %e, "MCP audit ack reader not started");
+    }
     let (tx, mut rx) = mpsc::channel::<Message>(512);
-    tokio::spawn(async move {
-        while let Some(msg) = rx.recv().await {
-            if let Err(e) = channel.send(&msg) {
-                warn!(error = %e, "Failed to send MCP audit event to vauban-audit");
-                break;
+    // A thread of its own: a write waits as long as nobody reads the pipe.
+    let writing = move || {
+        while let Some(msg) = rx.blocking_recv() {
+            // Before the write: it may wait for a vauban-audit that reads
+            // nothing, and that time counts.
+            let event = match &msg {
+                Message::AuditEvent { timestamp, .. } => Some(*timestamp),
+                _ => None,
+            };
+            if let Some(timestamp) = event {
+                sent.on_the_pipe(timestamp);
+            }
+            match channel.send(&msg) {
+                Ok(()) => {}
+                // One event the pipe cannot carry says nothing of the next
+                // ones: the pipe is fine. `worm_details` bounds every event
+                // before it is accepted, so this is a defect to report.
+                Err(e @ shared::ipc::IpcError::MessageTooLarge { .. }) => {
+                    error!(error = %e, "MCP audit event too large for vauban-audit: event lost");
+                    if let Some(timestamp) = event {
+                        sent.lock_unanswered().retain(|(t, _)| *t != timestamp);
+                        sent.answered(timestamp, false);
+                    }
+                }
+                Err(e) => {
+                    warn!(error = %e, "Failed to send MCP audit event to vauban-audit");
+                    break;
+                }
             }
         }
         debug!("MCP audit IPC writer task exiting");
-    });
+    };
+    let spawned = std::thread::Builder::new()
+        .name("mcp-audit-events".into())
+        .spawn(writing);
+    if let Err(e) = spawned {
+        // Its receiver is dropped: every event is refused, and every call.
+        error!(error = %e, "MCP audit writer not started");
+    }
     tx
+}
+
+/// Read vauban-audit's replies until the pipe closes.
+fn drain_audit_replies(channel: &shared::ipc::IpcChannel, worm: &WormOverflow) {
+    loop {
+        match channel.recv() {
+            Ok(Message::AuditAck { timestamp }) => {
+                worm.off_the_pipe(timestamp);
+                worm.note_ack();
+                worm.answered(timestamp, true);
+            }
+            Ok(Message::AuditNack { timestamp, error }) => {
+                worm.off_the_pipe(timestamp);
+                worm.note_nack(timestamp, &error);
+                worm.answered(timestamp, false);
+            }
+            Ok(other) => debug!(?other, "unexpected message on the MCP audit pipe"),
+            Err(e) => {
+                debug!(error = %e, "MCP audit ack reader exiting");
+                worm.no_more_answers();
+                return;
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -949,6 +2276,807 @@ mod tests {
     use super::*;
     use serde_json::json;
     use std::fs;
+
+    fn counts(list: &[(&str, &str, u64)]) -> Suppressed {
+        list.iter()
+            .map(|(d, r, n)| ((d.to_string(), r.to_string()), *n))
+            .collect()
+    }
+
+    fn full_window(start: f64, suppressed: Suppressed) -> RefusalWindow {
+        RefusalWindow {
+            start,
+            last: start,
+            sent: THROTTLE_WORM_PER_WINDOW,
+            suppressed,
+            finished_at: None,
+        }
+    }
+
+    fn sent_details(rx: &mut mpsc::Receiver<Message>) -> Vec<Value> {
+        let mut got = Vec::new();
+        while let Ok(Message::AuditEvent { details, .. }) = rx.try_recv() {
+            got.push(serde_json::from_str::<Value>(&details).unwrap());
+        }
+        got
+    }
+
+    async fn throttled_list(audit: &McpAudit, sid: &str) -> std::io::Result<()> {
+        audit
+            .record_tool_call(
+                sid,
+                Some("u-1"),
+                "echo",
+                "throttle",
+                "rate_limited",
+                None,
+                None,
+            )
+            .await
+    }
+
+    /// A retryable refused line in a new window brings the last window's
+    /// counts to the WORM log first; a count the audit pipe refuses at
+    /// the visit's end is logged, the end goes on.
+    #[tokio::test]
+    async fn a_new_refusal_window_sends_the_last_ones_count_first() {
+        let (tx, mut rx) = mpsc::channel(16);
+        let audit = McpAudit::with_recording_dir(temp_dir("throttle-window")).with_audit_tx(tx);
+        audit.clock().freeze(1_000.0);
+        audit.inner.coalesced.lock().windows.insert(
+            "s-win".into(),
+            full_window(0.0, counts(&[("throttle", "rate_limited", 7)])),
+        );
+        throttled_list(&audit, "s-win").await.unwrap();
+        let got = sent_details(&mut rx);
+        assert_eq!(got.len(), 2, "{got:?}");
+        assert_eq!(got[0]["event"], THROTTLE_COALESCED_EVENT);
+        assert_eq!(got[0]["suppressed"], 7);
+        assert!(got[0].get("counts").is_none(), "{got:?}");
+        assert_eq!(got[1]["event"], "tools/call");
+        assert_eq!(got[1]["decision"], "throttle");
+
+        // No audit pipe: the count is refused, the visit still ends.
+        let bare = McpAudit::with_recording_dir(temp_dir("throttle-bare"));
+        bare.inner.coalesced.lock().windows.insert(
+            "s-bare".into(),
+            full_window(0.0, counts(&[("suspended", "session_suspended", 3)])),
+        );
+        bare.finalize_recording("s-bare", None, "user_terminated", false);
+        crate::test_support::wait_until("the count is taken", || {
+            bare.inner.coalesced.lock().windows["s-bare"]
+                .finished_at
+                .is_some()
+        })
+        .await;
+    }
+
+    /// Unit: a visit's retryable refused WORM lines, window by window:
+    /// the first ten of a minute go whatever their kind, the rest are
+    /// counted by decision and reason; the next window's first line
+    /// brings the counts; another visit has its own share; the end of the
+    /// visit takes the last counts.
+    #[test]
+    fn retryable_worm_lines_are_coalesced_per_visit_and_window() {
+        let c = RefusalCoalescer::default();
+        for i in 0..THROTTLE_WORM_PER_WINDOW {
+            let (d, r) = if i % 2 == 0 {
+                ("throttle", "rate_limited")
+            } else {
+                ("suspended", "session_suspended")
+            };
+            assert_eq!(c.gate("s-1", d, r, 100.0), CoalescedWorm::Send);
+        }
+        assert_eq!(
+            c.gate("s-1", "throttle", "rate_limited", 101.0),
+            CoalescedWorm::Skip
+        );
+        assert_eq!(
+            c.gate("s-1", "deny", "step_inflight", 159.9),
+            CoalescedWorm::Skip
+        );
+        assert_eq!(
+            c.gate("s-1", "deny", "step_inflight", 159.9),
+            CoalescedWorm::Skip
+        );
+        assert_eq!(
+            c.gate("s-2", "throttle", "rate_limited", 159.9),
+            CoalescedWorm::Send,
+            "own share"
+        );
+        assert_eq!(
+            c.gate("s-1", "throttle", "rate_limited", 160.0),
+            CoalescedWorm::SummaryThenSend(counts(&[
+                ("deny", "step_inflight", 2),
+                ("throttle", "rate_limited", 1),
+            ]))
+        );
+        for _ in 1..THROTTLE_WORM_PER_WINDOW {
+            assert_eq!(
+                c.gate("s-1", "throttle", "rate_limited", 161.0),
+                CoalescedWorm::Send
+            );
+        }
+        assert_eq!(
+            c.gate("s-1", "throttle", "rate_limited", 162.0),
+            CoalescedWorm::Skip
+        );
+        assert_eq!(
+            c.take("s-1", 163.0),
+            counts(&[("throttle", "rate_limited", 1)])
+        );
+        assert!(c.take("s-1", 163.0).is_empty(), "forgotten once taken");
+        // A quiet window rolls over without a count.
+        assert_eq!(
+            c.gate("s-2", "throttle", "rate_limited", 300.0),
+            CoalescedWorm::Send
+        );
+        assert!(c.take("s-2", 300.0).is_empty());
+        // Wire: the names and numbers an auditor reads.
+        assert_eq!(THROTTLE_COALESCED_EVENT, "mcp_throttle_coalesced");
+        assert_eq!(REFUSALS_COALESCED_EVENT, "mcp_refusals_coalesced");
+        assert_eq!(THROTTLE_WORM_PER_WINDOW, 10);
+        assert_eq!(THROTTLE_WORM_WINDOW_SECS, 60);
+    }
+
+    /// Unit: the refusals an agent is right to retry are the coalesced
+    /// ones; a policy refusal, an allowed call or a server's error is not.
+    #[test]
+    fn only_retryable_refusals_are_coalesced() {
+        for (decision, reason, retryable) in [
+            ("throttle", "rate_limited", true),
+            ("suspended", "session_suspended", true),
+            ("deny", "pdp_unavailable", true),
+            ("deny", "step_inflight", true),
+            ("deny", "server_unverifiable", true),
+            ("deny", "tool_definition_drift", true),
+            ("deny", "session_suspended", true),
+            ("deny", "refused_while_waiting", true),
+            ("hitl_deny", "step_inflight", true),
+            ("deny", "tool_not_allowed", false),
+            ("hitl_deny", "hitl_denied_or_exhausted", false),
+            ("allow", "ok", false),
+            ("hitl_pending", "tool_approval_required", true),
+            ("mandate_replay", "ok", true),
+            ("upstream_error", "upstream_protocol_error", false),
+            ("deny", "tunnel_required", true),
+            ("deny", "relay_busy", true),
+        ] {
+            assert_eq!(
+                is_retryable_refusal(decision, reason),
+                retryable,
+                "{decision} {reason}"
+            );
+        }
+    }
+
+    /// Unit: the refused lines whose JSONL copy is coalesced: a throttle,
+    /// a paused visit and the retryable refusals; never a policy refusal,
+    /// a poll of a pending call, a replay or an allowed call.
+    #[test]
+    fn only_retryable_refusals_are_coalesced_in_the_jsonl() {
+        for (decision, reason, coalesced) in [
+            ("throttle", "rate_limited", true),
+            ("throttle", "relay_busy", true),
+            ("suspended", "session_suspended", true),
+            ("deny", "tunnel_required", true),
+            ("deny", "relay_busy", true),
+            ("deny", "pdp_unavailable", true),
+            ("hitl_deny", "step_inflight", true),
+            ("deny", "tool_not_allowed", false),
+            ("deny", "invalid_id", false),
+            ("hitl_deny", "hitl_denied_or_exhausted", false),
+            ("hitl_pending", "tool_approval_required", false),
+            ("mandate_replay", "ok", false),
+            ("allow", "ok", false),
+            ("upstream_error", "upstream_protocol_error", false),
+        ] {
+            assert_eq!(
+                is_coalesced_jsonl_refusal(decision, reason),
+                coalesced,
+                "{decision} {reason}"
+            );
+            if coalesced {
+                assert!(
+                    is_retryable_refusal(decision, reason),
+                    "{decision} {reason}"
+                );
+            }
+        }
+    }
+
+    /// A visit's retryable refused JSONL lines: ten a minute are written,
+    /// the rest counted; the first one of the next minute brings the
+    /// count in its coalesced line; a policy refusal and a poll are
+    /// always written; the end of the visit writes the last count, even
+    /// past the recording's cap; a count whose write is refused goes back
+    /// to the window.
+    #[tokio::test]
+    async fn retryable_refusals_fill_the_jsonl_by_window_only() {
+        let dir = temp_dir("jsonl-window");
+        let audit = McpAudit::with_recording(
+            crate::mcp_recording::McpRecording::with_storage_base(dir.clone())
+                .with_max_bytes(9_000),
+        );
+        let sid = "s-jsonl-win";
+        audit
+            .inner
+            .recording
+            .open_session_at(sid, 1_700_000_000)
+            .await
+            .unwrap();
+        audit.clock().freeze(1_000.0);
+        for _ in 0..25 {
+            audit
+                .append_refusal_jsonl(
+                    sid,
+                    "throttle",
+                    "relay_busy",
+                    json!({"event": "x", "decision": "throttle"}),
+                )
+                .unwrap();
+        }
+        audit
+            .append_refusal_jsonl(sid, "deny", "tool_not_allowed", json!({"event": "policy"}))
+            .unwrap();
+        audit
+            .append_refusal_jsonl(
+                sid,
+                "hitl_pending",
+                "tool_approval_required",
+                json!({"event": "poll"}),
+            )
+            .unwrap();
+        audit.clock().advance(60.0);
+        audit
+            .append_refusal_jsonl(
+                sid,
+                "deny",
+                "tunnel_required",
+                json!({"event": "x", "decision": "deny"}),
+            )
+            .unwrap();
+        let lines = jsonl_lines(&dir);
+        let events: Vec<&str> = lines.iter().map(|v| v["event"].as_str().unwrap()).collect();
+        assert_eq!(
+            events.iter().filter(|e| **e == "x").count(),
+            11,
+            "{events:?}"
+        );
+        assert!(events.contains(&"policy") && events.contains(&"poll"));
+        let summary = lines
+            .iter()
+            .find(|v| v["event"] == THROTTLE_COALESCED_EVENT)
+            .expect("the count of the first minute");
+        assert_eq!(summary["suppressed"], 15);
+        assert_eq!(events.last(), Some(&"x"), "the count comes before the line");
+
+        // The window's counts are kept when their write is refused (the
+        // cap is reached), and the end writes them past the cap.
+        for _ in 0..9 {
+            audit
+                .append_refusal_jsonl(sid, "deny", "tunnel_required", json!({"event": "x"}))
+                .unwrap();
+        }
+        audit
+            .append_refusal_jsonl(sid, "deny", "tunnel_required", json!({"event": "x"}))
+            .unwrap();
+        let big = json!({"event": "policy", "pad": "p".repeat(10_000)});
+        assert!(
+            audit
+                .append_refusal_jsonl(sid, "deny", "invalid_params", big)
+                .is_err()
+        );
+        assert!(audit.recording_full(sid));
+        audit.clock().advance(60.0);
+        assert!(
+            audit
+                .append_refusal_jsonl(sid, "deny", "tunnel_required", json!({"event": "x"}))
+                .is_err()
+        );
+        assert_eq!(
+            audit.inner.jsonl_coalesced.lock().windows[sid].suppressed,
+            counts(&[("deny", "tunnel_required", 1)]),
+            "the refused count went back"
+        );
+        audit.finalize_recording(sid, None, "ops", false);
+        crate::test_support::wait_until("the end is written", || {
+            jsonl_lines(&dir)
+                .iter()
+                .any(|v| v["event"] == "session_end")
+        })
+        .await;
+        let last = jsonl_lines(&dir);
+        let end_count = last
+            .iter()
+            .rev()
+            .find(|v| v["event"] == REFUSALS_COALESCED_EVENT)
+            .expect("the last count");
+        assert_eq!(end_count["suppressed"], 1, "{end_count}");
+        assert_eq!(
+            end_count["counts"],
+            json!([{"decision": "deny", "reason": "tunnel_required", "suppressed": 1}])
+        );
+    }
+
+    /// A visit's last JSONL count that cannot be appended at its end (no
+    /// recording for it under the lease) is logged and counted, and the
+    /// end goes on.
+    #[tokio::test]
+    async fn a_last_jsonl_count_that_cannot_be_appended_is_logged() {
+        let audit = McpAudit::with_recording(
+            crate::mcp_fix_e2e_tests::refusing_lease_recording_at(temp_dir("jsonl-count-lost")),
+        );
+        audit.inner.jsonl_coalesced.lock().windows.insert(
+            "s-lost".into(),
+            full_window(0.0, counts(&[("throttle", "relay_busy", 4)])),
+        );
+        let before = jsonl_append_failed_total();
+        audit.finalize_recording("s-lost", None, "ops", false);
+        // The failure counter is shared by every test: wait on this
+        // visit's own window, then check the counter moved.
+        crate::test_support::wait_until("the count is taken and refused", || {
+            audit.inner.jsonl_coalesced.lock().windows["s-lost"]
+                .finished_at
+                .is_some()
+        })
+        .await;
+        crate::test_support::wait_until("the refusal is counted", || {
+            jsonl_append_failed_total() > before
+        })
+        .await;
+    }
+
+    /// Unit + wire: the coalesced line keeps its throttle-only shape, and
+    /// names each decision and reason once other refusals are counted.
+    #[test]
+    fn the_coalesced_line_counts_each_decision_and_reason() {
+        let (kind, mut ev) = coalesced_summary("s-1", &counts(&[("throttle", "rate_limited", 4)]));
+        assert_eq!(kind, AuditEventType::McpToolCallThrottled);
+        assert!(ev.as_object_mut().unwrap().remove("ts").is_some());
+        assert_eq!(
+            ev,
+            json!({"session_id": "s-1", "event": "mcp_throttle_coalesced",
+                   "suppressed": 4, "window_seconds": 60})
+        );
+        let (kind, mut ev) = coalesced_summary(
+            "s-1",
+            &counts(&[
+                ("throttle", "rate_limited", 4),
+                ("deny", "step_inflight", 2),
+                ("suspended", "session_suspended", 1),
+            ]),
+        );
+        assert_eq!(kind, AuditEventType::McpToolCallDenied);
+        assert!(ev.as_object_mut().unwrap().remove("ts").is_some());
+        assert_eq!(
+            ev,
+            json!({"session_id": "s-1", "event": "mcp_refusals_coalesced",
+            "suppressed": 7, "window_seconds": 60,
+            "counts": [
+                {"decision": "deny", "reason": "step_inflight", "suppressed": 2},
+                {"decision": "suspended", "reason": "session_suspended", "suppressed": 1},
+                {"decision": "throttle", "reason": "rate_limited", "suppressed": 4}
+            ]})
+        );
+    }
+
+    /// A summary the audit pipe lost (no pipe) gives its count back to
+    /// the window: the next window's summary carries it, nothing is lost.
+    #[tokio::test]
+    async fn a_lost_summary_keeps_its_count_for_the_next_window() {
+        let bare = McpAudit::with_recording_dir(temp_dir("summary-lost"));
+        bare.clock().freeze(1_000.0);
+        bare.inner.coalesced.lock().windows.insert(
+            "s-lost".into(),
+            full_window(0.0, counts(&[("throttle", "rate_limited", 5)])),
+        );
+        assert!(throttled_list(&bare, "s-lost").await.is_err());
+        assert_eq!(
+            bare.inner.coalesced.lock().windows["s-lost"].suppressed,
+            counts(&[("throttle", "rate_limited", 6)]),
+            "the count is back in the window, with the line that brought it"
+        );
+        let (tx, mut rx) = mpsc::channel(16);
+        let audit = bare.with_audit_tx(tx);
+        audit.clock().advance(f64::from(THROTTLE_WORM_WINDOW_SECS));
+        throttled_list(&audit, "s-lost").await.unwrap();
+        let got = sent_details(&mut rx);
+        assert_eq!(got[0]["event"], THROTTLE_COALESCED_EVENT, "{got:?}");
+        assert_eq!(got[0]["suppressed"], 6);
+        // A visit that ended takes no count back: the count is logged as
+        // lost, a live one takes it back.
+        assert!(
+            !audit
+                .inner
+                .coalesced
+                .restore("s-gone", counts(&[("throttle", "x", 1)]))
+        );
+        assert!(audit.inner.coalesced.take("s-ended", 1_000.0).is_empty());
+        assert_eq!(
+            audit.give_back(
+                "s-ended",
+                counts(&[
+                    ("throttle", "rate_limited", 2),
+                    ("hitl_pending", "tool_approval_required", 3)
+                ])
+            ),
+            5
+        );
+        assert_eq!(
+            audit.give_back("s-lost", counts(&[("throttle", "rate_limited", 4)])),
+            0
+        );
+        assert_eq!(
+            audit.inner.coalesced.lock().windows["s-lost"].suppressed,
+            counts(&[("throttle", "rate_limited", 4)])
+        );
+    }
+
+    /// A summary refused but kept in the queue is delivered by the next
+    /// drain; its count is not given back, so it is never counted twice.
+    #[tokio::test]
+    async fn a_queued_summary_is_delivered_once() {
+        let (tx, mut rx) = mpsc::channel(1);
+        let audit =
+            McpAudit::with_recording_dir(temp_dir("summary-kept")).with_audit_tx(tx.clone());
+        audit.set_worm_send_timeout(Duration::from_millis(10));
+        audit.clock().freeze(1_000.0);
+        let filler = Message::AuditEvent {
+            timestamp: 0,
+            event_type: AuditEventType::McpToolCallThrottled,
+            user_id: None,
+            session_id: None,
+            source_ip: None,
+            details: "{}".into(),
+        };
+        tx.try_send(filler).unwrap();
+        audit.inner.coalesced.lock().windows.insert(
+            "s-kept".into(),
+            full_window(0.0, counts(&[("throttle", "rate_limited", 6)])),
+        );
+        assert!(throttled_list(&audit, "s-kept").await.is_err());
+        assert_eq!(
+            audit.inner.coalesced.lock().windows["s-kept"].suppressed,
+            counts(&[("throttle", "rate_limited", 1)]),
+            "only the line that brought it is still owed"
+        );
+        assert_eq!(audit.inner.worm.queued_len(), 1, "the summary waits");
+        assert!(matches!(
+            rx.recv().await,
+            Some(Message::AuditEvent { timestamp: 0, .. })
+        ));
+        let reader = tokio::spawn(async move {
+            let mut got = Vec::new();
+            while let Some(Message::AuditEvent { details, .. }) = rx.recv().await {
+                got.push(serde_json::from_str::<Value>(&details).unwrap());
+                if got.len() == 4 {
+                    break;
+                }
+            }
+            got
+        });
+        throttled_list(&audit, "s-kept").await.unwrap();
+        audit.clock().advance(f64::from(THROTTLE_WORM_WINDOW_SECS));
+        throttled_list(&audit, "s-kept").await.unwrap();
+        let got = reader.await.unwrap();
+        let summaries: Vec<_> = got
+            .iter()
+            .filter(|d| d["event"] == THROTTLE_COALESCED_EVENT)
+            .collect();
+        let said: Vec<_> = summaries.iter().map(|d| &d["suppressed"]).collect();
+        assert_eq!(said, [6, 1], "{got:?}");
+    }
+
+    /// Battle: refused lines racing the visit's end. The end is forced
+    /// first, then a late line: it goes to the WORM log and opens no
+    /// window. Then thirty-two writers race the end for real: whatever
+    /// the order, no live window of the finished visit is left.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn battle_a_refused_line_racing_the_end_opens_no_window() {
+        let c = RefusalCoalescer::default();
+        assert!(c.take("s-late", 10.0).is_empty());
+        assert_eq!(
+            c.gate("s-late", "throttle", "rate_limited", 11.0),
+            CoalescedWorm::Send
+        );
+        assert_eq!(c.lock().windows["s-late"].finished_at, Some(10.0));
+
+        let audit = McpAudit::with_recording_dir(temp_dir("race-end")).attach_blackhole();
+        let barrier = Arc::new(tokio::sync::Barrier::new(33));
+        let mut writers = Vec::new();
+        for _ in 0..32 {
+            let (audit, barrier) = (audit.clone(), Arc::clone(&barrier));
+            writers.push(tokio::spawn(async move {
+                barrier.wait().await;
+                for _ in 0..4 {
+                    let _ = throttled_list(&audit, "s-race").await;
+                }
+            }));
+        }
+        barrier.wait().await;
+        audit.finalize_recording("s-race", None, "user_terminated", false);
+        for w in writers {
+            w.await.unwrap();
+        }
+        crate::test_support::wait_until("the visit is finished", || {
+            audit
+                .inner
+                .coalesced
+                .lock()
+                .windows
+                .get("s-race")
+                .is_some_and(|w| w.finished_at.is_some())
+        })
+        .await;
+        let _ = throttled_list(&audit, "s-race").await;
+        let st = audit.inner.coalesced.lock();
+        let w = &st.windows["s-race"];
+        assert!(w.finished_at.is_some() && w.suppressed.is_empty(), "{w:?}");
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig {
+            cases: 64, failure_persistence: None, ..Default::default()
+        })]
+
+        /// Any sequence of retryable refused lines over two visits: at most
+        /// the share per visit and window reaches the WORM log, and every
+        /// line kept out is counted once, in a summary or at the end.
+        #[test]
+        fn every_line_kept_out_is_counted_once(
+            steps in proptest::collection::vec(
+                (0usize..2, 0usize..5, 0u32..40), 1..300),
+        ) {
+            const KINDS: [(&str, &str); 5] = [
+                ("throttle", "rate_limited"),
+                ("suspended", "session_suspended"),
+                ("deny", "step_inflight"),
+                ("hitl_pending", "tool_approval_required"),
+                ("mandate_replay", "ok"),
+            ];
+            for (d, r) in KINDS {
+                proptest::prop_assert!(is_retryable_refusal(d, r), "{} {}", d, r);
+            }
+            let c = RefusalCoalescer::default();
+            let mut now = 0.0;
+            let mut skipped: HashMap<&str, u64> = HashMap::new();
+            let mut counted: HashMap<&str, u64> = HashMap::new();
+            // The model's windows: (start, lines sent in it).
+            let mut windows: HashMap<&str, (f64, u32)> = HashMap::new();
+            for (visit, kind, gap) in steps {
+                now += f64::from(gap) * 0.5;
+                let sid = ["s-a", "s-b"][visit];
+                let (d, r) = KINDS[kind];
+                let w = windows.entry(sid).or_insert((now, 0));
+                if now - w.0 >= f64::from(THROTTLE_WORM_WINDOW_SECS) {
+                    *w = (now, 0);
+                }
+                match c.gate(sid, d, r, now) {
+                    CoalescedWorm::Skip => *skipped.entry(sid).or_default() += 1,
+                    CoalescedWorm::Send => w.1 += 1,
+                    CoalescedWorm::SummaryThenSend(n) => {
+                        *counted.entry(sid).or_default() += n.values().sum::<u64>();
+                        w.1 += 1;
+                    }
+                }
+                proptest::prop_assert!(w.1 <= THROTTLE_WORM_PER_WINDOW);
+            }
+            for sid in ["s-a", "s-b"] {
+                *counted.entry(sid).or_default() += c.take(sid, now).values().sum::<u64>();
+                proptest::prop_assert_eq!(counted.get(sid), skipped.get(sid).or(Some(&0)));
+            }
+        }
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig {
+            cases: 16, failure_persistence: None, ..Default::default()
+        })]
+
+        /// Any sequence of refused requests on one visit's JSONL: every
+        /// policy refusal and every poll is written; at most the share per
+        /// window of retryable refusals is written; every one kept out is
+        /// counted once, in a coalesced line or at the end.
+        #[test]
+        fn the_jsonl_writes_every_policy_refusal_and_counts_every_retry(
+            steps in proptest::collection::vec((0usize..7, 0u32..40), 1..200),
+        ) {
+            const KINDS: [(&str, &str, bool); 7] = [
+                ("throttle", "rate_limited", true),
+                ("throttle", "relay_busy", true),
+                ("deny", "tunnel_required", true),
+                ("deny", "step_inflight", true),
+                ("deny", "tool_not_allowed", false),
+                ("hitl_deny", "hitl_denied", false),
+                ("hitl_pending", "tool_approval_required", false),
+            ];
+            let dir = temp_dir("jsonl-prop");
+            let audit = McpAudit::with_recording(
+                crate::mcp_recording::McpRecording::with_storage_base(dir.clone()),
+            );
+            let sid = "s-jsonl-prop";
+            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            rt.block_on(audit.inner.recording.open_session_at(sid, 1_700_000_000)).unwrap();
+            audit.clock().freeze(1_000.0);
+            let mut now = 1_000.0;
+            let (mut kept_sent, mut retries) = (0u64, 0u64);
+            for (kind, gap) in &steps {
+                let step = f64::from(*gap) * 0.5;
+                audit.clock().advance(step);
+                now += step;
+                let (d, r, retry) = KINDS[*kind];
+                proptest::prop_assert_eq!(is_coalesced_jsonl_refusal(d, r), retry, "{} {}", d, r);
+                if retry { retries += 1 } else { kept_sent += 1 }
+                audit
+                    .append_refusal_jsonl(sid, d, r, json!({"event": "line", "retry": retry}))
+                    .unwrap();
+            }
+            let lines = jsonl_lines(&dir);
+            let line = |retry: bool| lines.iter()
+                .filter(|v| v["event"] == "line" && v["retry"] == retry).count() as u64;
+            proptest::prop_assert_eq!(line(false), kept_sent);
+            let counted: u64 = lines.iter()
+                .filter(|v| v["event"] == THROTTLE_COALESCED_EVENT
+                    || v["event"] == REFUSALS_COALESCED_EVENT)
+                .map(|v| v["suppressed"].as_u64().unwrap())
+                .sum::<u64>()
+                + audit.inner.jsonl_coalesced.take(sid, now).values().sum::<u64>();
+            proptest::prop_assert_eq!(line(true) + counted, retries);
+            let st = audit.inner.jsonl_coalesced.lock();
+            proptest::prop_assert!(
+                st.windows.values().all(|w| w.sent <= THROTTLE_WORM_PER_WINDOW),
+                "{:?}", st.windows
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// Unit: once a window, finished visits past their keep and idle
+    /// windows with nothing counted are forgotten; a window still holding
+    /// a count stays until a summary takes it.
+    #[test]
+    fn the_sweep_forgets_finished_visits_and_idle_windows() {
+        let c = RefusalCoalescer::default();
+        assert!(c.take("s-done", 0.0).is_empty());
+        c.gate("s-idle", "throttle", "rate_limited", 0.0);
+        c.lock().windows.insert(
+            "s-held".into(),
+            full_window(0.0, counts(&[("throttle", "x", 1)])),
+        );
+        // Within a window of the last sweep: nothing is swept.
+        c.lock().last_sweep = 100.0;
+        c.gate("s-other", "throttle", "rate_limited", 2.0 * 60.0);
+        assert!(c.lock().windows.contains_key("s-idle"));
+        c.gate(
+            "s-other",
+            "throttle",
+            "rate_limited",
+            FINISHED_VISIT_KEEP_SECS,
+        );
+        let st = c.lock();
+        assert!(!st.windows.contains_key("s-done"));
+        assert!(!st.windows.contains_key("s-idle"));
+        assert!(st.windows.contains_key("s-held"));
+        assert!(st.windows.contains_key("s-other"));
+    }
+
+    /// Invariant: every retryable deny reason is one the relay really
+    /// records (a typo would leave its loop uncoalesced), and the list is
+    /// frozen; a `tools/call` line reaches the WORM log only through the
+    /// coalescing gate.
+    #[test]
+    fn retryable_reasons_are_recorded_and_tool_calls_are_gated() {
+        assert_eq!(
+            RETRYABLE_DENY_REASONS,
+            [
+                "pdp_unavailable",
+                "step_inflight",
+                "server_unverifiable",
+                "tool_definition_drift",
+                "session_suspended",
+                "refused_while_waiting",
+                "tunnel_required",
+                "relay_busy",
+                "method_not_found",
+                "initialize_required",
+                "mission_in_progress",
+            ]
+        );
+        let main = include_str!("main.rs");
+        let memory = include_str!("mission_memory.rs");
+        let relay = include_str!("relay_recheck.rs");
+        let busy = include_str!("relay_busy.rs");
+        for r in RETRYABLE_DENY_REASONS {
+            let lit = format!("\"{r}\"");
+            assert!(
+                [main, relay, busy, memory]
+                    .iter()
+                    .any(|src| src.contains(&lit)),
+                "{r}"
+            );
+        }
+        let src = include_str!("audit.rs");
+        let body = src
+            .split("pub async fn record_tool_call(")
+            .nth(1)
+            .and_then(|b| b.split("pub async fn record_tool_call_intent(").next())
+            .unwrap();
+        assert!(body.contains("self.emit_worm_coalesced("), "{body}");
+        assert!(!body.contains("self.emit_worm("), "{body}");
+        assert!(body.contains("self.append_refusal_jsonl("), "{body}");
+        assert!(!body.contains("self.append_jsonl("), "{body}");
+    }
+
+    /// Invariant: a refused request other than `tools/call` reaches the
+    /// WORM log through the same coalescing gate as a refused call, and
+    /// every refusal of `handle_mcp` other than a call's goes through it
+    /// (never the JSONL-only `record_method` with a `deny`).
+    #[test]
+    fn refused_requests_reach_the_worm_through_the_coalescing_gate() {
+        let src = include_str!("audit.rs");
+        let body = src
+            .split("pub async fn record_method_refused(")
+            .nth(1)
+            .and_then(|b| b.split("pub async fn record_privilege_escalation(").next())
+            .unwrap();
+        assert!(body.contains("self.append_refusal_jsonl("), "{body}");
+        assert!(!body.contains("self.append_jsonl("), "{body}");
+        assert!(body.contains("self.emit_worm_coalesced("), "{body}");
+        assert!(!body.contains("self.emit_worm("), "{body}");
+        let main = include_str!("main.rs");
+        let prod = main.split("mod gwt_tests {").next().unwrap();
+        for (i, chunk) in prod.split(".record_method(").enumerate().skip(1) {
+            let call = chunk.split(';').next().unwrap_or_default();
+            assert!(
+                !call.contains("\"deny\"")
+                    && !call.contains("\"throttle\"")
+                    && !call.contains("decision, \"reason\": reason"),
+                "record_method #{i} records a refusal: use record_method_refusal: {call}"
+            );
+        }
+    }
+
+    /// Invariant: only the result of a call already announced, and the
+    /// one count of the refusals a visit's JSONL coalesced, written as it
+    /// ends, write past the recording's cap; every visit's request is
+    /// checked against the cap before it is served.
+    #[test]
+    fn only_an_announced_result_writes_past_the_cap() {
+        let src = include_str!("audit.rs");
+        let prod = src.split("#[cfg(test)]\nmod tests").next().unwrap();
+        assert_eq!(prod.matches(".append_owed(").count(), 2);
+        let finalize = prod
+            .split("pub fn finalize_recording(")
+            .nth(1)
+            .and_then(|b| b.split("this.inner.recording.finalize(").next())
+            .unwrap();
+        assert_eq!(finalize.matches(".append_owed(").count(), 1, "{finalize}");
+        assert!(finalize.contains("jsonl_coalesced"), "{finalize}");
+        let body = prod
+            .split("pub async fn record_tool_call_result(")
+            .nth(1)
+            .and_then(|b| b.split("pub async fn record_tool_definition_drift(").next())
+            .unwrap();
+        assert!(body.contains(".append_owed("), "{body}");
+        let main = include_str!("main.rs");
+        let prod_main = main.split("mod gwt_tests {").next().unwrap();
+        assert_eq!(prod_main.matches(".append_owed(").count(), 0);
+        let resolve = prod_main
+            .split("fn resolve_session(")
+            .nth(1)
+            .and_then(|b| b.split("\n    }\n").next())
+            .unwrap();
+        assert!(resolve.contains("self.audit.recording_full("), "{resolve}");
+        let rec = include_str!("mcp_recording.rs");
+        let prod_rec = rec.split("#[cfg(test)]\nmod tests").next().unwrap();
+        assert_eq!(
+            prod_rec
+                .matches("self.append(session_id, event, false)")
+                .count(),
+            1
+        );
+    }
 
     #[tokio::test]
     async fn append_redacts_token_before_disk() {
@@ -1020,6 +3148,47 @@ mod tests {
         McpAudit::with_recording(rec)
     }
 
+    /// A call that ran while its visit's recording was sealed (the visit
+    /// ended, its recording full) keeps its result in the WORM log, with
+    /// why the JSONL misses it; the caller still learns the line failed.
+    #[tokio::test]
+    async fn a_result_after_the_seal_still_reaches_the_worm() {
+        let (tx, mut rx) = mpsc::channel(4);
+        let audit = refusing_lease_audit().await.with_audit_tx(tx);
+        let err = audit
+            .record_tool_call_result(
+                "sess-sealed",
+                Some("u1"),
+                "echo",
+                ToolCallOutcome::Ok,
+                "ok",
+                Some(&json!({"content": []})),
+                &json!(1),
+            )
+            .await
+            .expect_err("no recording is open");
+        let mut got = None;
+        while let Ok(Message::AuditEvent {
+            event_type,
+            details,
+            ..
+        }) = rx.try_recv()
+        {
+            got = Some((event_type, serde_json::from_str::<Value>(&details).unwrap()));
+        }
+        let (event_type, details) = got.expect("the result reaches the WORM log");
+        assert_eq!(event_type, AuditEventType::McpToolCallAllowed);
+        assert_eq!(details["phase"], "result", "{details}");
+        assert_eq!(details["outcome"], "ok", "{details}");
+        assert_eq!(details["jsonl_error"], err.to_string(), "{details}");
+        // The lease stub ends once the recording that held its channel goes.
+        drop(audit);
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        assert!(walkdir_jsonl(Path::new("/nonexistent/vauban-mcp-none")).is_empty());
+    }
+
     #[tokio::test]
     async fn record_session_opened_fails_when_lease_refused() {
         let audit = refusing_lease_audit().await;
@@ -1082,6 +3251,88 @@ mod tests {
         (audit, rx, dir)
     }
 
+    /// The WORM seal of a capped recording tells auditors it is partial,
+    /// why it ended, and how many events were refused; the result of a
+    /// call already announced is written past the cap (the visit's own
+    /// line and its WORM line).
+    #[tokio::test]
+    async fn a_capped_recording_is_sealed_partial_in_the_worm() {
+        let sid = "17171717-3434-5656-7878-909090909090";
+        let dir = temp_dir("capped-seal");
+        let (tx, mut rx) = mpsc::channel(16);
+        let audit = McpAudit::with_recording(
+            crate::mcp_recording::McpRecording::with_storage_base(dir.clone()).with_max_bytes(600),
+        )
+        .with_audit_tx(tx);
+        audit
+            .record_session_opened(sid, Some("u1"), json!({}), 1_767_139_200)
+            .await
+            .unwrap();
+        let args = json!({"msg": "a".repeat(200)});
+        audit
+            .record_tool_call_intent(
+                sid,
+                Some("u1"),
+                "echo",
+                "allow",
+                Some(&args),
+                Default::default(),
+            )
+            .await
+            .unwrap();
+        audit
+            .record_tool_call_result(
+                sid,
+                Some("u1"),
+                "echo",
+                ToolCallOutcome::UpstreamError,
+                "upstream_http_error",
+                Some(&json!({"error": "b".repeat(800)})),
+                &json!(1),
+            )
+            .await
+            .expect("an owed result is written past the cap");
+        let refused = audit
+            .record_tool_call_intent(
+                sid,
+                Some("u1"),
+                "echo",
+                "allow",
+                Some(&args),
+                Default::default(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(refused.to_string(), "recording_limit");
+        assert!(audit.recording_full(sid));
+        let _ = sent_details(&mut rx);
+        audit.finalize_recording(sid, Some("u1"), "recording_limit", false);
+        let mut seal = None;
+        for _ in 0..500 {
+            if let Ok(Message::AuditEvent {
+                event_type: AuditEventType::McpRecordingFinalized,
+                details,
+                ..
+            }) = rx.try_recv()
+            {
+                seal = Some(serde_json::from_str::<Value>(&details).unwrap());
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let seal = seal.expect("the seal reaches the WORM log");
+        assert_eq!(seal["partial"], true, "{seal}");
+        assert_eq!(seal["reason"], "recording_limit", "{seal}");
+        assert_eq!(seal["refused_events"], 1, "{seal}");
+        let lines = jsonl_lines(&dir);
+        assert_eq!(
+            lines.iter().filter(|v| v["phase"] == "result").count(),
+            1,
+            "{lines:?}"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     fn worm_types(rx: &mut mpsc::Receiver<Message>) -> Vec<AuditEventType> {
         let mut out = Vec::new();
         while let Ok(Message::AuditEvent { event_type, .. }) = rx.try_recv() {
@@ -1110,7 +3361,7 @@ mod tests {
     fn scalar_response_is_digested() {
         let r = redact_response(&json!("plain text"));
         assert_eq!(r["byte_length"], 12);
-        assert!(r["sha256"].as_str().unwrap().len() == 64);
+        assert!(r["blake3"].as_str().unwrap().len() == 64);
         assert_eq!(redact_response(&json!({"token": "t"}))["token"], "***");
     }
 
@@ -1124,6 +3375,7 @@ mod tests {
                 "create_task",
                 "allow",
                 Some(&json!({ "title": "x", "password": "p" })),
+                Default::default(),
             )
             .await
             .unwrap();
@@ -1135,6 +3387,7 @@ mod tests {
                 ToolCallOutcome::Ok,
                 "ok",
                 Some(&json!({ "result": { "ok": true } })),
+                &json!(1),
             )
             .await
             .unwrap();
@@ -1167,7 +3420,15 @@ mod tests {
         let _ = worm_types(&mut rx);
         for outcome in [ToolCallOutcome::Timeout, ToolCallOutcome::UpstreamError] {
             audit
-                .record_tool_call_result("sess-2p-ko", None, "t", outcome, "upstream_timeout", None)
+                .record_tool_call_result(
+                    "sess-2p-ko",
+                    None,
+                    "t",
+                    outcome,
+                    "upstream_timeout",
+                    None,
+                    &json!(1),
+                )
                 .await
                 .unwrap();
         }
@@ -1217,7 +3478,7 @@ mod tests {
             .await
             .unwrap();
         audit
-            .record_hitl_decided(sid, None, "p1", "approve", "admin", "m1", "d1")
+            .record_hitl_decided(sid, None, "p1", "approve", "admin", "m1", "d1", None)
             .await
             .unwrap();
         audit
@@ -1257,6 +3518,47 @@ mod tests {
         ] {
             assert!(types.contains(&want), "{want:?}");
         }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Wire: the corrections of a resume and of a HITL decision recorded
+    /// but not applied, as an auditor reads them in the JSONL and the
+    /// WORM log (literals frozen).
+    #[tokio::test]
+    async fn not_applied_corrections_keep_their_wire_shape() {
+        let (audit, mut rx, dir) = two_phase_audit("sess-fix").await;
+        let sid = "sess-fix";
+        audit
+            .record_session_resume_not_applied(sid, Some("u1"), "ops-1")
+            .await
+            .unwrap();
+        audit
+            .record_hitl_decided_not_applied(sid, None, "p1", "deny", "admin")
+            .await
+            .unwrap();
+        let lines = jsonl_lines(&dir);
+        let find = |name: &str| {
+            let mut v = lines
+                .iter()
+                .find(|l| l["event"] == name)
+                .unwrap_or_else(|| panic!("no {name}"))
+                .clone();
+            v.as_object_mut().unwrap().remove("ts");
+            v
+        };
+        assert_eq!(
+            find("mcp_session_resume_not_applied"),
+            json!({"session_id": "sess-fix", "event": "mcp_session_resume_not_applied",
+                   "actor_user_id": "ops-1"})
+        );
+        assert_eq!(
+            find("mcp_hitl_decided_not_applied"),
+            json!({"session_id": "sess-fix", "event": "mcp_hitl_decided_not_applied",
+                   "pending_id": "p1", "decision": "deny", "actor_user_id": "admin"})
+        );
+        let types = worm_types(&mut rx);
+        assert!(types.contains(&AuditEventType::McpSessionResumed));
+        assert!(types.contains(&AuditEventType::McpHitlDecided));
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1582,7 +3884,7 @@ mod tests {
             .await
             .expect_err("session_open line must be synced");
         let err = audit
-            .record_tool_call_intent("sess-ro", None, "t", "allow", None)
+            .record_tool_call_intent("sess-ro", None, "t", "allow", None, Default::default())
             .await
             .expect_err("recording aborted after failed session_open");
         assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
@@ -1617,6 +3919,169 @@ mod tests {
         );
     }
 
+    /// A stand-in for vauban-audit on the real pipe: `answer` says what it
+    /// does with the n-th seal (`None`: nothing). Gives the seals it reads.
+    fn seals_answered(
+        audit: McpAudit,
+        answer: impl Fn(usize, &shared::ipc::IpcChannel, u64) + Send + 'static,
+    ) -> (McpAudit, std::sync::mpsc::Receiver<Value>) {
+        let (audit_side, proxy_side) = shared::ipc::IpcChannel::pair().unwrap();
+        let writer = spawn_audit_writer(proxy_side, &audit);
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut n = 0;
+            while let Ok(Message::AuditEvent {
+                timestamp,
+                event_type,
+                details,
+                ..
+            }) = audit_side.recv()
+            {
+                if event_type != AuditEventType::McpRecordingFinalized {
+                    let _ = audit_side.send(&Message::AuditAck { timestamp });
+                    continue;
+                }
+                n += 1;
+                answer(n, &audit_side, timestamp);
+                if tx.send(serde_json::from_str(&details).unwrap()).is_err() {
+                    return;
+                }
+            }
+        });
+        (audit.with_audit_tx(writer), rx)
+    }
+
+    async fn sealed_visit(audit: &McpAudit, sid: &str) -> Duration {
+        audit
+            .record_session_opened(sid, Some("u1"), json!({}), 1_767_139_200)
+            .await
+            .unwrap();
+        let ended = std::time::Instant::now();
+        audit.finalize_recording(sid, Some("u1"), "terminate", false);
+        audit.sealed().await;
+        ended.elapsed()
+    }
+
+    /// vauban-audit refuses the line of a seal, then accepts it: the line is
+    /// sent again until it is written, once, and the stop of the proxy does
+    /// not wait for it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn e2e_a_seal_the_audit_refuses_is_sent_again_until_written() {
+        let dir = temp_dir("seal-nack");
+        let (audit, seals) = seals_answered(
+            McpAudit::with_recording_dir(dir.clone()),
+            |n, pipe, timestamp| {
+                let answer = if n < 3 {
+                    Message::AuditNack {
+                        timestamp,
+                        error: "disk full".into(),
+                    }
+                } else {
+                    Message::AuditAck { timestamp }
+                };
+                pipe.send(&answer).unwrap();
+            },
+        );
+        let stop = sealed_visit(&audit, "s-nack").await;
+        assert!(stop < Duration::from_secs(1), "{stop:?}");
+        let mut got = Vec::new();
+        while got.len() < 3 {
+            got.push(seals.recv_timeout(Duration::from_secs(10)).expect("again"));
+        }
+        assert!(got.iter().all(|s| *s == got[0]), "the same line: {got:?}");
+        let more =
+            tokio::task::spawn_blocking(move || seals.recv_timeout(SEAL_RETRY_FIRST * 5).is_ok());
+        assert!(!more.await.unwrap(), "written: not sent again");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// vauban-audit answers late: the line is not sent twice, and the stop
+    /// waits the bounded time for it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn limit_a_seal_answered_late_is_written_once() {
+        let dir = temp_dir("seal-late");
+        let late = SEAL_ANSWER_WAIT + Duration::from_millis(500);
+        let (audit, seals) = seals_answered(
+            McpAudit::with_recording_dir(dir.clone()),
+            move |_, pipe, timestamp| {
+                std::thread::sleep(late);
+                pipe.send(&Message::AuditAck { timestamp }).unwrap();
+            },
+        );
+        let stop = sealed_visit(&audit, "s-late").await;
+        assert!(stop >= SEAL_ANSWER_WAIT && stop < late, "{stop:?}");
+        assert_eq!(seals.recv_timeout(late).unwrap()["session_id"], "s-late");
+        let more =
+            tokio::task::spawn_blocking(move || seals.recv_timeout(SEAL_RETRY_FIRST * 3).is_ok());
+        assert!(!more.await.unwrap(), "one line");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A seal kept while the pipe was full leaves once there is room, with
+    /// no other event to push it.
+    #[tokio::test]
+    async fn a_seal_kept_during_an_outage_leaves_alone() {
+        let dir = temp_dir("seal-kept");
+        let (tx, mut rx) = mpsc::channel(1);
+        let audit = McpAudit::with_recording_dir(dir.clone()).with_audit_tx(tx.clone());
+        audit.set_worm_send_timeout(Duration::from_millis(50));
+        audit
+            .record_session_opened("s-kept", Some("u1"), json!({}), 1_767_139_200)
+            .await
+            .unwrap();
+        // The open's own line fills the channel: vauban-audit is stuck.
+        audit.finalize_recording("s-kept", Some("u1"), "terminate", false);
+        audit.sealed().await;
+        assert!(audit.worm_dropped() > 0, "its caller was told");
+        rx.recv().await.expect("the open");
+        let seal = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("the seal leaves by itself")
+            .unwrap();
+        assert!(
+            matches!(
+                seal,
+                Message::AuditEvent {
+                    event_type: AuditEventType::McpRecordingFinalized,
+                    ..
+                }
+            ),
+            "{seal:?}"
+        );
+        let again = tokio::time::timeout(SEAL_RETRY_FIRST * 2, rx.recv()).await;
+        assert!(again.is_err(), "once: {again:?}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// vauban-audit gone for good: a seal is not sent for ever, and the log
+    /// names the recording that has none.
+    #[tokio::test]
+    async fn a_seal_without_an_audit_channel_is_given_up_and_named() {
+        let (_guard, logs) = crate::test_support::capture_logs();
+        let dir = temp_dir("seal-gone");
+        let (tx, mut rx) = mpsc::channel(8);
+        let audit = McpAudit::with_recording_dir(dir.clone()).with_audit_tx(tx);
+        audit.set_worm_send_timeout(Duration::from_millis(50));
+        audit
+            .record_session_opened("s-gone", Some("u1"), json!({}), 1_767_139_200)
+            .await
+            .unwrap();
+        rx.recv().await.expect("the open");
+        drop(rx);
+        audit.finalize_recording("s-gone", Some("u1"), "terminate", false);
+        audit.sealed().await;
+        // The answer is waited for one minute: the clock jumps over it.
+        tokio::time::pause();
+        tokio::time::sleep(SEAL_RETRY_LAST * 2).await;
+        let text = logs.text();
+        let lost = text
+            .lines()
+            .filter(|l| l.contains("seal lost: vauban-audit is gone"));
+        assert_eq!(lost.count(), 1, "{text}");
+        assert!(text.contains("session_id=s-gone"), "{text}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn audit_channel_from_env() {
         unsafe {
@@ -1626,10 +4091,174 @@ mod tests {
         assert!(open_audit_channel().is_none());
     }
 
+    /// `park_locked` runs on the fast path, where the queue is empty; its
+    /// own cap still refuses when called on a full queue.
+    #[test]
+    fn worm_park_on_a_full_queue_refuses_without_growing() {
+        let (audit, mut rx) = worm_audit(1);
+        fn block_on<F: std::future::Future>(fut: F) -> F::Output {
+            let mut fut = std::pin::pin!(fut);
+            let waker = std::task::Waker::noop();
+            let mut cx = std::task::Context::from_waker(waker);
+            match fut.as_mut().poll(&mut cx) {
+                std::task::Poll::Ready(v) => v,
+                std::task::Poll::Pending => panic!("no-runtime path must not wait"),
+            }
+        }
+        block_on(emit(&audit)).unwrap();
+        let msg = rx.try_recv().unwrap();
+        block_on(emit(&audit)).unwrap();
+        for _ in 0..WORM_OVERFLOW_MAX {
+            assert!(block_on(emit(&audit)).is_err());
+        }
+        let before = audit.worm_dropped();
+        let worm = &audit.inner.worm;
+        let mut st = worm.lock();
+        assert!(!worm.park_locked(&mut st, AuditEventType::McpHitlExpired, msg));
+        assert_eq!(st.queue.len(), WORM_OVERFLOW_MAX);
+        drop(st);
+        assert_eq!(audit.worm_dropped(), before + 1);
+    }
+
+    /// A waiter whose queued event disappears without an answer is
+    /// refused, not left hanging.
+    #[tokio::test]
+    async fn worm_waiter_dropped_by_the_drain_is_refused() {
+        let (audit, _rx) = worm_audit(1);
+        audit.inner.worm.lock().running = true;
+        let waiter = {
+            let audit = audit.clone();
+            tokio::spawn(async move { emit(&audit).await })
+        };
+        until(|| audit.inner.worm.queued_len() == 1).await;
+        audit.inner.worm.lock().queue.clear();
+        let err = tokio::time::timeout(Duration::from_secs(2), waiter)
+            .await
+            .expect("the waiter must not hang")
+            .unwrap()
+            .unwrap_err();
+        assert!(err.to_string().contains("dropped the waiter"), "{err}");
+    }
+
+    /// Finalizing with the Audit pipe gone: the WORM event is refused and
+    /// counted, the recording is still closed.
+    #[tokio::test]
+    async fn finalize_with_audit_gone_is_refused_and_counted() {
+        let (audit, rx, dir) = two_phase_audit("sess-fin-gone").await;
+        drop(rx);
+        let before = audit.worm_dropped();
+        audit.finalize_recording("sess-fin-gone", Some("u1"), "terminate", false);
+        until(|| audit.worm_dropped() > before).await;
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_worm_event_over_the_pipe_keeps_its_short_fields_and_digests_the_rest() {
+        let small = json!({"event": "tools/call", "args": {"a": 1}});
+        assert_eq!(worm_details(small.clone()).unwrap(), small.to_string());
+        let args = json!({"text": "x".repeat(MAX_WORM_DETAILS_BYTES)});
+        let big = json!({"event": "tools/call", "tool_name": "echo", "args": args});
+        let got: Value = serde_json::from_str(&worm_details(big).unwrap()).unwrap();
+        assert_eq!(got["tool_name"], "echo");
+        assert_eq!(got["args"]["oversized"], true);
+        assert_eq!(got["args"]["blake3"], args_digest(&args)["blake3"]);
+        assert_eq!(got["args"]["bytes"], args.to_string().len());
+        // A field of the bound keeps its text, quotes included; one more
+        // character and it becomes a digest.
+        for (long, digested) in [
+            (MAX_WORM_FIELD_BYTES - 2, false),
+            (MAX_WORM_FIELD_BYTES - 1, true),
+        ] {
+            let event = json!({"args": args, "text": "x".repeat(long)});
+            let got: Value = serde_json::from_str(&worm_details(event).unwrap()).unwrap();
+            assert_eq!(got["text"]["oversized"] == true, digested, "{long}");
+        }
+        // Nothing left to shorten: refused, never cut silently.
+        assert!(worm_details(json!("x".repeat(MAX_WORM_DETAILS_BYTES))).is_none());
+        let many: serde_json::Map<String, Value> = (0..300)
+            .map(|i| (format!("k{i}"), json!("x".repeat(1024))))
+            .collect();
+        assert!(worm_details(Value::Object(many)).is_none());
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(48))]
+        /// Any sizes of the fields: an accepted event always fits the pipe.
+        #[test]
+        fn an_accepted_worm_event_always_fits_the_pipe(
+            sizes in proptest::collection::vec(0usize..200_000, 1..6),
+        ) {
+            let fields: serde_json::Map<String, Value> = sizes
+                .iter()
+                .enumerate()
+                .map(|(i, n)| (format!("f{i}"), json!("x".repeat(*n))))
+                .collect();
+            let details = worm_details(Value::Object(fields)).unwrap();
+            let (ours, theirs) = shared::ipc::IpcChannel::pair().unwrap();
+            let reader = std::thread::spawn(move || ours.recv().is_ok());
+            let sent = theirs.send(&Message::AuditEvent {
+                timestamp: u64::MAX,
+                event_type: AuditEventType::McpToolCallAllowed,
+                user_id: Some("u".repeat(36)),
+                session_id: Some("s".repeat(36)),
+                source_ip: None,
+                details,
+            });
+            proptest::prop_assert!(sent.is_ok(), "{:?}", sent);
+            proptest::prop_assert!(reader.join().unwrap());
+        }
+    }
+
+    /// An event that cannot be carried is refused to the caller, so the
+    /// call it describes does not go through unrecorded.
+    #[tokio::test]
+    async fn a_worm_event_that_cannot_be_carried_is_refused() {
+        let (audit, mut rx) = worm_audit(4);
+        let huge = json!("x".repeat(MAX_WORM_DETAILS_BYTES));
+        let before = audit.worm_dropped();
+        let err = audit
+            .emit_worm(AuditEventType::McpHitlExpired, None, None, huge)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("too large"), "{err}");
+        assert!(audit.worm_dropped() > before);
+        assert!(rx.try_recv().is_err());
+    }
+
+    /// One message over the pipe's limit does not stop the audit of the
+    /// visits that follow.
+    #[tokio::test]
+    async fn attack_an_oversized_event_does_not_stop_the_audit_writer() {
+        let (ours, theirs) = shared::ipc::IpcChannel::pair().unwrap();
+        let tx = spawn_audit_writer(theirs, &McpAudit::with_recording_dir(std::env::temp_dir()));
+        let ev = |details: String| Message::AuditEvent {
+            timestamp: 7,
+            event_type: AuditEventType::McpHitlExpired,
+            user_id: None,
+            session_id: None,
+            source_ip: None,
+            details,
+        };
+        tx.send(ev("x".repeat(shared::ipc::MAX_MESSAGE_SIZE + 1)))
+            .await
+            .unwrap();
+        tx.send(ev("{}".into())).await.unwrap();
+        let got = tokio::time::timeout(
+            Duration::from_secs(5),
+            tokio::task::spawn_blocking(move || ours.recv()),
+        )
+        .await
+        .expect("the writer is still alive")
+        .unwrap()
+        .unwrap();
+        assert!(matches!(got, Message::AuditEvent { ref details, .. } if details == "{}"));
+        assert!(!tx.is_closed());
+    }
+
     #[tokio::test]
     async fn audit_writer_forwards_then_stops_on_broken_pipe() {
         let (ours, theirs) = shared::ipc::IpcChannel::pair().unwrap();
-        let tx = spawn_audit_writer(theirs);
+        let tx = spawn_audit_writer(theirs, &McpAudit::with_recording_dir(std::env::temp_dir()));
         let ev = || Message::AuditEvent {
             timestamp: 1,
             event_type: AuditEventType::McpHitlExpired,
@@ -1658,16 +4287,305 @@ mod tests {
             .expect("writer exits after the peer is gone");
     }
 
+    /// The process ends by itself while vauban-audit reads slowly: it waits
+    /// until every event it accepted is written, and no longer than told
+    /// when nobody answers.
+    #[tokio::test]
+    async fn battle_the_last_events_are_written_before_the_process_ends() {
+        let dir = tempfile::tempdir().unwrap();
+        let (audit_side, proxy_side) = shared::ipc::IpcChannel::pair().unwrap();
+        let audit = McpAudit::with_recording_dir(dir.path().to_path_buf());
+        assert!(
+            audit.all_told(LAST_WORDS).await,
+            "no pipe, nothing to wait for"
+        );
+        let tx = spawn_audit_writer(proxy_side, &audit);
+        let audit = audit.with_audit_tx(tx);
+        assert!(audit.all_told(LAST_WORDS).await, "nothing was said");
+        for i in 0..20 {
+            audit
+                .record_session_opened(&format!("s-{i}"), None, json!({}), 1_700_000_000)
+                .await
+                .unwrap();
+        }
+        let short = Duration::from_millis(100);
+        assert!(!audit.all_told(short).await, "nobody has read them");
+        let written = Arc::new(AtomicU64::new(0));
+        let count = Arc::clone(&written);
+        let reader = std::thread::spawn(move || {
+            for _ in 0..20 {
+                let Ok(Message::AuditEvent { timestamp, .. }) = audit_side.recv() else {
+                    panic!("an event");
+                };
+                std::thread::sleep(Duration::from_millis(10));
+                count.fetch_add(1, Ordering::SeqCst);
+                audit_side.send(&Message::AuditAck { timestamp }).unwrap();
+            }
+            audit_side
+        });
+        assert!(audit.all_told(Duration::from_secs(20)).await);
+        assert_eq!(written.load(Ordering::SeqCst), 20);
+        drop(reader.join().unwrap());
+    }
+
+    /// Attack: vauban-audit is stopped (killed, or it stopped too often to
+    /// be started again). Its pipe stays open, since the supervisor holds
+    /// both ends, and nobody answers: no visit opens and no call runs, until
+    /// one writes again. What the first one took with it is counted lost,
+    /// and a seal among it is told so.
+    #[tokio::test]
+    async fn attack_no_call_runs_while_vauban_audit_is_stopped() {
+        let dir = tempfile::tempdir().unwrap();
+        let (audit_side, proxy_side) = shared::ipc::IpcChannel::pair().unwrap();
+        let audit = McpAudit::with_recording_dir(dir.path().to_path_buf());
+        let tx = spawn_audit_writer(proxy_side, &audit);
+        let audit = audit.with_audit_tx(tx);
+        let worm = Arc::clone(&audit.inner.worm);
+        audit.set_worm_send_timeout(Duration::from_millis(100));
+        let open = async |sid: &str| {
+            audit
+                .record_session_opened(sid, None, json!({}), 1_700_000_000)
+                .await
+        };
+        let intent = async || {
+            audit
+                .record_tool_call_intent("s-mute", None, "echo", "allow", None, Default::default())
+                .await
+        };
+        open("s-mute").await.unwrap();
+        // Read, and gone before it answered.
+        let Ok(Message::AuditEvent { timestamp, .. }) = audit_side.recv() else {
+            panic!("the open");
+        };
+        let lost = worm.await_answer(timestamp);
+        intent().await.unwrap();
+        // The time it may take, passed.
+        for (_, since) in worm.lock_unanswered().iter_mut() {
+            *since -= AUDIT_ANSWER_WITHIN + Duration::from_secs(1);
+        }
+        for _ in 0..3 {
+            let refused = intent().await.unwrap_err();
+            assert_eq!(refused.to_string(), AUDIT_REFUSES_EVENTS);
+        }
+        assert!(open("s-other").await.is_err(), "nor does a visit open");
+
+        // The next vauban-audit reads what waits in the pipe.
+        std::thread::spawn(move || {
+            while let Ok(Message::AuditEvent { timestamp, .. }) = audit_side.recv() {
+                let _ = audit_side.send(&Message::AuditAck { timestamp });
+            }
+        });
+        audit.set_worm_send_timeout(Duration::from_secs(2));
+        intent().await.unwrap();
+        assert_eq!(lost.await, Ok(false));
+        assert_eq!(audit.worm_dropped(), 1, "the one it took with it");
+        assert!(!worm.is_mute());
+    }
+
+    /// Each line has the time it is written at, the first one too, not the
+    /// time of the line before; two lines never have the same.
+    #[test]
+    fn wire_an_event_carries_its_own_time() {
+        let audit = McpAudit::with_recording_dir(std::env::temp_dir());
+        let now = || {
+            let since = SystemTime::now().duration_since(UNIX_EPOCH);
+            since.unwrap().as_millis() as u64
+        };
+        let mut last = 0;
+        for _ in 0..3 {
+            let before = now();
+            let at = audit.next_timestamp();
+            assert!(at >= before.max(last + 1), "{at} is before {before}");
+            assert!(at <= now() + 2, "{at}");
+            last = at;
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// An event is answered in time: calls go on, whatever their number.
+    #[test]
+    fn limit_an_answer_may_take_five_seconds() {
+        assert_eq!(AUDIT_ANSWER_WITHIN, Duration::from_secs(5));
+        let audit = McpAudit::with_recording_dir(std::env::temp_dir());
+        let worm = &audit.inner.worm;
+        worm.on_the_pipe(1);
+        worm.on_the_pipe(2);
+        let age = |by: Duration| worm.lock_unanswered()[0].1 -= by;
+        age(AUDIT_ANSWER_WITHIN - Duration::from_secs(1));
+        assert!(!worm.is_mute());
+        age(Duration::from_secs(2));
+        assert!(worm.is_mute());
+        worm.off_the_pipe(1);
+        assert!(!worm.is_mute(), "the next one has its own time");
+        worm.off_the_pipe(9);
+        assert_eq!(worm.lock_unanswered().len(), 1, "an unknown answer");
+    }
+
+    /// vauban-audit answers every event with an `AuditAck` on the same pipe.
+    /// Left unread, the acks fill the pipe after a few thousand events and
+    /// vauban-audit blocks on its write: the whole bastion's audit stops.
+    #[tokio::test]
+    async fn battle_twenty_thousand_audit_acks_never_block_vauban_audit() {
+        let (audit_side, proxy_side) = shared::ipc::IpcChannel::pair().unwrap();
+        let audit = McpAudit::with_recording_dir(std::env::temp_dir());
+        let _tx = spawn_audit_writer(proxy_side, &audit);
+        let sent = tokio::task::spawn_blocking(move || {
+            for timestamp in 0..20_000 {
+                audit_side.send(&Message::AuditAck { timestamp }).unwrap();
+            }
+            audit_side.send(&Message::Control(shared::messages::ControlMessage::Ping {
+                seq: 1,
+            }))?;
+            audit_side.send(&Message::AuditNack {
+                timestamp: 20_000,
+                error: "worm full".into(),
+            })
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(10), sent)
+            .await
+            .expect("vauban-audit never blocks on its acks")
+            .unwrap()
+            .unwrap();
+        crate::test_support::wait_until("the refusal is counted", || {
+            audit.inner.worm.refusing.load(Ordering::SeqCst)
+        })
+        .await;
+        assert_eq!(audit.inner.worm.dropped.load(Ordering::Relaxed), 1);
+    }
+
+    /// Audit: a refusal by vauban-audit was one log line, and the calls
+    /// went on without a trace. Now a call goes only once vauban-audit
+    /// writes events again; the call's own line is what asks it.
+    #[tokio::test]
+    async fn attack_no_call_runs_while_vauban_audit_refuses_events() {
+        let dir = tempfile::tempdir().unwrap();
+        let (audit_side, proxy_side) = shared::ipc::IpcChannel::pair().unwrap();
+        let audit = McpAudit::with_recording_dir(dir.path().to_path_buf());
+        let tx = spawn_audit_writer(proxy_side, &audit);
+        let audit = audit.with_audit_tx(tx);
+        audit
+            .inner
+            .worm
+            .send_timeout_ms
+            .store(2_000, Ordering::Relaxed);
+        let working = Arc::new(AtomicBool::new(true));
+        let works = Arc::clone(&working);
+        std::thread::spawn(move || {
+            while let Ok(Message::AuditEvent { timestamp, .. }) = audit_side.recv() {
+                let reply = if works.load(Ordering::SeqCst) {
+                    Message::AuditAck { timestamp }
+                } else {
+                    Message::AuditNack {
+                        timestamp,
+                        error: "disk full".into(),
+                    }
+                };
+                if audit_side.send(&reply).is_err() {
+                    return;
+                }
+            }
+        });
+        audit
+            .record_session_opened("s-nack", None, json!({}), 1_700_000_000)
+            .await
+            .unwrap();
+        let intent = async || {
+            audit
+                .record_tool_call_intent("s-nack", None, "echo", "allow", None, Default::default())
+                .await
+        };
+        intent().await.unwrap();
+        working.store(false, Ordering::SeqCst);
+        // The first refused line is learned of just after it was sent.
+        let _ = intent().await;
+        crate::test_support::wait_until("the refusal is known", || {
+            audit.inner.worm.refusing.load(Ordering::SeqCst)
+        })
+        .await;
+        audit
+            .inner
+            .worm
+            .send_timeout_ms
+            .store(100, Ordering::Relaxed);
+        for _ in 0..3 {
+            let refused = intent().await.unwrap_err();
+            assert_eq!(refused.to_string(), "vauban-audit refuses audit events");
+        }
+        // It writes again: the next call goes, with nothing to restart.
+        working.store(true, Ordering::SeqCst);
+        audit
+            .inner
+            .worm
+            .send_timeout_ms
+            .store(2_000, Ordering::Relaxed);
+        intent().await.unwrap();
+        assert!(!audit.inner.worm.refusing.load(Ordering::SeqCst));
+    }
+
+    /// Web is told the digests of what the files hold, once.
+    #[tokio::test]
+    async fn e2e_web_is_told_the_digests_of_a_sealed_recording() {
+        let dir = temp_dir("tell-web");
+        let audit = McpAudit::with_recording_dir(dir.clone()).attach_blackhole();
+        let (tx, mut web) = mpsc::unbounded_channel();
+        audit.tell_web(tx);
+        audit
+            .recording()
+            .append_jsonl("s-told", json!({"event": "tools/call"}))
+            .unwrap();
+        audit
+            .seal("s-told".into(), None, "owner_ended", false)
+            .await;
+        let Ok(Message::McpRecordingSealed {
+            session_id,
+            journal_blake3,
+            replay_blake3,
+        }) = web.try_recv()
+        else {
+            panic!("web was not told");
+        };
+        assert_eq!(session_id, "s-told");
+        let journal = walkdir_jsonl(&dir).remove(0);
+        let digest_of = |file: &Path| blake3::hash(&fs::read(file).unwrap()).to_hex().to_string();
+        assert_eq!(journal_blake3, digest_of(&journal));
+        assert_eq!(
+            replay_blake3,
+            digest_of(&journal.with_file_name("session.cast"))
+        );
+        assert!(web.try_recv().is_err(), "told once");
+        let _ = fs::remove_dir_all(&dir);
+
+        // A recording already sealed, leases as in production: no second word.
+        let leased = refusing_lease_audit().await;
+        let (tx, mut web) = mpsc::unbounded_channel();
+        leased.tell_web(tx);
+        leased
+            .seal("s-told".into(), None, "owner_ended", false)
+            .await;
+        assert!(
+            web.try_recv().is_err(),
+            "a sealed recording is not resealed"
+        );
+    }
+
     #[tokio::test]
     async fn intent_and_result_fail_closed_without_recording() {
         let audit = refusing_lease_audit().await;
         let err = audit
-            .record_tool_call_intent("sess-none", None, "t", "allow", None)
+            .record_tool_call_intent("sess-none", None, "t", "allow", None, Default::default())
             .await
             .expect_err("intent must fail without an open recording");
         assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
         let err = audit
-            .record_tool_call_result("sess-none", None, "t", ToolCallOutcome::Ok, "ok", None)
+            .record_tool_call_result(
+                "sess-none",
+                None,
+                "t",
+                ToolCallOutcome::Ok,
+                "ok",
+                None,
+                &json!(1),
+            )
             .await
             .expect_err("result must fail without an open recording");
         assert_eq!(err.kind(), std::io::ErrorKind::NotFound);

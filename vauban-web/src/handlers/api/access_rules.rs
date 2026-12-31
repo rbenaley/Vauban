@@ -15,11 +15,13 @@ use shared::messages::{AccessRuleData, AccessRuleInfo};
 use crate::AppState;
 use crate::auth::PermissionContext;
 use crate::error::{AppError, AppResult};
+use crate::handlers::web::{rule_description_refusal, rule_name_refusal};
 use crate::middleware::api_json::ApiJson;
 use crate::middleware::auth::AuthUser;
 use crate::models::access_rule::{
     AccessRuleResponse, CreateAccessRuleRequest, UpdateAccessRuleRequest,
 };
+use crate::services::mcp_rule_audit::RuleChange;
 
 fn sanitize(s: &str) -> String {
     ammonia::Builder::new()
@@ -62,6 +64,14 @@ fn info_to_response(info: AccessRuleInfo) -> AccessRuleResponse {
     }
 }
 
+/// A date as PostgreSQL keeps it, to the microsecond: what is asked and
+/// what is read back are then the same words, and a rule that was made is
+/// recognised when its answer is lost.
+fn as_stored(date: chrono::DateTime<chrono::Utc>) -> String {
+    use chrono::SubsecRound;
+    date.trunc_subsecs(6).to_rfc3339()
+}
+
 fn map_not_found(e: AppError, what: &'static str) -> AppError {
     if let AppError::Ipc(ref msg) = e
         && msg.to_lowercase().contains("not found")
@@ -69,6 +79,76 @@ fn map_not_found(e: AppError, what: &'static str) -> AppError {
         return AppError::NotFound(format!("{what} not found"));
     }
     e
+}
+
+/// Refused on an MCP rule: a visit of zero seconds is no visit, and "no
+/// limit" is said by leaving the setting out.
+const MCP_DURATION_REFUSED: &str = "max_session_duration must be at least 1 second on an MCP access rule; leave it out for no limit";
+
+fn check_mcp_duration(protocols: &[String], asked: Option<i32>) -> AppResult<()> {
+    if protocols.iter().any(|p| p == "mcp") && asked.is_some_and(|secs| secs <= 0) {
+        return Err(AppError::Validation(MCP_DURATION_REFUSED.to_string()));
+    }
+    Ok(())
+}
+
+/// Refused before anything is announced: the name of an MCP rule as it is
+/// stored, where an escaped character counts for more than one.
+fn check_mcp_name(mcp: bool, name: Option<&str>) -> AppResult<()> {
+    match name.filter(|_| mcp).and_then(rule_name_refusal) {
+        Some(why) => Err(AppError::Validation(why)),
+        None => Ok(()),
+    }
+}
+
+/// The audit line that names an MCP rule created through the API.
+fn audit_rule(
+    state: &AppState,
+    user: &AuthUser,
+    event: shared::messages::AuditEventType,
+    details: String,
+) {
+    crate::services::emit_audit(
+        state,
+        crate::ipc::AuditEvent::new(event, details).user(user.uuid.clone()),
+    );
+}
+
+/// Announce the change of an MCP rule; `None`: a rule of other protocols.
+async fn announce(state: &AppState, change: Option<&RuleChange>) -> AppResult<()> {
+    let Some(change) = change else {
+        return Ok(());
+    };
+    change
+        .announce(state)
+        .await
+        .map_err(|sentence| AppError::Unavailable {
+            sentence,
+            cause: "audit did not confirm an MCP access rule".into(),
+        })
+}
+
+/// The description too, but the one the rule `held` already.
+fn check_mcp_description(mcp: bool, data: &AccessRuleData, held: Option<&str>) -> AppResult<()> {
+    match rule_description_refusal(data.description.as_deref(), held).filter(|_| mcp) {
+        Some(refusal) => Err(AppError::Validation(refusal.into())),
+        None => Ok(()),
+    }
+}
+
+/// `written`; when it failed, the audit is told what became of its
+/// announced change, and the visits are looked at if it may have been made:
+/// the ones it ends are `user`'s decision.
+async fn corrected<T>(
+    state: &AppState,
+    user: &AuthUser,
+    change: Option<&RuleChange>,
+    written: AppResult<T>,
+) -> AppResult<T> {
+    if let (Err(e), Some(change)) = (&written, change) {
+        change.failed_rule(state, e, &user.uuid).await;
+    }
+    written
 }
 
 /// List all access rules with enriched group names.
@@ -141,6 +221,8 @@ pub async fn create_access_rule(
         .allowed_protocols
         .unwrap_or_else(|| vec!["ssh".to_string(), "rdp".to_string()]);
     let mcp = protocols.iter().any(|p| p == "mcp");
+    check_mcp_duration(&protocols, request.max_session_duration)?;
+    check_mcp_name(mcp, Some(&request.name))?;
 
     let data = AccessRuleData {
         name: sanitize(&request.name),
@@ -148,8 +230,8 @@ pub async fn create_access_rule(
         user_group_id: ug.id,
         asset_group_id: ag.id,
         allowed_protocols: protocols,
-        valid_from: request.valid_from.map(|d| d.to_rfc3339()),
-        valid_until: request.valid_until.map(|d| d.to_rfc3339()),
+        valid_from: request.valid_from.map(as_stored),
+        valid_until: request.valid_until.map(as_stored),
         require_mfa: request.require_mfa,
         require_approval: request.require_approval,
         max_session_duration: request.max_session_duration,
@@ -161,9 +243,14 @@ pub async fn create_access_rule(
         mcp_drift_iam: "suspend_group".to_string(),
     };
 
-    let info = state
+    check_mcp_description(mcp, &data, None)?;
+    let change = mcp.then(|| RuleChange::creation(&data, &user.uuid));
+    announce(&state, change.as_ref()).await?;
+    let created = state
         .access_client
-        .create_access_rule(data, Some(user.uuid.clone()))
+        .create_access_rule(data.clone(), Some(user.uuid.clone()))
+        .await;
+    let info = corrected(&state, &user, change.as_ref(), created)
         .await
         .map_err(|e| {
             if let AppError::Ipc(ref msg) = e
@@ -177,6 +264,12 @@ pub async fn create_access_rule(
             e
         })?;
     if mcp {
+        audit_rule(
+            &state,
+            &user,
+            shared::messages::AuditEventType::AccessRuleCreated,
+            crate::services::mcp_attribute_diff::mcp_rule_whole_details(&info.uuid, &data),
+        );
         crate::services::rule_revoke::revoke_sessions_for_rule_change(
             &state,
             &info.name,
@@ -184,10 +277,15 @@ pub async fn create_access_rule(
                 user_group_id: info.user_group_id,
                 asset_group_id: info.asset_group_id,
             }],
+            crate::services::session_termination::decided_by(&state, &user.uuid).await,
         )
-        .await?;
+        .await;
     } else {
-        crate::services::mcp_recheck::notify_policy_changed(&state).await;
+        crate::services::mcp_recheck::notify_policy_changed(
+            &state,
+            crate::services::session_termination::decided_by(&state, &user.uuid).await,
+        )
+        .await;
     }
     Ok(Json(info_to_response(info)))
 }
@@ -215,9 +313,23 @@ pub async fn update_access_rule(
         .get_access_rule(&rule_uuid_str)
         .await
         .map_err(|e| map_not_found(e, "Access rule"))?;
+    let held = info.clone();
     let was_mcp = info.allowed_protocols.iter().any(|p| p == "mcp");
     let user_group_id = info.user_group_id;
     let asset_group_id = info.asset_group_id;
+
+    let protocols = request
+        .allowed_protocols
+        .as_deref()
+        .unwrap_or(&info.allowed_protocols);
+    // The duration written, unless it is the one an MCP rule already had: an
+    // old rule without a limit can still be switched off.
+    let written = request
+        .max_session_duration
+        .or(info.max_session_duration.filter(|_| !was_mcp));
+    check_mcp_duration(protocols, written)?;
+    let mcp = was_mcp || protocols.iter().any(|p| p == "mcp");
+    check_mcp_name(mcp, request.name.as_deref())?;
 
     let data = AccessRuleData {
         name: request
@@ -232,14 +344,8 @@ pub async fn update_access_rule(
         user_group_id: info.user_group_id,
         asset_group_id: info.asset_group_id,
         allowed_protocols: request.allowed_protocols.unwrap_or(info.allowed_protocols),
-        valid_from: request
-            .valid_from
-            .map(|d| d.to_rfc3339())
-            .or(info.valid_from),
-        valid_until: request
-            .valid_until
-            .map(|d| d.to_rfc3339())
-            .or(info.valid_until),
+        valid_from: request.valid_from.map(as_stored).or(info.valid_from),
+        valid_until: request.valid_until.map(as_stored).or(info.valid_until),
         require_mfa: request.require_mfa.unwrap_or(info.require_mfa),
         require_approval: request.require_approval.unwrap_or(info.require_approval),
         max_session_duration: request.max_session_duration.or(info.max_session_duration),
@@ -251,9 +357,22 @@ pub async fn update_access_rule(
         mcp_drift_iam: info.mcp_drift_iam,
     };
 
-    let updated = state
-        .access_client
-        .update_access_rule(&rule_uuid_str, data, Some(user.uuid.clone()))
+    let is_mcp = was_mcp || data.allowed_protocols.iter().any(|p| p == "mcp");
+    check_mcp_description(is_mcp, &data, held.description.as_deref())?;
+    let change = is_mcp.then(|| RuleChange::edit(&held, &data, &user.uuid));
+    announce(&state, change.as_ref()).await?;
+    let actor = Some(user.uuid.clone());
+    let access = &state.access_client;
+    let written = if is_mcp {
+        access
+            .update_mcp_access_rule(&rule_uuid_str, data.clone(), actor, held.updated_at.clone())
+            .await
+    } else {
+        access
+            .update_access_rule(&rule_uuid_str, data.clone(), actor)
+            .await
+    };
+    let updated = corrected(&state, &user, change.as_ref(), written)
         .await
         .map_err(|e| map_not_found(e, "Access rule"))?;
     if was_mcp || updated.allowed_protocols.iter().any(|p| p == "mcp") {
@@ -264,10 +383,15 @@ pub async fn update_access_rule(
                 user_group_id,
                 asset_group_id,
             }],
+            crate::services::session_termination::decided_by(&state, &user.uuid).await,
         )
-        .await?;
+        .await;
     } else {
-        crate::services::mcp_recheck::notify_policy_changed(&state).await;
+        crate::services::mcp_recheck::notify_policy_changed(
+            &state,
+            crate::services::session_termination::decided_by(&state, &user.uuid).await,
+        )
+        .await;
     }
     Ok(Json(info_to_response(updated)))
 }
@@ -275,7 +399,7 @@ pub async fn update_access_rule(
 /// Delete an access rule.
 pub async fn delete_access_rule(
     State(state): State<AppState>,
-    _user: AuthUser,
+    user: AuthUser,
     perms: PermissionContext,
     Path(rule_uuid_str): Path<String>,
 ) -> AppResult<Json<serde_json::Value>> {
@@ -293,9 +417,16 @@ pub async fn delete_access_rule(
         .map_err(|e| map_not_found(e, "Access rule"))?;
     let mcp = previous.allowed_protocols.iter().any(|p| p == "mcp");
 
-    state
+    let change = mcp.then(|| RuleChange::deletion(&previous, &user.uuid));
+    announce(&state, change.as_ref()).await?;
+    let deleted = state
         .access_client
-        .delete_access_rule(&rule_uuid_str)
+        .delete_access_rule(
+            &rule_uuid_str,
+            change.as_ref().and_then(RuleChange::announced_rule),
+        )
+        .await;
+    corrected(&state, &user, change.as_ref(), deleted)
         .await
         .map_err(|e| map_not_found(e, "Access rule"))?;
     if mcp {
@@ -306,10 +437,15 @@ pub async fn delete_access_rule(
                 user_group_id: previous.user_group_id,
                 asset_group_id: previous.asset_group_id,
             }],
+            crate::services::session_termination::decided_by(&state, &user.uuid).await,
         )
-        .await?;
+        .await;
     } else {
-        crate::services::mcp_recheck::notify_policy_changed(&state).await;
+        crate::services::mcp_recheck::notify_policy_changed(
+            &state,
+            crate::services::session_termination::decided_by(&state, &user.uuid).await,
+        )
+        .await;
     }
     Ok(Json(serde_json::json!({
         "status": "deleted",

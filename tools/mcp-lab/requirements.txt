@@ -1,0 +1,3 @@
+aiohttp==3.11.18
+requests==2.32.3
+cryptography>=47   # ML-DSA-65 (vauban_identity.py)

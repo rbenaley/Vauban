@@ -30,7 +30,7 @@ members = [
 default-members = ["vauban-supervisor"]
 
 [workspace.package]
-version = "0.9.68"
+version = "1.0.0-rc.1"
 edition = "2024"
 rust-version = "1.98"
 authors = ["Richard Ben Aleya"]
@@ -43,7 +43,11 @@ vauban-db = { path = "vauban-db" }
 vauban-web-evidence = { path = "vauban-web-evidence" }
 vauban-mailer = { path = "vauban-mailer" }
 serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0"
+# At least 1.0.157: older versions overflow the stack on a crafted nested
+# body (RUSTSEC-2026-0650), which aborts the whole process.
+# Exact: a number written and read again is the same one, so the proxy and
+# access find the same digest in the arguments of a sealed step.
+serde_json = { version = "1.0.157", features = ["float_roundtrip"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 thiserror = "2.0"

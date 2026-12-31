@@ -1189,7 +1189,8 @@ impl LiveObservationConfig {
     }
 }
 
-/// Session recording configuration.
+/// Session recording configuration. MCP visits have no switch: they are
+/// always recorded, whatever these say.
 #[derive(Clone, Deserialize)]
 pub struct RecordingConfig {
     /// Master switch for session recording (all protocols).
@@ -1204,9 +1205,6 @@ pub struct RecordingConfig {
     /// Enable recording of IACS tunnel sessions (PCAP bundle).
     #[serde(default = "default_recording_enabled")]
     pub iacs: bool,
-    /// Enable MCP JSONL recording.
-    #[serde(default = "default_recording_enabled")]
-    pub mcp: bool,
     /// Enable the journal of SQL sessions (`[ssh.database]`).
     #[serde(default = "default_recording_enabled")]
     pub database: bool,
@@ -1336,10 +1334,6 @@ impl RecordingConfig {
         self.enabled && self.iacs
     }
 
-    pub fn mcp_recording_enabled(&self) -> bool {
-        self.enabled && self.mcp
-    }
-
     /// True when the journal of SQL sessions is on. The SQL listener
     /// refuses to start without it.
     pub fn database_recording_enabled(&self) -> bool {
@@ -1411,7 +1405,6 @@ impl Default for RecordingConfig {
             rdp: default_recording_enabled(),
             ssh: default_recording_enabled(),
             iacs: default_recording_enabled(),
-            mcp: default_recording_enabled(),
             database: default_recording_enabled(),
             hydration_enabled: default_recording_enabled(),
             hydration_batch_size: default_hydration_batch_size(),
@@ -1752,6 +1745,10 @@ pub struct McpSettings {
     pub session_ttl_seconds: i64,
     #[serde(default = "McpSettings::default_hitl_pending_ttl_seconds")]
     pub hitl_pending_ttl_seconds: i64,
+    /// A quiet server's first changed tool is mailed this long after it
+    /// is seen, so one comparison's changes share one mail.
+    #[serde(default = "McpSettings::default_drift_mail_grouping_seconds")]
+    pub drift_mail_grouping_seconds: u64,
 }
 
 impl Default for McpSettings {
@@ -1767,6 +1764,7 @@ impl Default for McpSettings {
             max_tunnels_per_ip: Self::default_max_tunnels_per_ip(),
             session_ttl_seconds: Self::default_session_ttl_seconds(),
             hitl_pending_ttl_seconds: Self::default_hitl_pending_ttl_seconds(),
+            drift_mail_grouping_seconds: Self::default_drift_mail_grouping_seconds(),
         }
     }
 }
@@ -1827,6 +1825,15 @@ impl McpSettings {
 
     pub const fn default_hitl_pending_ttl_seconds() -> i64 {
         900
+    }
+
+    pub const fn default_drift_mail_grouping_seconds() -> u64 {
+        crate::services::mcp_drift_mail::GROUPING_DELAY.as_secs()
+    }
+
+    /// [`Self::drift_mail_grouping_seconds`] as a duration.
+    pub fn drift_mail_grouping(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(self.drift_mail_grouping_seconds)
     }
 
     pub fn session_ttl_clamped(&self) -> i64 {
@@ -2368,6 +2375,23 @@ pub mod test_fixtures {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A configuration written when MCP had a recording switch still loads,
+    /// and the switch no longer does anything: there is nothing to turn off.
+    #[test]
+    fn an_old_mcp_recording_switch_is_read_and_ignored() {
+        let ssh_of = |text: &str| {
+            config::Config::builder()
+                .add_source(config::File::from_str(text, config::FileFormat::Toml))
+                .build()
+                .expect("recording snippet")
+                .try_deserialize::<RecordingConfig>()
+                .expect("an old recording section loads")
+                .ssh
+        };
+        assert!(ssh_of("mcp = false"));
+        assert!(!ssh_of("mcp = false\nssh = false"));
+    }
 
     #[test]
     fn mcp_require_seal_defaults_on_and_bind_addr_is_obsolete() {

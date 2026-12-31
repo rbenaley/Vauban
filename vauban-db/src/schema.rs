@@ -284,6 +284,22 @@ diesel::table! {
         state -> Jsonb,
         expires_at -> Timestamptz,
         updated_at -> Timestamptz,
+        version -> Int8,
+    }
+}
+
+diesel::table! {
+    mcp_recording_seals (session_uuid) {
+        session_uuid -> Uuid,
+        #[max_length = 64]
+        journal_blake3 -> Varchar,
+        #[max_length = 64]
+        replay_blake3 -> Nullable<Varchar>,
+        #[max_length = 8]
+        sealed_by -> Varchar,
+        sealed_at -> Timestamptz,
+        altered_at -> Nullable<Timestamptz>,
+        disputed -> Bool,
     }
 }
 
@@ -423,6 +439,8 @@ diesel::table! {
         decision_source_group_id -> Nullable<Int4>,
         decision_source_group_ids -> Nullable<Jsonb>,
         sftp_mandate_id -> Nullable<Int4>,
+        decision_by_id -> Nullable<Int4>,
+        decision_removal_by_id -> Nullable<Int4>,
         db_mandate_id -> Nullable<Int4>,
         db_transport_id -> Nullable<Int4>,
     }
@@ -557,7 +575,6 @@ diesel::table! {
     }
 }
 
-diesel::joinable!(access_contestations -> vauban_groups (restore_group_id));
 diesel::joinable!(access_rules -> asset_groups (asset_group_id));
 diesel::joinable!(access_rules -> vauban_groups (user_group_id));
 diesel::joinable!(api_keys -> users (user_id));
@@ -571,7 +588,6 @@ diesel::joinable!(proxy_sessions -> db_mandates (db_mandate_id));
 diesel::joinable!(proxy_sessions -> db_transports (db_transport_id));
 diesel::joinable!(db_mandates -> assets (asset_id));
 diesel::joinable!(db_transports -> db_mandates (mandate_id));
-diesel::joinable!(proxy_sessions -> vauban_groups (decision_source_group_id));
 diesel::joinable!(secret_access_rules -> asset_groups (asset_group_id));
 diesel::joinable!(secret_access_rules -> secret_groups (secret_group_id));
 diesel::joinable!(secret_access_rules -> vauban_groups (user_group_id));
@@ -596,6 +612,7 @@ diesel::allow_tables_to_appear_in_same_query!(
     ews_audit_log,
     ews_onboarding_requests,
     mcp_mandates,
+    mcp_recording_seals,
     proxy_sessions,
     secret_access_rules,
     secret_groups,

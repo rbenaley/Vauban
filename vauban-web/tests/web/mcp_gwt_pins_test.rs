@@ -143,8 +143,10 @@ fn gwt_r0_mcp_terminate_records_decision_id_and_worm() {
     assert!(
         mcp.contains("mint_decision_id")
             && mcp.contains("decision_id")
-            && mcp.contains("emit_mcp_access_decision"),
-        "R0: mcp_recheck terminate_mcp must mint decision_id and emit WORM"
+            && mcp.contains("AuditEventType::McpAccessDecision")
+            && mcp.contains("crate::services::audit::announce(")
+            && mcp.contains("crate::services::audit::correct("),
+        "R0: mcp_recheck terminate_mcp must mint decision_id and announce a critical McpAccessDecision"
     );
     assert!(
         mcp.contains("ACTOR_MCP_RECHECK"),
@@ -152,15 +154,15 @@ fn gwt_r0_mcp_terminate_records_decision_id_and_worm() {
     );
     let term = include_str!("../../src/services/session_termination.rs");
     assert!(
-        term.contains("mint_decision_id")
+        term.contains("record_mcp_cut")
             && term.contains("SessionType::Mcp")
-            && term.contains("emit_mcp_access_decision"),
+            && term.contains("decide_or_defer"),
         "R0: terminate_live_session must record decisions for MCP"
     );
     let ad = include_str!("../../src/services/access_decision.rs");
     assert!(
-        ad.contains("McpAccessDecision") && ad.contains("emit_audit_critical"),
-        "R0: access_decision must emit critical McpAccessDecision"
+        ad.contains("pub fn mint_decision_id"),
+        "R0: the dossier number has one maker"
     );
     let shared = include_str!("../../../shared/src/messages.rs");
     assert!(
@@ -211,8 +213,13 @@ fn gwt_r1_contestation_sod_and_overturn_restores_group() {
         "R1+: stamp helper must write decision_source_group_id"
     );
     assert!(
-        svc.contains("resolve_restore_group_for_session"),
-        "R1+: overturn must resolve the unique removed access group (1:1, no picker)"
+        svc.contains("resolve_restore_groups_for_session")
+            && !svc.contains("fn resolve_restore_group_for_session"),
+        "R1+: overturn restores only the groups the cut kept, never a guessed group"
+    );
+    assert!(
+        ad.contains("fn source_groups_for_cut") && ad.contains("during_group_removal"),
+        "R1+: only the removal's own cut keeps its group"
     );
 }
 
@@ -227,17 +234,25 @@ fn gwt_r2_access_rule_update_emits_attribute_diff() {
             && diff.contains("\"after\""),
         "R2.1: mcp_attribute_diff must build before→after tool changes"
     );
-    let web = include_str!("../../src/handlers/web/mcp_access.rs");
+    let announced = include_str!("../../src/services/mcp_rule_audit.rs");
     assert!(
-        web.contains("mcp_attribute_diff::mcp_rule_tool_changes")
-            && web.contains("get_access_rule"),
-        "R2.1: MCP access-rule update must load before state and emit diff"
+        announced.contains("mcp_rule_changes(&rule_data(before), data)"),
+        "R2.1: the announced edit must hold the before→after diff"
     );
-    let api = include_str!("../../src/handlers/web/mcp_access.rs");
-    assert!(
-        api.contains("mcp_attribute_diff::mcp_rule_tool_changes"),
-        "R2.1: MCP access-rule update must emit the attribute diff"
-    );
+    for (name, src) in [
+        ("page", include_str!("../../src/handlers/web/mcp_access.rs")),
+        (
+            "API",
+            include_str!("../../src/handlers/api/access_rules.rs"),
+        ),
+    ] {
+        let edit = src.find("RuleChange::edit(");
+        assert!(edit.is_some(), "R2.1: {name} must announce the edit");
+        assert!(
+            src.find(".get_access_rule(") < edit && src.contains(".get_access_rule("),
+            "R2.1: {name} must load the before state"
+        );
+    }
 }
 
 /// TRUSTED R2.2: revoke/rotate API key kills MCP sessions + critical WORM.
@@ -299,15 +314,10 @@ fn gwt_sidebar_mcp_badges_broadcast_oob_on_notifications() {
         pending.contains("broadcast_mcp_hitl_badge"),
         "McpHitlPendingNotify must push the HITL sidebar badge"
     );
-    let decide = include_str!("../../src/handlers/web/mcp_hitl.rs");
+    let outcome = include_str!("../../src/services/mcp_hitl_outcome.rs");
     assert!(
-        decide.contains("broadcast_mcp_hitl_badge"),
-        "HITL decide (web) must push the HITL sidebar badge"
-    );
-    let api = include_str!("../../src/handlers/web/mcp_hitl.rs");
-    assert!(
-        api.contains("broadcast_mcp_hitl_badge"),
-        "HITL decide must push the HITL sidebar badge"
+        outcome.contains("broadcast_mcp_hitl_badge"),
+        "the end of a request must push the HITL sidebar badge"
     );
     let contest = include_str!("../../src/handlers/web/access_contestation.rs");
     assert!(
@@ -420,7 +430,7 @@ fn gwt_mcp_zone_nest_and_require_plan_policy() {
     let session = include_str!("../../src/services/mcp_session.rs");
     let policy = include_str!("../../../shared/src/mcp_policy.rs");
     assert!(
-        session.contains("resolve_rule_require_plan_tools")
+        session.contains("resolve_rule_gates")
             && session.contains("mcp_require_plan_tools")
             && session.contains("compute_mcp_effective_tools")
             && !session.contains("effective_callable_tools"),
@@ -546,15 +556,10 @@ fn gwt_mcp_mailer_hooks_outbox_only() {
         pending.contains("queue_hitl_pending"),
         "McpHitlPendingNotify must queue mcp.hitl_pending"
     );
-    let decide = include_str!("../../src/handlers/web/mcp_hitl.rs");
+    let outcome = include_str!("../../src/services/mcp_hitl_outcome.rs");
     assert!(
-        decide.contains("queue_hitl_decided"),
-        "HITL decide (web) must queue mcp.hitl_decided"
-    );
-    let api = include_str!("../../src/handlers/web/mcp_hitl.rs");
-    assert!(
-        api.contains("queue_hitl_decided"),
-        "HITL decide must queue mcp.hitl_decided"
+        outcome.contains("queue_hitl_decided"),
+        "a decision the proxy applied must queue mcp.hitl_decided"
     );
     let contest = include_str!("../../src/handlers/web/access_contestation.rs");
     let open_start = contest
@@ -624,14 +629,18 @@ fn gwt_mcp_mandate_drift_iam_suspension() {
         drift.contains("mcp_drift_iam")
             && drift.contains("resolve_drift_iam")
             && drift.contains("McpDriftIam")
-            && drift.contains("terminate_mcp_with_actor")
+            && drift.contains("mcp_recheck::cut_visit(")
             && drift.contains("mandate_drift")
             && drift.contains("queue_mandate_drift")
             && !drift.contains("vbw_"),
         "drift must always cut + mail; IAM is chosen from the access-rule enum"
     );
+    let access = include_str!("../../src/ipc/access.rs");
     assert!(
-        drift.contains("remove_group_member") && drift.contains("stamp_live_mcp_source_group"),
+        drift.contains(".remove_drifted_member(")
+            && drift.contains("stamp_live_mcp_source_group")
+            && access.contains("let asked = self.try_remove_group_member(group_id, user_id);")
+            && access.contains("AccessReq::RemoveGroupMember { group_id, user_id }"),
         "suspend_group must keep today's RemoveGroupMember path"
     );
     let labels = include_str!("../../src/services/access_decision.rs");
@@ -666,10 +675,10 @@ fn gwt_api_mcp_open_requires_vbn() {
         src.contains("requires a vbn_ API key") && src.contains("AppError::Authorization"),
         "MCP hop 1 API without vbn_ must be Authorization (403), not Internal 500"
     );
-    let hitl = include_str!("../../src/handlers/web/mcp_hitl.rs");
+    let hitl = include_str!("../../src/services/mcp_hitl_outcome.rs");
     assert!(
         hitl.contains("mcp_hitl_decided"),
-        "HITL decide must emit the list-refresh event"
+        "the end of a request must emit the list-refresh event"
     );
 }
 
@@ -715,7 +724,7 @@ fn gwt_mission_ttl_uses_distinct_error() {
 fn gwt_pdp_pep_wiring_pins() {
     let proxy = include_str!("../../../vauban-proxy-mcp/src/main.rs");
     assert!(
-        proxy.contains("PdpGate::AllowUpstream => return None"),
+        proxy.contains("PdpGate::AllowUpstream(step) => return Ok(HitlAllow::Step(step))"),
         "supervised Allow must short-circuit HITL"
     );
     assert!(
@@ -848,42 +857,37 @@ fn gwt_empty_asset_groups_is_not_a_catalogue_grant() {
     );
 }
 
+/// A decision whose IPC write fails gives the request back to the list.
 #[test]
-fn gwt_hitl_mirror_drops_after_ipc_write() {
+fn gwt_hitl_mirror_comes_back_when_the_ipc_write_fails() {
     let src = include_str!("../../src/ipc/proxy_mcp.rs");
     let start = src.find("pub fn hitl_decision").expect("hitl_decision");
     let body = &src[start..];
     let end = body.find("\n    pub fn ").unwrap_or(body.len().min(1200));
     let fn_src = &body[..end];
     let send_at = fn_src
-        .find("send_fire_and_forget")
+        .find("self.send(Rank::")
         .expect("HITL decide must send IPC");
-    let remove_at = fn_src
-        .find("g.remove(pending_id)")
-        .expect("HITL decide must drop the local mirror");
-    assert!(
-        send_at < remove_at,
-        "web HITL mirror must drop only after the proxy IPC write"
-    );
+    let back_at = fn_src
+        .find("self.hitl.not_sent(&pending_id)")
+        .expect("an unsent decision must give the request back");
+    assert!(send_at < back_at);
 }
 
+/// JSON is not HTML: the HITL signals go through `WsMessage::signal`
+/// (escaped, type only) on the supervisors' channel.
 #[test]
-fn gwt_mcp_ws_hitl_payloads_are_json() {
-    let hitl = include_str!("../../src/handlers/web/mcp_hitl.rs");
-    assert!(
-        hitl.contains("serde_json::json!") && hitl.contains("mcp_hitl_decided"),
-        "HITL decided WS payload must be serde_json, not format!"
-    );
-    let pending = include_str!("../../src/ipc/proxy_mcp.rs");
-    assert!(
-        pending.contains("serde_json::json!") && pending.contains("mcp_hitl_pending"),
-        "HITL pending WS payload must be serde_json, not format!"
-    );
-    let api = include_str!("../../src/handlers/web/mcp_hitl.rs");
-    assert!(
-        api.contains("serde_json::json!") && api.contains("mcp_hitl_decided"),
-        "HITL decided WS payload must be serde_json, not format!"
-    );
+fn gwt_mcp_ws_hitl_signals_are_escaped_and_supervisor_only() {
+    for (name, src) in [
+        (
+            "mcp_hitl_outcome.rs",
+            include_str!("../../src/services/mcp_hitl_outcome.rs"),
+        ),
+        ("proxy_mcp.rs", include_str!("../../src/ipc/proxy_mcp.rs")),
+    ] {
+        assert!(src.contains("WsMessage::signal("), "{name}");
+        assert!(src.contains("WsChannel::AdminMcpSupervision"), "{name}");
+    }
 }
 
 #[test]
@@ -893,6 +897,11 @@ fn gwt_hitl_story_fields_are_redacted() {
         src.contains("sanitize_story_field") && src.contains("redact_sensitive_json"),
         "HITL Story strings must run through json_redact (JWT-looking values)"
     );
+}
+
+fn term_uses_connected_at() -> bool {
+    include_str!("../../src/services/session_termination.rs")
+        .contains("connected_at.unwrap_or(now)")
 }
 
 #[test]
@@ -909,13 +918,12 @@ fn gwt_mcp_audit_fixes_connected_at_groups_and_proxy_ready() {
     );
     let ipc = include_str!("../../src/ipc/proxy_mcp.rs");
     assert!(
-        ipc.contains("McpProxyReady") && ipc.contains("terminate_live_mcp_on_proxy_restart"),
+        ipc.contains("McpProxyReady") && ipc.contains("reap_left_over_visits"),
         "web must reap live MCP rows on McpProxyReady"
     );
     let rec = include_str!("../../src/services/mcp_recheck.rs");
     assert!(
-        rec.contains("connected_at.unwrap_or(now)")
-            && rec.contains("terminate_live_mcp_on_proxy_restart"),
+        term_uses_connected_at() && rec.contains("terminate_live_mcp_on_proxy_restart"),
         "terminate recording_path must use connected_at; proxy restart reap must exist"
     );
     let ad = include_str!("../../src/services/access_decision.rs");
@@ -926,8 +934,8 @@ fn gwt_mcp_audit_fixes_connected_at_groups_and_proxy_ready() {
     let contest = include_str!("../../src/services/access_contestation.rs");
     assert!(
         contest.contains("resolve_restore_groups_for_session")
-            && contest.contains("add_group_member(*gid"),
-        "overturn must AddGroupMember for every stamped group"
+            && contest.contains(".add_group_member(group.id"),
+        "overturn must AddGroupMember for every group the cut kept"
     );
 }
 
@@ -965,5 +973,44 @@ fn gwt_mcp_control_pump_is_spawned_after_app_state() {
     assert!(
         src[runtime..].contains("set_runtime("),
         "MCP pump must bind AppState via set_runtime before hop 1"
+    );
+}
+
+/// Separation of duties: the note of an author whose id was not read is
+/// forgotten with time only. Nothing in the server clears it, and both
+/// statements that cut an MCP visit write it.
+#[test]
+fn an_unread_author_is_noted_by_every_cut_and_never_cleared() {
+    fn sources(dir: &std::path::Path, out: &mut Vec<(String, String)>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                sources(&path, out);
+            } else if path.extension().is_some_and(|e| e == "rs") {
+                let text = std::fs::read_to_string(&path).unwrap();
+                out.push((path.display().to_string(), text));
+            }
+        }
+    }
+    let mut all = Vec::new();
+    sources(
+        &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
+        &mut all,
+    );
+    let count = |what: &str| -> usize { all.iter().map(|(_, s)| s.matches(what).count()).sum() };
+    assert_eq!(
+        count("forget_unread_authors_for_tests"),
+        1,
+        "its declaration"
+    );
+    assert_eq!(count("proxy_sessions::decision_by_id.eq(decided_by),"), 1);
+    assert_eq!(
+        count("proxy_sessions::decision_by_id.eq(pass_decided_by()),"),
+        1
+    );
+    assert_eq!(count(".eq(metadata_with_unread())"), 1);
+    assert_eq!(
+        count(".eq(super::session_termination::metadata_with_unread())"),
+        1
     );
 }

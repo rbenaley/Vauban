@@ -33,8 +33,10 @@
 //! - `proxy_ssh`: Decrypt{credentials} (read-only).
 //! - `proxy_rdp`: Decrypt{credentials} (read-only).
 //! - `proxy_mcp`: Decrypt{credentials} (read-only). Materialises the MCP
-//!   upstream bearer from the asset `credential_blob` at session open and at
-//!   admin Discover; web never forwards it in clear.
+//!   upstream bearer and the identity signing seed at session open and at
+//!   admin Discover; web never forwards them in clear. The vault does not
+//!   know whose secret it opens: the proxy checks the label inside the text
+//!   (`shared::mcp_secret`) before it uses it.
 //! - `proxy_db`: Decrypt{credentials} (read-only). Materialises the
 //!   password of the SQL role of an asset, and the credential of its SSH
 //!   gateway, for the connection it opens; nothing else.
@@ -67,7 +69,8 @@ pub enum VaultPeer {
     ProxySsh,
     /// vauban-proxy-rdp: read-only credential decryption.
     ProxyRdp,
-    /// vauban-proxy-mcp: read-only credential decryption (upstream bearer).
+    /// vauban-proxy-mcp: read-only credential decryption (upstream bearer,
+    /// identity signing seed).
     ProxyMcp,
     /// vauban-proxy-db: read-only credential decryption (SQL role,
     /// SSH gateway).
@@ -305,7 +308,16 @@ mod tests {
 
     #[test]
     fn full_cartesian_product_matches_expected_matrix() {
-        let domains = ["credentials", "mfa", "audit", "secrets", "unknown"];
+        let domains = [
+            "credentials",
+            "mfa",
+            "audit",
+            "secrets",
+            // Former domains of MCP secrets: nobody reaches them.
+            "mcp_credentials",
+            "mcp_identity",
+            "unknown",
+        ];
         for &peer in &VaultPeer::ALL {
             for domain in domains {
                 // Encrypt / Decrypt carry an explicit domain.
@@ -530,8 +542,9 @@ mod tests {
         assert!(!is_authorized(VaultPeer::ProxyDb, &mfa_get_secret()));
     }
 
-    /// The MCP proxy decrypts the upstream bearer itself: without this
-    /// grant every MCP asset with a secret fails open/discover.
+    /// The MCP proxy decrypts the upstream bearer and the identity seed
+    /// itself: without this grant every MCP asset with a secret fails
+    /// open/discover.
     #[test]
     fn proxy_mcp_decrypts_credentials_only() {
         assert_eq!(

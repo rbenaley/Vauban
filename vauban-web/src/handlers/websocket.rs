@@ -1112,28 +1112,38 @@ async fn handle_notifications_socket(
         .broadcast
         .subscribe(&WsChannel::UserSftpMandates(user.uuid.clone()))
         .await;
-    let mut sftp_mandates_all_rx =
-        if crate::auth::check_rbac(&state, &user, "sessions", "supervise").await {
-            Some(
-                state
-                    .broadcast
-                    .subscribe(&WsChannel::AdminSftpMandates)
-                    .await,
-            )
-        } else {
-            None
-        };
+    let supervises = crate::auth::check_rbac(&state, &user, "sessions", "supervise").await;
+    let mut sftp_mandates_all_rx = if supervises {
+        Some(
+            state
+                .broadcast
+                .subscribe(&WsChannel::AdminSftpMandates)
+                .await,
+        )
+    } else {
+        None
+    };
+    // MCP supervision events (HITL, suspend / resume): supervisors only.
+    let mut mcp_supervision_rx = if supervises {
+        Some(
+            state
+                .broadcast
+                .subscribe(&WsChannel::AdminMcpSupervision)
+                .await,
+        )
+    } else {
+        None
+    };
     // SQL mandates, on the same terms: a reload signal without data.
     let mut db_mandates_rx = state
         .broadcast
         .subscribe(&WsChannel::UserDbMandates(user.uuid.clone()))
         .await;
-    let mut db_mandates_all_rx =
-        if crate::auth::check_rbac(&state, &user, "sessions", "supervise").await {
-            Some(state.broadcast.subscribe(&WsChannel::AdminDbMandates).await)
-        } else {
-            None
-        };
+    let mut db_mandates_all_rx = if supervises {
+        Some(state.broadcast.subscribe(&WsChannel::AdminDbMandates).await)
+    } else {
+        None
+    };
 
     info!(
         channel = %channel,
@@ -1250,6 +1260,21 @@ async fn handle_notifications_socket(
             result = sftp_mandates_rx.recv() => {
                 if let Ok(html) = result {
                     debug!(user = %user.username, "Sending SFTP mandates reload signal");
+                    if sender.send(Message::Text(html.into())).await.is_err() {
+                        should_close = true;
+                    }
+                }
+            }
+
+            // MCP supervision events, for a holder of `sessions:supervise`.
+            result = async {
+                match mcp_supervision_rx.as_mut() {
+                    Some(rx) => rx.recv().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                if let Ok(html) = result {
+                    debug!(user = %user.username, "Sending MCP supervision reload signal");
                     if sender.send(Message::Text(html.into())).await.is_err() {
                         should_close = true;
                     }
@@ -2345,12 +2370,12 @@ async fn handle_terminal_socket(
                                 .broadcast
                                 .send(
                                     &crate::services::broadcast::WsChannel::Notifications,
-                                    crate::services::broadcast::WsMessage::new(
+                                    crate::services::broadcast::WsMessage::signal(
                                         "jit-notification",
-                                        format!(
-                                            r#"{{"type":"recording_ready","session_uuid":"{}"}}"#,
-                                            session_id
-                                        ),
+                                        &serde_json::json!({
+                                            "type": "recording_ready",
+                                            "session_uuid": session_id.to_string(),
+                                        }),
                                     ),
                                 )
                                 .await;
@@ -3017,12 +3042,12 @@ async fn handle_rdp_socket(
                                 .broadcast
                                 .send(
                                     &crate::services::broadcast::WsChannel::Notifications,
-                                    crate::services::broadcast::WsMessage::new(
+                                    crate::services::broadcast::WsMessage::signal(
                                         "jit-notification",
-                                        format!(
-                                            r#"{{"type":"recording_ready","session_uuid":"{}"}}"#,
-                                            session_id
-                                        ),
+                                        &serde_json::json!({
+                                            "type": "recording_ready",
+                                            "session_uuid": session_id.to_string(),
+                                        }),
                                     ),
                                 )
                                 .await;
@@ -3087,6 +3112,13 @@ pub async fn mcp_tunnel_ws(
     headers: axum::http::HeaderMap,
     client_addr: crate::middleware::client_addr::ClientAddr,
 ) -> Response {
+    // A browser always sends `Origin` on a WebSocket upgrade; the
+    // `vauban-mcp` shim never does. A web page cannot drive a tunnel from a
+    // victim's browser (behind the IP allow-list).
+    if headers.contains_key(axum::http::header::ORIGIN) {
+        warn!("MCP tunnel upgrade refused: browser Origin header");
+        return StatusCode::FORBIDDEN.into_response();
+    }
     let Some(data) = state.proxy_mcp.as_ref().and_then(|proxy| proxy.data()) else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
@@ -3104,6 +3136,9 @@ pub async fn mcp_tunnel_ws(
         .max_frame_size(chunk)
         .on_upgrade(move |socket| handle_mcp_tunnel_socket(socket, tunnel, channel))
 }
+
+/// Longest wait for the client to take one frame of a tunnel.
+const MCP_TUNNEL_SEND_TIMEOUT: Duration = Duration::from_secs(10);
 
 struct McpTunnelCtx {
     data: Arc<crate::ipc::proxy_mcp_data::ProxyMcpDataClient>,
@@ -3167,9 +3202,24 @@ async fn handle_mcp_tunnel_socket(socket: WebSocket, tunnel: McpTunnelCtx, chann
             chunk = inbound.recv() => {
                 match chunk {
                     Some(bytes) => {
-                        if sender.send(Message::Binary(bytes.into())).await.is_err() {
-                            close_cause = "send_fail";
-                            break;
+                        // A client that stops reading (zero TCP window) is
+                        // dropped instead of blocking this task forever.
+                        match tokio::time::timeout(
+                            MCP_TUNNEL_SEND_TIMEOUT,
+                            sender.send(Message::Binary(bytes.into())),
+                        )
+                        .await
+                        {
+                            Ok(Ok(())) => {}
+                            Ok(Err(_)) => {
+                                close_cause = "send_fail";
+                                break;
+                            }
+                            Err(_) => {
+                                // A client that stops reading counts as a failed send.
+                                close_cause = "send_fail";
+                                break;
+                            }
                         }
                     }
                     None => {
@@ -3179,7 +3229,14 @@ async fn handle_mcp_tunnel_socket(socket: WebSocket, tunnel: McpTunnelCtx, chann
                 }
             }
             _ = ping_interval.tick() => {
-                if sender.send(Message::Ping(vec![].into())).await.is_err() {
+                if !matches!(
+                    tokio::time::timeout(
+                        MCP_TUNNEL_SEND_TIMEOUT,
+                        sender.send(Message::Ping(vec![].into())),
+                    )
+                    .await,
+                    Ok(Ok(()))
+                ) {
                     warn!(channel = %channel_label, "Ping send failed");
                     close_cause = "ping_fail";
                     break;
@@ -4816,8 +4873,8 @@ mod tests {
             "handle_terminal_socket must broadcast on Notifications channel"
         );
         assert!(
-            terminal_body.contains("WsMessage::new"),
-            "handle_terminal_socket must use WsMessage::new for the broadcast"
+            terminal_body.contains("WsMessage::signal("),
+            "handle_terminal_socket must send an escaped WsMessage::signal"
         );
     }
 
@@ -4839,8 +4896,8 @@ mod tests {
             "handle_rdp_socket must broadcast on Notifications channel"
         );
         assert!(
-            rdp_fn_body.contains("WsMessage::new"),
-            "handle_rdp_socket must use WsMessage::new for the broadcast"
+            rdp_fn_body.contains("WsMessage::signal("),
+            "handle_rdp_socket must send an escaped WsMessage::signal"
         );
     }
 

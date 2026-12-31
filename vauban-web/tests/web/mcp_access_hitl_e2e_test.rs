@@ -14,8 +14,7 @@ use vauban_web::schema::{
 
 use std::collections::BTreeSet;
 use vauban_web::services::mcp_session::{
-    effective_tools_from_access, resolve_asset_catalog, resolve_rule_hitl_tools,
-    resolve_rule_require_plan_tools,
+    effective_tools_from_access, resolve_asset_catalog, resolve_rule_gates,
 };
 
 use crate::common::{TestApp, assertions::*, test_db};
@@ -378,8 +377,9 @@ async fn connect_mcp_without_rule_is_denied() {
     test_db::cleanup(&mut conn).await;
 }
 
-/// Hop 1 API is vbn_-only. A JWT on /api/v1/sessions session_type=mcp
-/// must be rejected at the M2M gate (401), never 500.
+/// Hop 1 API is vbn_-only. A JWT on hop 1 (`/api/v1/mcp/sessions`), or on
+/// `/api/v1/sessions` with session_type=mcp, must be rejected at the M2M
+/// gate (401), never 500.
 #[tokio::test]
 #[serial]
 async fn api_mcp_open_with_jwt_is_forbidden() {
@@ -404,24 +404,47 @@ async fn api_mcp_open_with_jwt_is_forbidden() {
         .await
         .unwrap();
 
-    let resp = app
-        .server
-        .post("/api/v1/sessions")
-        .add_header(AUTHORIZATION, app.auth_header(&admin.token))
-        .json(&serde_json::json!({
-            "asset_id": asset.uuid.to_string(),
-            "credential_id": "mcp",
-            "session_type": "mcp",
-            "justification": "jwt must not open an MCP hop 1 session"
-        }))
-        .await;
-    assert_eq!(
-        resp.status_code().as_u16(),
-        401,
-        "JWT on /api/v1 MCP hop 1 must be rejected at the M2M gate (401), got {} body={}",
-        resp.status_code(),
-        resp.text()
-    );
+    // Hop 1 is `/api/v1/mcp/sessions`; the generic `/api/v1/sessions`
+    // with `session_type = mcp` must not be a way around it either.
+    for (route, body) in [
+        (
+            "/api/v1/mcp/sessions",
+            serde_json::json!({
+                "asset_id": asset.uuid.to_string(),
+                "justification": "jwt must not open an MCP hop 1 session"
+            }),
+        ),
+        (
+            "/api/v1/sessions",
+            serde_json::json!({
+                "asset_id": asset.uuid.to_string(),
+                "credential_id": "mcp",
+                "session_type": "mcp",
+                "justification": "jwt must not open an MCP hop 1 session"
+            }),
+        ),
+    ] {
+        let resp = app
+            .server
+            .post(route)
+            .add_header(AUTHORIZATION, app.auth_header(&admin.token))
+            .json(&body)
+            .await;
+        assert_eq!(
+            resp.status_code().as_u16(),
+            401,
+            "JWT on {route} must be rejected at the M2M gate (401), got {} body={}",
+            resp.status_code(),
+            resp.text()
+        );
+    }
+    let n: i64 = proxy_sessions::table
+        .filter(proxy_sessions::asset_id.eq(asset.id))
+        .count()
+        .get_result(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(n, 0, "a refused JWT leaves no proxy_sessions row");
 
     test_db::cleanup(&mut conn).await;
 }
@@ -743,6 +766,10 @@ async fn mcp_access_select_require_plan_then_all_off() {
     assert!(
         !new_html.contains("name=\"mcp_hitl_tools\"") && !new_html.contains("name=\"mcp_tools\""),
         "create form must not render the old checkbox columns"
+    );
+    assert!(
+        new_html.contains("only cuts a visit opened from the Connect page"),
+        "the form says what a sanction on the key cannot do"
     );
     if new_html.contains("name=\"mcp_tool_mode[") {
         assert!(
@@ -1283,13 +1310,15 @@ async fn mcp_effective_tools_need_every_active_rule_and_the_catalogue() {
 
     let names = |v: &[&str]| v.iter().map(|n| n.to_string()).collect::<BTreeSet<_>>();
     assert!(
-        resolve_rule_hitl_tools(&mut conn, user_id, &asset)
+        resolve_rule_gates(&mut conn, user_id, &asset)
             .await
             .unwrap()
+            .hitl
             .is_empty()
-            && resolve_rule_require_plan_tools(&mut conn, user_id, &asset)
+            && resolve_rule_gates(&mut conn, user_id, &asset)
                 .await
                 .unwrap()
+                .plan
                 .is_empty(),
         "NULL gate columns add no gate"
     );
@@ -1307,16 +1336,18 @@ async fn mcp_effective_tools_need_every_active_rule_and_the_catalogue() {
         .await
         .unwrap();
     assert_eq!(
-        resolve_rule_hitl_tools(&mut conn, user_id, &asset)
+        resolve_rule_gates(&mut conn, user_id, &asset)
             .await
-            .unwrap(),
+            .unwrap()
+            .hitl,
         names(&["delete_task", "echo"]),
         "HITL is the union of every applicable rule"
     );
     assert_eq!(
-        resolve_rule_require_plan_tools(&mut conn, user_id, &asset)
+        resolve_rule_gates(&mut conn, user_id, &asset)
             .await
-            .unwrap(),
+            .unwrap()
+            .plan,
         names(&["echo"]),
         "Require plan is the union of every applicable rule"
     );

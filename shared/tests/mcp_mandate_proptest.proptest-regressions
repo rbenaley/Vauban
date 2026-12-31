@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 326639ea833fe00b70d37131f71f32e182c0733450f0726a2f0fdbc61832e504 # shrinks to c = Contract { approval: Mission, steps: [ContractStep { step_id: "s0", operation: "echo", intent: "Generated step number 0", mode: Literal, arguments: Object {"i": Number(0)}, precedes: [] }, ContractStep { step_id: "s1", operation: "echo", intent: "Generated step number 1", mode: Literal, arguments: Object {"i": Number(1)}, precedes: [] }], edges: [] }, ms = [Check(Index(9223372036854775808)), Check(Index(0))]

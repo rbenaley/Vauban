@@ -18,6 +18,7 @@
 
 use std::sync::Arc;
 
+use shared::mcp_policy::{OPEN_CERTIFICATE_CHANGED, OPEN_TLS_FAILED};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 use tokio_rustls::rustls;
@@ -73,9 +74,21 @@ pub async fn connect_pinned(
         connector.connect(server_name, tcp),
     )
     .await
-    .map_err(|_| "MCP upstream TLS handshake timed out after 10s".to_string())?
-    .map_err(|e| format!("MCP upstream TLS failed: {e}"))
+    .map_err(|_| format!("{OPEN_TLS_FAILED}: no handshake within 10 s"))?
+    .map_err(|e| {
+        let cause = e.to_string();
+        // The verifier's own words: the server chooses none of them.
+        let failed = if cause.contains(PIN_MISMATCH) {
+            OPEN_CERTIFICATE_CHANGED
+        } else {
+            OPEN_TLS_FAILED
+        };
+        format!("{failed}: {cause}")
+    })
 }
+
+/// What [`PinningServerCertVerifier`] says of another certificate.
+const PIN_MISMATCH: &str = "MCP upstream certificate mismatch - possible MITM";
 
 /// SHA256:<base64> of full SPKI DER.
 pub fn spki_sha256_fingerprint(cert: &pki_types::CertificateDer<'_>) -> Result<String, String> {
@@ -104,7 +117,7 @@ impl ServerCertVerifier for PinningServerCertVerifier {
             Ok(ServerCertVerified::assertion())
         } else {
             Err(rustls::Error::General(format!(
-                "MCP upstream certificate mismatch - possible MITM. \
+                "{PIN_MISMATCH}. \
                  Expected pinned SPKI {expected}, server presented {live}. \
                  An admin must re-fetch and pin the new certificate.",
                 expected = self.expected_fingerprint,
@@ -249,6 +262,53 @@ mod tests {
         let err = connect_pinned(TcpStream::connect(addr).await.unwrap(), "localhost", &wrong)
             .await
             .unwrap_err();
-        assert!(err.contains("mismatch"), "{err}");
+        assert!(
+            err.starts_with(
+                "MCP upstream certificate changed: unexpected error: MCP upstream certificate mismatch"
+            ),
+            "{err}"
+        );
+    }
+
+    /// A server that hangs up, or answers in clear, is no changed
+    /// certificate, whatever it writes.
+    #[tokio::test]
+    async fn attack_a_server_without_tls_is_not_said_to_have_changed() {
+        use tokio::io::AsyncWriteExt;
+        let pin = format!(
+            "SHA256:{}",
+            base64::engine::general_purpose::STANDARD.encode([9u8; 32])
+        );
+        for said in [
+            "",
+            "HTTP/1.1 400 MCP upstream certificate mismatch - possible MITM\r\n\r\n",
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                let (mut tcp, _) = listener.accept().await.unwrap();
+                tcp.write_all(said.as_bytes()).await.unwrap();
+            });
+            let err = connect_pinned(TcpStream::connect(addr).await.unwrap(), "localhost", &pin)
+                .await
+                .unwrap_err();
+            assert!(err.starts_with("MCP upstream TLS failed: "), "{err}");
+        }
+    }
+
+    /// A server that takes the connection and says nothing: the clock is
+    /// tokio's, paused.
+    #[tokio::test(start_paused = true)]
+    async fn a_silent_server_fails_the_handshake_after_ten_seconds() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tcp = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let pin = format!(
+            "SHA256:{}",
+            base64::engine::general_purpose::STANDARD.encode([9u8; 32])
+        );
+        let err = connect_pinned(tcp, "localhost", &pin).await.unwrap_err();
+        assert_eq!(err, "MCP upstream TLS failed: no handshake within 10 s");
     }
 }

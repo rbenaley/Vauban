@@ -48,8 +48,9 @@ use tokio::task::JoinHandle;
 use tracing::{error, info};
 
 use crate::db::DbPool;
-use crate::ipc::SupervisorClient;
+use crate::ipc::{AuditClient, SupervisorClient};
 use crate::services::broadcast::BroadcastService;
+use crate::services::recording_hydrator::mcp_place::place_recordings_of_ended_visits;
 use crate::services::recording_hydrator::{TASK_NAME, build_recording_hydrator};
 use crate::tasks::daily_cron::next_cron_instant;
 
@@ -78,9 +79,20 @@ pub fn run_bootstrap_hydration(
     storage_base: String,
     missing_meta_grace: Duration,
     broadcast: BroadcastService,
+    audit: Option<Arc<AuditClient>>,
 ) -> JoinHandle<()> {
     handle.spawn(async move {
         let started = std::time::Instant::now();
+        match place_recordings_of_ended_visits(&db_pool, &storage_base, None).await {
+            Ok(0) => {}
+            Ok(placed) => info!(
+                task = TASK_NAME,
+                placed, "recordings of ended MCP visits placed"
+            ),
+            Err(e) => {
+                error!(task = TASK_NAME, error = %e, "recordings of ended MCP visits not placed")
+            }
+        }
         let hydrator = build_recording_hydrator(
             db_pool,
             supervisor,
@@ -88,6 +100,7 @@ pub fn run_bootstrap_hydration(
             storage_base,
             missing_meta_grace,
             Some(broadcast),
+            audit,
         );
         let mut total_finalized = 0usize;
         let mut total_skipped_missing_meta = 0usize;
@@ -107,14 +120,12 @@ pub fn run_bootstrap_hydration(
                     total_marked_legacy_flat += report.marked_finalized_legacy_flat;
                     total_marked_corrupt += report.marked_finalized_corrupt;
                     total_errored += report.errored;
-                    // Bootstrap completion criterion: a tick that
-                    // makes no progress AND has no transient
-                    // missing-meta retries pending. The
-                    // `skipped_missing_meta` rows would loop forever
-                    // here if we required `scanned == 0`; they will
-                    // be rattrape'd by the daily cron once their
-                    // grace period expires.
-                    if report.scanned == 0 || report.scanned == report.skipped_missing_meta {
+                    // Bootstrap completion criterion: a tick that makes
+                    // no progress. Rows without their meta yet, and rows
+                    // whose seal the audit or the database refuses,
+                    // would be met again at once and for ever; the
+                    // daily cron takes them.
+                    if report.made_no_progress() {
                         break;
                     }
                 }
@@ -173,6 +184,7 @@ pub fn start_daily_reconciliation(
     cron_tz: Tz,
     cron_hour: u8,
     broadcast: BroadcastService,
+    audit: Option<Arc<AuditClient>>,
 ) {
     let now = Utc::now();
     let delay = next_cron_instant(now, cron_tz, cron_hour);
@@ -199,6 +211,7 @@ pub fn start_daily_reconciliation(
             storage_base.clone(),
             missing_meta_grace,
             broadcast.clone(),
+            audit.clone(),
         )
         .await;
         let pool = db_pool;
@@ -215,6 +228,7 @@ pub fn start_daily_reconciliation(
                 let sup = Arc::clone(&sup);
                 let base = base.clone();
                 let bcast = bcast.clone();
+                let audit = audit.clone();
                 let h = h_for_periodic.clone();
                 async move {
                     let _ = run_bootstrap_hydration(
@@ -225,6 +239,7 @@ pub fn start_daily_reconciliation(
                         base,
                         missing_meta_grace,
                         bcast,
+                        audit,
                     )
                     .await;
                 }

@@ -9,6 +9,8 @@ pub mod audit;
 pub mod auth;
 pub mod clients;
 pub mod correlated;
+pub mod mcp_hitl_queue;
+pub mod mcp_pipe_writer;
 pub mod proxy_db;
 pub mod proxy_iacs;
 pub mod proxy_mcp;
@@ -27,6 +29,7 @@ pub use access::{AccessIpcClient, IssuedSessionToken};
 pub use audit::{AuditClient, AuditEvent, CRITICAL_ACK_TIMEOUT_SECS};
 pub use auth::AuthIpcClient;
 pub use clients::*;
+pub use mcp_hitl_queue::{HitlOutcome, SentDecision};
 pub use proxy_db::ProxyDbClient;
 pub use proxy_iacs::{IacsTunnelOpenRequest, IacsTunnelOpened, ProxyIacsClient};
 pub use proxy_mcp::{

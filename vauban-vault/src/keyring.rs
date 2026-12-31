@@ -154,7 +154,7 @@ impl Keyring {
     }
 
     /// Look up a key by version number.
-    fn get_key(&self, version: u32) -> Result<&Key<Aes256Gcm>, KeyError> {
+    pub(crate) fn get_key(&self, version: u32) -> Result<&Key<Aes256Gcm>, KeyError> {
         self.keys
             .iter()
             .find(|(v, _)| *v == version)
@@ -166,7 +166,7 @@ impl Keyring {
     }
 
     /// Parse `"v{N}:{base64}"` into `(version, raw_bytes)`.
-    fn parse_versioned_ciphertext(ciphertext: &str) -> Result<(u32, Vec<u8>), KeyError> {
+    pub(crate) fn parse_versioned_ciphertext(ciphertext: &str) -> Result<(u32, Vec<u8>), KeyError> {
         // Must start with 'v'
         if !ciphertext.starts_with('v') {
             return Err(KeyError::InvalidFormat(

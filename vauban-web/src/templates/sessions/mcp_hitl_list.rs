@@ -10,6 +10,9 @@ pub struct McpHitlContractStep {
     pub operation: String,
     pub mode: String,
     pub intent: String,
+    /// What must have succeeded before this step: `after 1, 2`, or
+    /// `any order`.
+    pub order: String,
     /// Compact JSON of Contract args after sensitive-field redaction.
     pub arguments_redacted: String,
 }
@@ -37,6 +40,9 @@ pub struct McpHitlListItem {
     pub sealed_digest: String,
     pub story: Option<McpHitlStory>,
     pub contract_steps: Vec<McpHitlContractStep>,
+    /// The call's arguments, secrets masked (`shared::mcp_args_view`);
+    /// empty for a plan.
+    pub arguments_view: String,
 }
 
 #[derive(Template)]

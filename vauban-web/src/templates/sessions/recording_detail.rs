@@ -114,6 +114,9 @@ pub struct RecordingDetailViewModel {
     pub inspect_url: String,
     /// Sticky SSH/RDP audit drop latch.
     pub recording_lossy: bool,
+    /// The files of an MCP visit against their seal (`None`: another
+    /// protocol, or no seal yet).
+    pub mcp_check: Option<crate::services::mcp_evidence::Integrity>,
 }
 
 impl RecordingDetailViewModel {
@@ -295,6 +298,7 @@ mod tests {
             show_inspect_capture: false,
             inspect_url: String::new(),
             recording_lossy: false,
+            mcp_check: None,
         }
     }
 
@@ -314,6 +318,42 @@ mod tests {
             codec: None,
             finalized_at_utc: "2026-04-30 09:27:01 UTC".to_string(),
         }
+    }
+
+    /// Audit: an incomplete MCP recording was shown with every check. It
+    /// says so, and is not said to be sealed at the session's end. The
+    /// other protocols read as before.
+    #[test]
+    fn an_incomplete_mcp_recording_says_so() {
+        let page = |kind: &str, lossy: bool| {
+            let mut vm = make_recording(Some(make_ssh_integrity()));
+            vm.session_type = kind.to_string();
+            vm.recording_lossy = lossy;
+            RecordingDetailTemplate {
+                title: "Recording Details".to_string(),
+                user: None,
+                vauban: make_vauban_config(),
+                messages: Vec::new(),
+                language_code: "en".to_string(),
+                sidebar_content: None,
+                header_user: None,
+                perms: PermissionContext::default(),
+                recording: vm,
+            }
+            .render()
+            .expect("the page renders")
+        };
+        let (said, sealed) = (
+            "Incomplete recording: the visit",
+            "Recording sealed at session end",
+        );
+        let html = page("mcp", true);
+        assert!(html.contains(said) && !html.contains(sealed));
+        let html = page("mcp", false);
+        assert!(!html.contains(said) && html.contains(sealed));
+        let html = page("ssh", true);
+        assert!(html.contains("Incomplete capture: a local recording write"));
+        assert!(!html.contains(said) && html.contains(sealed));
     }
 
     #[test]

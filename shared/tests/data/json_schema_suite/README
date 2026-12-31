@@ -1,0 +1,8 @@
+Official JSON Schema test suite, tag Test-JSON-Schema-Acceptance-1.041
+(https://github.com/json-schema-org/JSON-Schema-Test-Suite), required
+tests of draft2020-12 and draft7 only (no optional/). MIT licence: LICENSE.
+The "specification" citation fields were removed (dotted section numbers have
+the shape of addresses, see check_no_environment_data.sh);
+cases, data and expected answers are unchanged.
+Read by shared/tests/json_schema_suite_test.rs; refused.txt lists the
+cases Vauban refuses on purpose.

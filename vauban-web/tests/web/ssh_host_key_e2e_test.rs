@@ -26,13 +26,13 @@
 //!    (and not the green one).
 //!
 //! 4. **`connect_ssh` must refuse when no key is pinned** -- the
-//!    pre-flight Lot 3 gate. Pre-#34 the proxy logged "INSECURE -
+//!    pre-flight gate. Pre-#34 the proxy logged "INSECURE -
 //!    accepting server key" and opened the session against whatever
 //!    key the server presented. Test D asserts the user gets a clear
 //!    refusal message and no `proxy_sessions` row is created.
 //!
 //! 5. **`connect_ssh` must refuse when mismatch flag is set** -- the
-//!    other half of the Lot 3 pre-flight gate. Test E asserts the
+//!    other half of the pre-flight gate. Test E asserts the
 //!    user gets the explicit MITM-warning refusal and no row is
 //!    created.
 
@@ -264,7 +264,7 @@ async fn case_c_verify_returns_no_key_when_no_key_stored() {
 ///
 /// Pre-issue #34, `connect_ssh` passed `expected_host_key = None` to
 /// the proxy when the asset had no pinned key, opening a TOFU window
-/// indefinitely. The Lot 3 pre-flight gate now refuses categorically.
+/// indefinitely. The pre-flight gate now refuses categorically.
 /// We assert the refusal is HTMX-friendly (200 + error in body) AND
 /// that no `proxy_sessions` row is created.
 #[tokio::test]

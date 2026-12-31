@@ -1,7 +1,7 @@
 <div class="bg-white dark:bg-gray-800 shadow rounded-lg p-6 space-y-6">
     <div>
         <label for="name" class="block text-sm font-medium text-gray-700 dark:text-gray-300">Name *</label>
-        <input type="text" name="name" id="name" required value="{{ form.name }}"
+        <input type="text" name="name" id="name" required maxlength="100" value="{{ form.name }}"
                class="mt-1 block w-full rounded-md border-gray-300 shadow-sm focus:border-vauban-500 focus:ring-vauban-500 dark:bg-gray-700 dark:border-gray-600 dark:text-white sm:text-sm">
     </div>
     <div>
@@ -58,6 +58,7 @@
         <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">
             After a first CheckStep deny: the visit is always cut and recorded. This setting only chooses the IAM consequence.
             Default is suspend group (same as today). Cut visit only is weaker and must be chosen explicitly.
+            Revoke opener key only cuts a visit opened from the Connect page: it has no key.
         </p>
     </div>
     {% include "mcp/access_matrix.html" %}
@@ -73,9 +74,26 @@
                    class="mt-1 block w-full rounded-md border-gray-300 shadow-sm focus:border-vauban-500 focus:ring-vauban-500 dark:bg-gray-700 dark:border-gray-600 dark:text-white sm:text-sm">
         </div>
     </div>
-    <label class="flex items-center">
-        <input type="checkbox" name="is_active" value="true" {% if form.is_active %}checked{% endif %}
-               class="rounded border-gray-300 text-vauban-600 focus:ring-vauban-500 dark:border-gray-600 dark:bg-gray-700">
-        <span class="ml-2 text-sm text-gray-700 dark:text-gray-300">Active</span>
-    </label>
+    <fieldset>
+        <legend class="text-sm font-medium text-gray-700 dark:text-gray-300">Security Requirements</legend>
+        <div class="mt-2 space-y-3">
+            <div>
+                <label class="flex items-center">
+                    <input type="checkbox" name="require_approval" value="true" {% if form.require_approval %}checked{% endif %}
+                           aria-describedby="require_approval_help"
+                           class="rounded border-gray-300 text-vauban-600 focus:ring-vauban-500 dark:border-gray-600 dark:bg-gray-700">
+                    <span class="ml-2 text-sm text-gray-700 dark:text-gray-300">Require approval before connection</span>
+                </label>
+                <p id="require_approval_help" class="mt-1 text-xs text-gray-500 dark:text-gray-400">
+                    A visit opens only once another person has approved the user's access request. An agent that runs unattended waits until then.
+                    {% if !form.other_protocols.is_empty() %}<strong>This rule also grants {{ form.other_protocols }}: the box applies to those connections too.</strong>{% endif %}
+                </p>
+            </div>
+            <label class="flex items-center">
+                <input type="checkbox" name="is_active" value="true" {% if form.is_active %}checked{% endif %}
+                       class="rounded border-gray-300 text-vauban-600 focus:ring-vauban-500 dark:border-gray-600 dark:bg-gray-700">
+                <span class="ml-2 text-sm text-gray-700 dark:text-gray-300">Rule is active</span>
+            </label>
+        </div>
+    </fieldset>
 </div>

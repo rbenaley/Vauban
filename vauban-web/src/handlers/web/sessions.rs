@@ -1,6 +1,7 @@
 /// Session and approval page handlers.
 use super::*;
 use crate::models::session::{SessionStatus, SessionType};
+use crate::services::mcp_evidence;
 
 /// Statuses that belong to the approval lifecycle. Session-state
 /// statuses (connecting, active, terminated, disconnected) are
@@ -338,6 +339,13 @@ pub async fn session_detail(
             i64,
             i32,
             chrono::DateTime<chrono::Utc>,
+            (
+                i32,
+                Option<String>,
+                Option<i32>,
+                Option<String>,
+                Option<String>,
+            ),
         ),
         diesel::result::Error,
     > = {
@@ -376,6 +384,13 @@ pub async fn session_detail(
             proxy_sessions::bytes_received,
             proxy_sessions::commands_count,
             proxy_sessions::created_at,
+            (
+                proxy_sessions::user_id,
+                proxy_sessions::termination_reason,
+                proxy_sessions::decision_by_id,
+                proxy_sessions::decision_actor,
+                proxy_sessions::decision_id,
+            ),
         ))
         .first(&mut conn)
         .await
@@ -419,10 +434,13 @@ pub async fn session_detail(
         s_bytes_received,
         s_commands_count,
         s_created_at,
+        (s_user_id, s_ended_why, s_ended_by, s_ended_actor, s_decision_id),
     ) = session_row;
 
     let user_uuid_str = s_user_uuid.to_string();
     let _ = user_is_admin;
+    // What follows takes connections of its own.
+    drop(conn);
 
     // SECURITY (anti-IDOR + access-rule recheck): delegate the
     // decision to the single session_access seam. The previous
@@ -481,6 +499,21 @@ pub async fn session_detail(
         _ => None,
     };
 
+    let mcp_end = crate::templates::sessions::session_detail::McpEnd::of(
+        &s_session_type,
+        &s_status,
+        (
+            s_ended_why.as_deref(),
+            s_ended_actor.as_deref(),
+            s_decision_id,
+        ),
+        crate::services::access_decision::ended_by_its_user(
+            s_ended_why.as_deref(),
+            s_ended_by,
+            s_user_id,
+        ),
+    );
+
     let session = SessionDetail {
         id: s_id,
         uuid: s_uuid.to_string(),
@@ -513,6 +546,7 @@ pub async fn session_detail(
         created_at_raw: s_created_at,
         connected_at_raw: s_connected_at,
         disconnected_at_raw: s_disconnected_at,
+        mcp_end,
     };
 
     let base = BaseTemplate::new(format!("Session #{}", s_id), user.clone(), browser_tz.0)
@@ -798,6 +832,7 @@ pub async fn recording_play(
         i64,
         i64,
         i32,
+        bool,
     ) = match proxy_sessions::table
         .inner_join(schema_assets::table)
         .inner_join(users::table.on(users::id.eq(proxy_sessions::user_id)))
@@ -816,6 +851,7 @@ pub async fn recording_play(
             proxy_sessions::bytes_sent,
             proxy_sessions::bytes_received,
             proxy_sessions::commands_count,
+            proxy_sessions::recording_lossy,
         ))
         .first(&mut conn)
         .await
@@ -845,6 +881,7 @@ pub async fn recording_play(
         r_bytes_sent,
         r_bytes_received,
         r_commands_count,
+        recording_lossy,
     ) = recording_row;
 
     // An SFTP session has no player: its recording is a journal.
@@ -889,6 +926,7 @@ pub async fn recording_play(
         bytes_sent: r_bytes_sent,
         bytes_received: r_bytes_received,
         commands_count: r_commands_count,
+        recording_lossy,
     };
 
     let base = BaseTemplate::new(
@@ -1542,9 +1580,11 @@ pub async fn submit_access_request(
     // consult the same `vauban-access` policy.
     // SQL listener switch: while `[ssh.database]` is off no SQL access
     // can be requested either. Same sentence as a missing rule, so the
-    // answer does not say whether one exists.
-    if SessionType::try_parse(&form.session_type).is_some_and(SessionType::is_sql)
-        && !state.config.ssh.database.enabled
+    // answer does not say whether one exists. The same for MCP and
+    // `[mcp].enabled`: an approval would open nothing.
+    let requested = SessionType::try_parse(&form.session_type);
+    if requested.is_some_and(SessionType::is_sql) && !state.config.ssh.database.enabled
+        || requested == Some(SessionType::Mcp) && !state.config.mcp.enabled
     {
         return htmx_or_redirect(
             is_htmx,
@@ -1981,15 +2021,25 @@ pub async fn revoke_access_request(
     // session of the (requester, asset) couple. Best-effort per
     // session -- layer 3 (WS probe) and the IACS watchdog backstop
     // any failure here.
-    if let ApprovalOutcome::Recorded { session_uuid, .. } = &outcome {
-        cascade_terminate_grant_sessions(&state, *session_uuid).await;
+    // MCP visits have neither probe: they are cut with the decision itself.
+    let mut said = "Access grant revoked; live sessions terminated";
+    if let ApprovalOutcome::Recorded {
+        session_uuid,
+        mcp_done,
+        ..
+    } = &outcome
+    {
+        let decided_by =
+            crate::services::session_termination::decided_by(&state, &auth_user.uuid).await;
+        cascade_terminate_grant_sessions(&state, *session_uuid, decided_by).await;
+        if !mcp_done {
+            said = "Access grant revoked. The database did not answer: open MCP visits \
+                    end as soon as it does.";
+        }
     }
 
     Ok(approval_outcome_to_response(
-        flash,
-        &uuid_str,
-        outcome,
-        "Access grant revoked; live sessions terminated",
+        flash, &uuid_str, outcome, said,
     ))
 }
 
@@ -2059,22 +2109,34 @@ pub async fn update_access_duration(
     .await?;
 
     // Clamp live sessions to the new horizon (reduction only).
-    if let ApprovalOutcome::Recorded { session_uuid, .. } = &outcome {
+    let mut said = "Access grant duration updated";
+    if let ApprovalOutcome::Recorded {
+        session_uuid,
+        mcp_done,
+        ..
+    } = &outcome
+    {
         clamp_grant_live_sessions(&state, *session_uuid).await;
+        if !mcp_done {
+            said = "Access grant duration updated. The database did not answer: open MCP \
+                    visits follow as soon as it does.";
+        }
     }
 
     Ok(approval_outcome_to_response(
-        flash,
-        &uuid_str,
-        outcome,
-        "Access grant duration updated",
+        flash, &uuid_str, outcome, said,
     ))
 }
 
 /// Terminate every open (live or suspended) proxy session of the (requester, asset) couple
-/// of a just-revoked grant. Best-effort: each failure is logged; the
-/// WS revalidation probe and the IACS watchdog backstop leftovers.
-async fn cascade_terminate_grant_sessions(state: &AppState, grant_uuid: ::uuid::Uuid) {
+/// of a just-revoked grant, MCP visits excepted
+/// (`rule_revoke::revoke_visits_of_grant`). Best-effort: each failure is
+/// logged; the WS revalidation probe and the IACS watchdog backstop leftovers.
+async fn cascade_terminate_grant_sessions(
+    state: &AppState,
+    grant_uuid: ::uuid::Uuid,
+    decided_by: Option<i32>,
+) {
     use crate::models::session::ProxySession;
 
     let mut conn = match state.db_pool.get().await {
@@ -2102,6 +2164,7 @@ async fn cascade_terminate_grant_sessions(state: &AppState, grant_uuid: ::uuid::
     let live_sessions: Vec<ProxySession> = proxy_sessions::table
         .filter(proxy_sessions::user_id.eq(grant_user_id))
         .filter(proxy_sessions::asset_id.eq(grant_asset_id))
+        .filter(proxy_sessions::session_type.ne(SessionType::Mcp.as_str()))
         .filter(proxy_sessions::status.eq_any(SessionStatus::OPEN_AS_STR))
         .load(&mut conn)
         .await
@@ -2113,6 +2176,7 @@ async fn cascade_terminate_grant_sessions(state: &AppState, grant_uuid: ::uuid::
             state,
             session,
             "access_revoked",
+            decided_by,
         )
         .await
         {
@@ -2139,7 +2203,8 @@ async fn cascade_terminate_grant_sessions(state: &AppState, grant_uuid: ::uuid::
 /// (requester, asset) couple to the grant's new horizon. NULL
 /// `expires_at` counts as "unbounded" and is clamped too; later
 /// horizons are reduced; earlier ones are left as-is (a duration
-/// update NEVER extends an in-flight session).
+/// update NEVER extends an in-flight session). MCP visits have their own
+/// (`rule_revoke::shorten_visits_of_grant`).
 async fn clamp_grant_live_sessions(state: &AppState, grant_uuid: ::uuid::Uuid) {
     let mut conn = match state.db_pool.get().await {
         Ok(c) => c,
@@ -2172,6 +2237,7 @@ async fn clamp_grant_live_sessions(state: &AppState, grant_uuid: ::uuid::Uuid) {
         proxy_sessions::table
             .filter(proxy_sessions::user_id.eq(grant_user_id))
             .filter(proxy_sessions::asset_id.eq(grant_asset_id))
+            .filter(proxy_sessions::session_type.ne(SessionType::Mcp.as_str()))
             .filter(proxy_sessions::status.eq_any(SessionStatus::OPEN_AS_STR))
             .filter(
                 proxy_sessions::expires_at
@@ -2211,6 +2277,8 @@ enum ApprovalOutcome {
         requester_id: Option<i32>,
         session_uuid: ::uuid::Uuid,
         decision: shared::messages::ApprovalDecisionKind,
+        /// Every open MCP visit of the grant has followed.
+        mcp_done: bool,
     },
     Denied(shared::messages::ApprovalDenyReason),
 }
@@ -2263,9 +2331,41 @@ async fn dispatch_approval_decision(
             user_agent,
             Some(request_id.0.clone()),
         )
-        .await?;
+        .await;
 
-    match outcome {
+    // Before the audit and the mail, which may be slow. Whatever access
+    // answered: a revocation whose answer was lost is made all the same, and
+    // cannot be asked twice.
+    // Access says "not found" of a database that failed it, too.
+    let lost = matches!(
+        outcome,
+        Err(_) | Ok(Err(shared::messages::ApprovalDenyReason::SessionNotFound))
+    );
+    let author = || crate::services::session_termination::decided_by(state, &auth_user.uuid);
+    let mcp_done = match decision {
+        shared::messages::ApprovalDecisionKind::Revoke => {
+            let decided_by = author().await;
+            if lost {
+                crate::services::rule_revoke::until_grant_says(state, session_uuid, None).await;
+            }
+            crate::services::rule_revoke::revoke_visits_of_grant(state, session_uuid, decided_by)
+                .await
+        }
+        shared::messages::ApprovalDecisionKind::UpdateDuration
+            if lost || matches!(outcome, Ok(Ok(_))) =>
+        {
+            let decided_by = author().await;
+            if lost {
+                let secs = duration_override_seconds;
+                crate::services::rule_revoke::until_grant_says(state, session_uuid, secs).await;
+            }
+            crate::services::rule_revoke::shorten_visits_of_grant(state, session_uuid, decided_by)
+                .await
+        }
+        _ => true,
+    };
+
+    match outcome? {
         Ok(audit_log_id) => {
             // Resolve the requester for the WS notification (best-effort,
             // does not block the response).
@@ -2302,12 +2402,13 @@ async fn dispatch_approval_decision(
                     .broadcast
                     .send(
                         &crate::services::broadcast::WsChannel::Notifications,
-                        crate::services::broadcast::WsMessage::new(
+                        crate::services::broadcast::WsMessage::signal(
                             "jit-notification",
-                            format!(
-                                r#"{{"type":"{}","session_uuid":"{}","user_uuid":"{}"}}"#,
-                                kind_str, session_uuid, req_uuid
-                            ),
+                            &serde_json::json!({
+                                "type": kind_str,
+                                "session_uuid": session_uuid.to_string(),
+                                "user_uuid": req_uuid.to_string(),
+                            }),
                         ),
                     )
                     .await;
@@ -2391,6 +2492,7 @@ async fn dispatch_approval_decision(
                 requester_id,
                 session_uuid,
                 decision,
+                mcp_done,
             })
         }
         Err(reason) => {
@@ -2447,15 +2549,12 @@ pub(crate) async fn announce_access_request(state: &AppState, notice: &AccessReq
         .broadcast
         .send(
             &crate::services::broadcast::WsChannel::Notifications,
-            crate::services::broadcast::WsMessage::new(
+            crate::services::broadcast::WsMessage::signal(
                 "jit-notification",
-                serde_json::json!({
+                &serde_json::json!({
                     "type": "access_request",
-                    "user": notice.requester_username,
-                    "asset": notice.asset_name,
                     "uuid": notice.session_uuid.to_string(),
-                })
-                .to_string(),
+                }),
             ),
         )
         .await;
@@ -2849,12 +2948,13 @@ pub async fn cancel_access_request(
         .broadcast
         .send(
             &crate::services::broadcast::WsChannel::Notifications,
-            crate::services::broadcast::WsMessage::new(
+            crate::services::broadcast::WsMessage::signal(
                 "jit-notification",
-                format!(
-                    r#"{{"type":"request_cancelled","session_uuid":"{}","user_uuid":"{}"}}"#,
-                    session_uuid, auth_user.uuid
-                ),
+                &serde_json::json!({
+                    "type": "request_cancelled",
+                    "session_uuid": session_uuid.to_string(),
+                    "user_uuid": auth_user.uuid.to_string(),
+                }),
             ),
         )
         .await;
@@ -2966,6 +3066,7 @@ pub async fn my_requests(
         Option<String>,
         i32,
         uuid::Uuid,
+        (Option<String>, Option<i32>),
     )> = {
         let mut rows_query = proxy_sessions::table
             .inner_join(schema_assets::table)
@@ -3001,6 +3102,10 @@ pub async fn my_requests(
                 proxy_sessions::decision_id,
                 schema_assets::id,
                 schema_assets::uuid,
+                (
+                    proxy_sessions::termination_reason,
+                    proxy_sessions::decision_by_id,
+                ),
             ))
             .order(proxy_sessions::created_at.desc())
             .limit(window.limit_i64())
@@ -3072,7 +3177,16 @@ pub async fn my_requests(
                 decision_id,
                 asset_id,
                 asset_uuid,
+                (ended_why, ended_by),
             )| {
+                // Nothing to contest in a visit its own user ended.
+                let decision_id = decision_id.filter(|_| {
+                    !crate::services::access_decision::ended_by_its_user(
+                        ended_why.as_deref(),
+                        ended_by,
+                        user_id,
+                    )
+                });
                 let contestation = decision_id.as_ref().and_then(|did| contested.get(did)).map(
                     |(uuid, status)| crate::templates::sessions::my_requests::MyContestation {
                         uuid: uuid.to_string(),
@@ -3148,6 +3262,7 @@ pub async fn my_requests(
         iacs_visible,
         require_justification: state.config.security.require_justification,
         iacs_connect_allowed: perms.assets_connect_iacs,
+        mcp_connect_allowed: perms.assets_connect_mcp,
         user_has_active_ews,
         iacs_request_allowed,
         ews_items,
@@ -3604,6 +3719,7 @@ pub async fn recording_detail(
         String,
         String,
         String,
+        Option<String>,
     ) = match proxy_sessions::table
         .inner_join(schema_assets::table)
         .inner_join(users::table.on(users::id.eq(proxy_sessions::user_id)))
@@ -3639,6 +3755,7 @@ pub async fn recording_detail(
             users::username,
             schema_assets::name,
             schema_assets::hostname,
+            proxy_sessions::recording_path,
         ))
         .first(&mut conn)
         .await
@@ -3678,6 +3795,7 @@ pub async fn recording_detail(
         requester_username,
         asset_name,
         asset_hostname,
+        s_recording_path,
     ) = row;
 
     // Resolve approver / rejecter usernames if present.
@@ -3713,6 +3831,9 @@ pub async fn recording_detail(
     };
 
     let (status_label, status_pill_class) = status_pill(&s_status);
+
+    // What follows takes connections of its own.
+    drop(conn);
 
     let duration_human = match (s_connected_at, s_disconnected_at) {
         (Some(start), Some(end)) => {
@@ -3799,6 +3920,17 @@ pub async fn recording_detail(
         (None, false)
     };
 
+    // The files of an MCP visit are compared with their seal each time.
+    let mcp_check = match (s_type, &s_recording_path) {
+        (SessionType::Mcp, Some(path)) if integrity.is_some() || corrupt_integrity => {
+            let base = &state.config.recording.storage_path;
+            let dir = path.strip_prefix(base).unwrap_or(path);
+            let dir = dir.trim_start_matches('/');
+            Some(mcp_evidence::check(&state, s_uuid, dir).await)
+        }
+        _ => None,
+    };
+
     // Inspect Capture is only reachable when the hydrator has
     // finalized the bundle AND at least one direct-tcpip channel was
     // captured (`recording_segment_count` = channels.len()). A
@@ -3855,6 +3987,7 @@ pub async fn recording_detail(
             String::new()
         },
         recording_lossy: s_recording_lossy,
+        mcp_check,
     };
 
     let base = BaseTemplate::new(
@@ -3986,29 +4119,23 @@ pub async fn download_recording(
         SessionType::Rdp => stream_rdp_zip(&state, &session_uuid_db, base_dir).await,
         SessionType::IacsTunnel => stream_iacs_pcap_zip(&state, &session_uuid_db, base_dir).await,
         SessionType::Mcp => {
-            let relative = format!("{}session.mcp.jsonl", base_dir);
-            let result = supervisor
-                .request_recording_file(&session_uuid_db.to_string(), &relative)
-                .await
-                .map_err(|e| {
-                    AppError::Internal(anyhow::anyhow!("Supervisor request failed: {}", e))
-                })?;
-            if !result.success {
-                return Err(AppError::NotFound("Recording file missing".to_string()));
-            }
-            let std_file = result.file.ok_or_else(|| {
-                AppError::Internal(anyhow::anyhow!("Supervisor returned success but no FD"))
-            })?;
-            let tokio_file = tokio::fs::File::from_std(std_file);
-            let stream = ReaderStream::with_capacity(tokio_file, 64 * 1024);
+            drop(conn);
+            let body = mcp_evidence::body(
+                &state,
+                session_uuid_db,
+                base_dir,
+                mcp_evidence::Part::Journal,
+            )
+            .await?;
             let filename = format!("{}.mcp.jsonl", session_uuid_db);
             axum::http::Response::builder()
                 .header(header::CONTENT_TYPE, "application/x-ndjson")
+                .header(header::CACHE_CONTROL, "no-store")
                 .header(
                     header::CONTENT_DISPOSITION,
                     format!("attachment; filename=\"{}\"", filename),
                 )
-                .body(Body::from_stream(stream))
+                .body(body)
                 .map_err(|e| AppError::Internal(anyhow::anyhow!("Response build error: {}", e)))
         }
         SessionType::Sftp => {
@@ -5194,6 +5321,17 @@ pub async fn serve_ssh_recording(
         .strip_prefix(storage_base)
         .unwrap_or(recording_path)
         .trim_start_matches('/');
+    if session.session_type == SessionType::Mcp {
+        drop(conn);
+        let body =
+            mcp_evidence::body(&state, session.uuid, base_dir, mcp_evidence::Part::Replay).await?;
+        // Checked at each reading, so never kept by the browser.
+        return axum::http::Response::builder()
+            .header(header::CONTENT_TYPE, "application/x-asciicast")
+            .header(header::CACHE_CONTROL, "no-store")
+            .body(body)
+            .map_err(|e| AppError::Internal(anyhow::anyhow!("Response build error: {}", e)));
+    }
     let cast_relative = format!("{}session.cast", base_dir);
 
     let supervisor = state

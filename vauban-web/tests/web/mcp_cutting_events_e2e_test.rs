@@ -132,6 +132,44 @@ impl Bench {
             r.status_code()
         );
     }
+
+    /// Save the edit form with its "Forward identity" answer (`on` / `off`).
+    async fn set_forward_identity(&self, app: &TestApp, asset: &Asset, answer: &str) {
+        let csrf = app.generate_csrf_token();
+        let port = asset.port.to_string();
+        let r = self
+            .server
+            .post(&format!("/assets/manage/{}/edit", asset.uuid))
+            .add_header(COOKIE, self.cookie(&csrf))
+            .form(&[
+                ("csrf_token", csrf.as_str()),
+                ("name", asset.name.as_str()),
+                ("hostname", asset.hostname.as_str()),
+                ("port", port.as_str()),
+                ("status", "online"),
+                ("mcp_forward_identity", answer),
+            ])
+            .await;
+        assert!(
+            matches!(r.status_code().as_u16(), 302 | 303),
+            "edit refused: {}",
+            r.status_code()
+        );
+    }
+}
+
+/// The stored "Forward identity" setting of an asset, if any.
+async fn forward_identity_of(app: &TestApp, asset: &Asset) -> Option<bool> {
+    let mut conn = app.get_conn().await;
+    let config: serde_json::Value = assets::table
+        .filter(assets::uuid.eq(asset.uuid))
+        .select(assets::connection_config)
+        .first(&mut conn)
+        .await
+        .unwrap();
+    config
+        .get("forward_identity_headers")
+        .and_then(|v| v.as_bool())
 }
 
 /// Everything a fake proxy received, after a short wait for the IPC write.
@@ -261,24 +299,37 @@ async fn gwt_deleting_an_asset_closes_its_ssh_sessions_and_iacs_tunnels() {
     let ssh_asset = asset_of(app, owner, AssetType::Ssh, 22).await;
     let ssh_live = session(app, owner, &ssh_asset, "ssh", "active").await;
     let ssh_dialing = session(app, owner, &ssh_asset, "ssh", "connecting").await;
+    let sftp_live = session(app, owner, &ssh_asset, "sftp", "active").await;
 
     assert!(matches!(
         b.delete_asset(app, &ssh_asset).await,
         200 | 302 | 303
     ));
-    let mut closed: Vec<String> = received(&b.ssh)
-        .await
-        .into_iter()
+    let to_ssh = received(&b.ssh).await;
+    let mut closed: Vec<String> = to_ssh
+        .iter()
         .filter_map(|m| match m {
-            Message::SshSessionClose { session_id } => Some(session_id),
+            Message::SshSessionClose { session_id } => Some(session_id.clone()),
             _ => None,
         })
         .collect();
     closed.sort();
     let mut expected = vec![ssh_live.to_string(), ssh_dialing.to_string()];
     expected.sort();
-    assert_eq!(closed, expected, "proxy-ssh closes every open session");
-    for sid in [ssh_live, ssh_dialing] {
+    assert_eq!(closed, expected, "proxy-ssh closes every open terminal");
+    let sftp_closed: Vec<&String> = to_ssh
+        .iter()
+        .filter_map(|m| match m {
+            Message::SftpSessionClose { session_id } => Some(session_id),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        sftp_closed,
+        vec![&sftp_live.to_string()],
+        "the SFTP connection on the asset is closed in proxy-ssh, not as a terminal"
+    );
+    for sid in [ssh_live, ssh_dialing, sftp_live] {
         assert_eq!(load(app, sid).await.status, "terminated");
     }
 
@@ -364,13 +415,17 @@ async fn gwt_lost_terminate_is_resent_by_the_recheck() {
     let ssh_asset = asset_of(app, owner, AssetType::Ssh, 22).await;
     let rdp_asset = asset_of(app, owner, AssetType::Rdp, 3389).await;
     let ssh = session(app, owner, &ssh_asset, "ssh", "active").await;
+    let sftp = session(app, owner, &ssh_asset, "sftp", "active").await;
     let rdp = session(app, owner, &rdp_asset, "rdp", "active").await;
+    // A SQL connection rides the SSH asset's tunnel; this bench has no
+    // SQL proxy, so its close is tried and not counted as resent.
+    let sql = session(app, owner, &ssh_asset, "postgres", "active").await;
     lost.delete_asset(app, &ssh_asset).await;
     lost.delete_asset(app, &rdp_asset).await;
 
     let b = Bench::new(app).await;
     let (_, _, resent) = recheck_tick(&b.state, &mut FailureTracker::default()).await;
-    assert!(resent >= 3, "the recheck resends every lost close");
+    assert!(resent >= 4, "the recheck resends every lost close");
     let cut = mcp_terminates(&received(&b.mcp).await);
     assert!(
         cut.contains(&(live.to_string(), REASON_ASSET_DELETED.to_string())),
@@ -380,9 +435,14 @@ async fn gwt_lost_terminate_is_resent_by_the_recheck() {
         !cut.iter().any(|(sid, _)| *sid == stale.to_string()),
         "a visit that could no longer be alive is not resent"
     );
-    let ssh_closed = received(&b.ssh).await.into_iter().any(
-        |m| matches!(m, Message::SshSessionClose { session_id } if session_id == ssh.to_string()),
+    let to_ssh = received(&b.ssh).await;
+    let ssh_closed = to_ssh.iter().any(
+        |m| matches!(m, Message::SshSessionClose { session_id } if *session_id == ssh.to_string()),
     );
+    let sftp_closed = to_ssh.iter().any(
+        |m| matches!(m, Message::SftpSessionClose { session_id } if *session_id == sftp.to_string()),
+    );
+    assert!(sftp_closed, "a lost SFTP close is resent as an SFTP close");
     let rdp_closed = received(&b.rdp).await.into_iter().any(
         |m| matches!(m, Message::RdpSessionClose { session_id } if session_id == rdp.to_string()),
     );
@@ -390,6 +450,7 @@ async fn gwt_lost_terminate_is_resent_by_the_recheck() {
         ssh_closed && rdp_closed,
         "SSH and RDP closes are resent too"
     );
+    assert_eq!(load(app, sql).await.status, "terminated");
 }
 
 #[tokio::test]
@@ -428,6 +489,47 @@ async fn gwt_lost_access_recheck_terminate_is_resent() {
     );
 }
 
+/// The terminate of a visit ended by a tool disapproval is lost: the
+/// recheck resends it with the closing sentence, which the proxy turns
+/// into `-32004` with `data.reason` `tool_disapproved`.
+#[tokio::test]
+#[serial]
+async fn gwt_lost_tool_disapproval_terminate_is_resent() {
+    let app = TestApp::spawn().await;
+    let lost = Bench::without_mcp_proxy(app).await;
+    let asset = asset_of(app, lost.admin.user.id, AssetType::Mcp, 19002).await;
+    let visit = session(app, lost.admin.user.id, &asset, "mcp", "active").await;
+    let held = load(app, visit).await;
+
+    let ended = vauban_web::services::rule_revoke::revoke_sessions_for_tool_disapproval(
+        &lost.state,
+        &[held],
+        "purge",
+        &asset.name,
+        None,
+    )
+    .await;
+    assert_eq!(ended.len(), 1);
+    let sentence = shared::access_rule_revoke::tool_disapproved_sentence("purge", &asset.name);
+    let row = load(app, visit).await;
+    assert_eq!(row.status, "terminated");
+    assert_eq!(row.termination_reason.as_deref(), Some(sentence.as_str()));
+
+    let b = Bench::new(app).await;
+    let (_, _, resent) = recheck_tick(&b.state, &mut FailureTracker::default()).await;
+    assert!(resent >= 1);
+    let cut = mcp_terminates(&received(&b.mcp).await);
+    assert!(
+        cut.contains(&(visit.to_string(), sentence.clone())),
+        "the lost close reaches proxy-mcp with its sentence: {cut:?}"
+    );
+    assert_eq!(
+        shared::access_rule_revoke::reason_code(&sentence),
+        Some("tool_disapproved"),
+        "the proxy reads the cause back from the sentence"
+    );
+}
+
 #[tokio::test]
 #[serial]
 async fn gwt_an_unreachable_database_is_logged_not_fatal() {
@@ -443,7 +545,7 @@ async fn gwt_an_unreachable_database_is_logged_not_fatal() {
     .build()
     .unwrap();
     assert_eq!(resend_lost_terminates(&state).await, 0);
-    end_visits_on_reconfigured_asset(&state, 1).await;
+    end_visits_on_reconfigured_asset(&state, 1, None).await;
 }
 
 /// Each grant change, web and API, recomputes the live visit at once:
@@ -493,7 +595,8 @@ async fn gwt_every_grant_change_reaches_live_visits_without_waiting() {
         )
     };
 
-    // Web: a new rule for the same groups, then editing the agent's rule.
+    // Web: a new rule on the same assets, then editing it. (This form
+    // refuses a rule that grants MCP: `mcp_rule_approval_e2e_test.rs`.)
     let g = granted_visit(app, owner).await;
     let _ = received(&b.mcp).await;
     let (users_group, ag_id) = {
@@ -521,23 +624,23 @@ async fn gwt_every_grant_change_reaches_live_visits_without_waiting() {
 
     let g = granted_visit(app, owner).await;
     let _ = received(&b.mcp).await;
-    let (rule_ug, rule_ag): (i32, i32) = {
+    let new_rule: Uuid = {
         use vauban_web::schema::access_rules;
         let mut conn = app.get_conn().await;
         access_rules::table
-            .filter(access_rules::uuid.eq(g.rule))
-            .select((access_rules::user_group_id, access_rules::asset_group_id))
+            .filter(access_rules::user_group_id.eq(users_group))
+            .select(access_rules::uuid)
             .first(&mut conn)
             .await
             .unwrap()
     };
     let csrf = app.generate_csrf_token();
     b.server
-        .post(&format!("/assets/access/{}/edit", g.rule))
+        .post(&format!("/assets/access/{new_rule}/edit"))
         .add_header(COOKIE, b.cookie(&csrf))
         .form(&serde_json::json!({
             "csrf_token": csrf, "name": unique_name("cut-edited"),
-            "user_group_id": rule_ug, "asset_group_id": rule_ag,
+            "user_group_id": users_group, "asset_group_id": ag_id,
             "allowed_ssh": "true", "is_active": "true",
         }))
         .await;
@@ -729,6 +832,52 @@ async fn gwt_changing_the_pin_ends_visits_but_renaming_does_not() {
     );
 }
 
+/// A visit froze at open whether its upstream is told who calls. Turning
+/// that on or off ends the open visits; saving it unchanged, or a form
+/// that does not carry it, does not.
+#[tokio::test]
+#[serial]
+async fn gwt_changing_identity_forwarding_ends_visits() {
+    let app = TestApp::spawn().await;
+    let b = Bench::new(app).await;
+    let owner = b.admin.user.id;
+    let asset = asset_of(app, owner, AssetType::Mcp, 19004).await;
+    let first = session(app, owner, &asset, "mcp", "active").await;
+
+    b.set_forward_identity(app, &asset, "off").await;
+    assert!(
+        mcp_terminates(&received(&b.mcp).await).is_empty(),
+        "off was already the setting: visits keep running"
+    );
+    assert_eq!(forward_identity_of(app, &asset).await, Some(false));
+
+    b.set_forward_identity(app, &asset, "on").await;
+    assert_eq!(
+        mcp_terminates(&received(&b.mcp).await),
+        vec![(first.to_string(), REASON_ASSET_RECONFIGURED.to_string())],
+        "visits opened without identity must not outlive the setting"
+    );
+    assert_eq!(forward_identity_of(app, &asset).await, Some(true));
+    assert_eq!(load(app, first).await.status, "terminated");
+
+    let second = session(app, owner, &asset, "mcp", "active").await;
+    b.edit_mcp_asset(app, &asset, &unique_name("renamed"), PIN)
+        .await;
+    assert!(
+        mcp_terminates(&received(&b.mcp).await).is_empty(),
+        "a form without the setting keeps it"
+    );
+    assert_eq!(forward_identity_of(app, &asset).await, Some(true));
+
+    b.set_forward_identity(app, &asset, "off").await;
+    assert_eq!(
+        mcp_terminates(&received(&b.mcp).await),
+        vec![(second.to_string(), REASON_ASSET_RECONFIGURED.to_string())],
+        "turning it off stops naming the caller on open visits too"
+    );
+    assert_eq!(forward_identity_of(app, &asset).await, Some(false));
+}
+
 #[tokio::test]
 #[serial]
 async fn attack_tools_call_after_asset_deleted_never_reaches_the_proxy_as_live() {
@@ -907,6 +1056,7 @@ async fn attack_hitl_pending_on_deleted_asset_cannot_be_approved() {
             plan_story_json: String::new(),
             mandate_id: String::new(),
             sealed_digest: String::new(),
+            arguments_view: String::new(),
         })
         .unwrap();
     for _ in 0..50 {

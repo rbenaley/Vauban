@@ -1,5 +1,10 @@
 /// Vauban group management page handlers.
 use super::*;
+use crate::services::mcp_lost_answer::Fate;
+use crate::services::mcp_rule_audit::{
+    GROUP_DELETION_UNKNOWN, GroupJoin, RuleChange, announce_group_deletion, announce_group_join,
+    announced_rules, late_group_deletion, late_group_leave,
+};
 use shared::messages::VaubanGroupInfo as IpcVaubanGroupInfo;
 
 /// Format RFC3339 date string to display format in the caller's timezone.
@@ -804,6 +809,8 @@ pub async fn add_group_member_web(
         .await
         .optional()
         .unwrap_or(None);
+    // What follows takes connections of its own.
+    drop(conn);
 
     let user_id = match user_id {
         Some(id) => id,
@@ -815,22 +822,56 @@ pub async fn add_group_member_web(
         }
     };
 
-    match client.add_group_member(group_info.id, user_id).await {
-        Ok(_) => {
-            crate::services::emit_audit(
-                &state,
-                crate::ipc::AuditEvent::new(
-                    shared::messages::AuditEventType::GroupMemberAdded,
-                    format!(
-                        r#"{{"group":"{}","member":"{}"}}"#,
-                        uuid_str, form.user_uuid
-                    ),
-                )
-                .user(auth_user.uuid.clone()),
+    // A group an MCP rule names gives its tools: in the audit log first.
+    let joining = GroupJoin {
+        group_uuid: &group_info.uuid,
+        group_id: group_info.id,
+        member_uuid: &user_uuid.to_string(),
+        member_id: user_id,
+        cause: None,
+        actor: &auth_user.uuid,
+    };
+    let announced = match announce_group_join(&state, &joining).await {
+        Ok(announced) => announced,
+        Err(said) => {
+            return flash_redirect(
+                flash.error(said),
+                &format!("/accounts/groups/{}/members/add", uuid_str),
             );
+        }
+    };
+    let added = client.add_group_member(group_info.id, user_id).await;
+    let mut maybe_made = false;
+    if let (Err(e), Some(change)) = (&added, &announced) {
+        // It may have been made: its rules may take away from open visits.
+        maybe_made = change.failed(&state, e).await;
+        if maybe_made {
+            let by = crate::services::session_termination::decided_by(&state, &auth_user.uuid);
+            crate::services::mcp_recheck::notify_policy_changed(&state, by.await).await;
+        }
+    }
+    match added {
+        Ok(_) => {
+            if announced.is_none() {
+                crate::services::emit_audit(
+                    &state,
+                    crate::ipc::AuditEvent::new(
+                        shared::messages::AuditEventType::GroupMemberAdded,
+                        format!(
+                            r#"{{"group":"{}","member":"{}"}}"#,
+                            uuid_str, form.user_uuid
+                        ),
+                    )
+                    .user(auth_user.uuid.clone()),
+                );
+            }
             // A new group brings its rules: the MCP Allow intersection of
             // the member's open visits can only shrink, never widen.
-            crate::services::mcp_recheck::notify_policy_changed(&state).await;
+            crate::services::mcp_recheck::notify_policy_changed(
+                &state,
+                crate::services::session_termination::decided_by(&state, &auth_user.uuid).await,
+            )
+            .await;
             flash_redirect(
                 flash.success("Member added successfully"),
                 &format!("/accounts/groups/{}", uuid_str),
@@ -843,6 +884,8 @@ pub async fn add_group_member_web(
             flash_redirect(
                 flash.error(if is_already_member {
                     "User is already a member of this group"
+                } else if maybe_made {
+                    MEMBER_CHANGE_UNKNOWN
                 } else {
                     "Failed to add member. Please try again."
                 }),
@@ -851,6 +894,13 @@ pub async fn add_group_member_web(
         }
     }
 }
+
+/// Shown when nobody can tell whether a member who brings MCP rules joined.
+const MEMBER_CHANGE_UNKNOWN: &str =
+    "The answer was lost: the member may have been added. Look at the group before you try again.";
+
+/// The same, of a member who may have left.
+const MEMBER_REMOVAL_UNKNOWN: &str = "The answer was lost: the member may have been removed. Look at the group before you try again.";
 
 /// Remove member from group parameters.
 #[derive(Debug, serde::Deserialize)]
@@ -942,6 +992,8 @@ pub async fn remove_group_member_web(
         .await
         .optional()
         .unwrap_or(None);
+    // What follows takes connections of its own.
+    drop(conn);
 
     let user_id = match user_id {
         Some(id) => id,
@@ -954,34 +1006,84 @@ pub async fn remove_group_member_web(
         }
     };
 
-    crate::services::access_decision::stamp_live_mcp_source_group(&state, user_id, group_info.id)
-        .await;
-    match client.remove_group_member(group_info.id, user_id).await {
-        Ok(_) => {
-            crate::services::emit_audit(
-                &state,
-                crate::ipc::AuditEvent::new(
-                    shared::messages::AuditEventType::GroupMemberRemoved,
-                    format!(
-                        r#"{{"group":"{}","member":"{}"}}"#,
-                        group_uuid_str, user_uuid_str
-                    ),
-                )
-                .user(auth_user.uuid.clone()),
-            );
-            crate::services::mcp_recheck::notify_policy_changed(&state).await;
-            htmx_or_flash_redirect(
-                &headers,
-                flash.success("Member removed successfully"),
-                &format!("/accounts/groups/{}", group_uuid_str),
+    crate::services::access_decision::stamp_live_mcp_source_group(
+        &state,
+        user_id,
+        group_info.id,
+        crate::services::session_termination::decided_by(&state, &auth_user.uuid).await,
+    )
+    .await;
+    // Underway from its write to the end of its pass: the background check
+    // never ends in between, as nobody's, the visits this removal closes.
+    let removal = async {
+        let removed = client.remove_group_member(group_info.id, user_id).await;
+        // The pass right after the removal is the removal's own: the visits it
+        // cuts keep the group for an overturn. Run after an error too: the
+        // removal may have been made, and only its answer lost.
+        let pass = || async {
+            let by =
+                crate::services::session_termination::decided_by(&state, &auth_user.uuid).await;
+            crate::services::access_decision::during_group_removal(
+                crate::services::access_decision::GroupRemoval {
+                    user_id,
+                    group_ids: vec![group_info.id],
+                    reasons: crate::services::access_decision::REMOVAL_CUT_REASONS,
+                },
+                crate::services::mcp_recheck::notify_policy_changed(&state, by),
             )
+            .await;
+        };
+        match removed {
+            Ok(_) => {
+                crate::services::emit_audit(
+                    &state,
+                    crate::ipc::AuditEvent::new(
+                        shared::messages::AuditEventType::GroupMemberRemoved,
+                        format!(
+                            r#"{{"group":"{}","member":"{}"}}"#,
+                            group_uuid_str, user_uuid_str
+                        ),
+                    )
+                    .user(auth_user.uuid.clone()),
+                );
+                pass().await;
+                htmx_or_flash_redirect(
+                    &headers,
+                    flash.success("Member removed successfully"),
+                    &format!("/accounts/groups/{}", group_uuid_str),
+                )
+            }
+            Err(e) => {
+                pass().await;
+                let left = GroupJoin {
+                    group_uuid: &group_uuid_str,
+                    group_id: group_info.id,
+                    member_uuid: &user_uuid_str,
+                    member_id: user_id,
+                    cause: None,
+                    actor: &auth_user.uuid,
+                };
+                let fate = late_group_leave(&state, &left, &e).await;
+                if matches!(fate, Some(Fate::Made(()) | Fate::Unknown)) {
+                    // It may have been made after the first look.
+                    pass().await;
+                }
+                let said = match fate {
+                    Some(Fate::Made(())) => flash.success("Member removed successfully"),
+                    Some(Fate::Unknown) => flash.error(MEMBER_REMOVAL_UNKNOWN),
+                    Some(Fate::NotMade) | None => {
+                        flash.error("Failed to remove member. Please try again.")
+                    }
+                };
+                htmx_or_flash_redirect(
+                    &headers,
+                    said,
+                    &format!("/accounts/groups/{group_uuid_str}"),
+                )
+            }
         }
-        Err(_) => htmx_or_flash_redirect(
-            &headers,
-            flash.error("Failed to remove member. Please try again."),
-            &format!("/accounts/groups/{}", group_uuid_str),
-        ),
-    }
+    };
+    crate::services::mcp_change::change(removal).await
 }
 
 /// Delete vauban group handler (POST /accounts/groups/{uuid}/delete).
@@ -1028,8 +1130,39 @@ pub async fn delete_vauban_group_web(
         );
     }
 
+    // The MCP rules of the group go with it: in the audit log first.
+    let rules = match announce_group_deletion(&state, &uuid_str, &auth_user.uuid).await {
+        Ok(rules) => rules,
+        Err(said) => {
+            return htmx_or_flash_redirect(
+                &headers,
+                flash.error(said),
+                &format!("/accounts/groups/{}", uuid_str),
+            );
+        }
+    };
     let client = &state.access_client;
-    match client.delete_vauban_group(&uuid_str).await {
+    let deleted = client
+        .delete_vauban_group(&uuid_str, announced_rules(&rules))
+        .await;
+    if let Err(e) = &deleted {
+        // Deleted only once empty: these rules cover no visit.
+        let group = RuleChange::user_group_gone(&uuid_str, &auth_user.uuid);
+        let said = match late_group_deletion(&state, &group, &rules, e).await {
+            Some(Fate::Made(())) => Some((true, "Group deleted successfully")),
+            Some(Fate::Unknown) => Some((false, GROUP_DELETION_UNKNOWN)),
+            Some(Fate::NotMade) | None => None,
+        };
+        if let Some((made, said)) = said {
+            let said = if made {
+                flash.success(said)
+            } else {
+                flash.error(said)
+            };
+            return htmx_or_flash_redirect(&headers, said, "/accounts/groups");
+        }
+    }
+    match deleted {
         Ok(_) => {
             crate::services::emit_audit(
                 &state,
@@ -1045,6 +1178,11 @@ pub async fn delete_vauban_group_web(
                 "/accounts/groups",
             )
         }
+        Err(AppError::Conflict(said)) => htmx_or_flash_redirect(
+            &headers,
+            flash.error(said),
+            &format!("/accounts/groups/{}", uuid_str),
+        ),
         Err(e) => {
             let err_msg = e.to_string();
             let has_members = err_msg.to_lowercase().contains("member")

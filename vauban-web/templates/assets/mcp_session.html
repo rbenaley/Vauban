@@ -101,7 +101,7 @@
         <div>
             <div class="text-xs font-semibold uppercase tracking-wide text-gray-500">Tools granted to you</div>
             {% if allowed_tools.is_empty() %}
-            <p class="mt-1 text-sm text-gray-500 dark:text-gray-400">All approved tools from the asset catalog (no rule-level restriction).</p>
+            <p class="mt-1 text-sm text-gray-500 dark:text-gray-400">None now: the access rules changed while this session was opening.</p>
             {% else %}
             <ul class="mt-2 flex flex-wrap gap-2">
                 {% for t in allowed_tools %}

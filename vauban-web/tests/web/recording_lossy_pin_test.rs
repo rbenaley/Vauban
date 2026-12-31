@@ -53,7 +53,7 @@ fn proxies_emit_recording_loss_observed_on_io_or_drop() {
         "SSH must bump recording_write_errors on I/O loss"
     );
 
-    // RDP Lot 2: local FD writer observes lease/write failures in session.rs,
+    // RDP: local FD writer observes lease/write failures in session.rs,
     // while main.rs owns the aggregate write-error counter.
     let rdp_main = include_str!("../../../vauban-proxy-rdp/src/main.rs");
     let rdp_session = include_str!("../../../vauban-proxy-rdp/src/session.rs");

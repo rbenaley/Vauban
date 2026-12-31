@@ -199,3 +199,88 @@ async fn web_delete_action_does_not_leak_existence() {
         assert_status(&resp, 403);
     }
 }
+
+/// SECURITY: the layer that carries an action on MCP to its end reads a body
+/// before the action begins. A caller the zone refuses gets the refusal of the
+/// zone at once, for a real MCP server or rule as for none, however long the
+/// body: neither the status nor the words tell them apart. Signed in or not.
+#[tokio::test]
+#[serial]
+async fn attack_a_long_body_does_not_tell_an_mcp_server_from_none() {
+    let app = TestApp::spawn().await;
+    let mut conn = app.get_conn().await;
+    let mcp = crate::web::mcp_gaps_e2e_test::mcp_asset(&mut conn, &["echo"]).await;
+    let owner = create_test_user(&mut conn, &app.auth_service, &unique_name("oracle_o")).await;
+    let user = create_test_user(&mut conn, &app.auth_service, &unique_name("oracle_u")).await;
+    let rule =
+        crate::web::mcp_gaps_e2e_test::grant(&mut conn, owner.user.id, &mcp, &["echo"], &[], false)
+            .await;
+    let long = "a".repeat((2 << 20) + 1);
+    let none = Uuid::new_v4();
+    for (path, real) in [
+        ("/assets/manage/U/edit", mcp.uuid),
+        ("/assets/manage/U/delete", mcp.uuid),
+        ("/api/v1/assets/manage/U", mcp.uuid),
+        ("/assets/access/U/delete", rule),
+        ("/api/v1/access-rules/U", rule),
+    ] {
+        for token in [Some(&user.token), None] {
+            let mut answers = Vec::new();
+            for id in [real, none] {
+                let path = path.replace('U', &id.to_string());
+                let mut req = if path.starts_with("/api/") {
+                    app.server.put(&path)
+                } else {
+                    app.server.post(&path)
+                };
+                if let Some(token) = token {
+                    req = req.add_header(COOKIE, format!("access_token={token}"));
+                }
+                let resp = req.text(&long).await;
+                let said = resp.text().replace(&id.to_string(), "U");
+                answers.push((resp.status_code().as_u16(), said));
+            }
+            let status = answers[0].0;
+            assert_ne!(status, 413, "{path}: the body was read first");
+            assert!(!(200..300).contains(&status), "{path}: {status}");
+            assert_eq!(answers[0], answers[1], "{path}");
+        }
+    }
+    // A visit has no zone: the body is read whether it exists or not.
+    let (_, visit) = crate::fixtures::create_test_session_with_uuid(
+        &mut conn,
+        owner.user.id,
+        mcp.id,
+        "mcp",
+        "active",
+    )
+    .await;
+    let mut answers = Vec::new();
+    for id in [visit, none] {
+        let resp = app
+            .server
+            .post(&format!("/sessions/{id}/terminate"))
+            .add_header(COOKIE, format!("access_token={}", user.token))
+            .text(&long)
+            .await;
+        answers.push((resp.status_code().as_u16(), resp.text()));
+    }
+    assert_eq!(answers[0].0, 413);
+    assert_eq!(answers[0], answers[1]);
+    // So is the one of an action on an asset, for who may manage assets: a
+    // provisioning key does not see those of the others.
+    let ssh = create_test_ssh_asset(&mut conn, &unique_name("oracle_ssh")).await;
+    let admin =
+        crate::fixtures::create_admin_user(&mut conn, &app.auth_service, &unique_name("oracle_a"))
+            .await;
+    for id in [mcp.uuid, ssh.asset.uuid, none] {
+        let resp = app
+            .server
+            .post(&format!("/assets/manage/{id}/delete"))
+            .add_header(COOKIE, format!("access_token={}", admin.token))
+            .text(&long)
+            .await;
+        assert_eq!(resp.status_code().as_u16(), 413, "{id}");
+    }
+    crate::common::test_db::cleanup(&mut conn).await;
+}

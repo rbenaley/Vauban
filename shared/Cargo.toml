@@ -44,7 +44,8 @@ subtle = { version = "2.5", optional = true }
 # Hybrid signature (Ed25519 + ML-DSA-65) of the session token, behind
 # the `hybrid-sig` feature. ml-dsa is a 0.1 crate: it is pinned to an
 # exact version, and any change of version goes through the property
-# tests of shared::hybrid_sig and shared::session_token again.
+# tests of shared::hybrid_sig, shared::composite_sig and
+# shared::session_token again.
 ed25519-dalek = { version = "3.0", optional = true }
 ml-dsa = { version = "=0.1.3", features = ["zeroize"], optional = true }
 
@@ -62,6 +63,9 @@ getrandom = { workspace = true, optional = true }
 # client IP allowlist). Same version as vauban-web/supervisor/access.
 ipnetwork = { version = "0.21", optional = true }
 serde_json = { workspace = true, optional = true }
+# JSON Schema check of MCP tool arguments (`json-schema`): linear-time
+# matcher, no backtracking.
+regex = { version = "1", optional = true }
 
 [features]
 default = []
@@ -88,6 +92,10 @@ tasks = ["dep:tokio", "tokio/time", "tokio/rt"]
 # Ed25519 + ML-DSA-65 signature with domain separation and byte
 # encodings (shared::hybrid_sig). Pulled by `session-token`.
 hybrid-sig = ["dep:ed25519-dalek", "dep:ml-dsa", "dep:getrandom"]
+# Composite signature ML-DSA-65 + Ed25519 of RFC 10073
+# (shared::composite_sig): the identity an MCP asset forwards.
+# vauban-web draws the pair, vauban-proxy-mcp signs.
+composite-sig = ["dep:ed25519-dalek", "dep:ml-dsa", "dep:getrandom", "dep:sha2"]
 session-token = ["hybrid-sig", "dep:base64"]
 # Enables shared::iacs_host_key (load_or_generate_host_key,
 # prepare_host_key_fd, read_host_key_from_fd). Pulled in by vauban-
@@ -123,7 +131,10 @@ sftp-mandate = ["mandate"]
 # Enables shared::db_mandate (SQL mandate: `vbd_` secret, bounds and
 # validation of `[ssh.database]`).
 db-mandate = ["mandate", "dep:x509-cert", "dep:base64"]
-json-redact = ["dep:serde_json"]
+json-redact = ["dep:serde_json", "dep:base64"]
+# shared::json_schema: verify or refuse MCP tool arguments (web at
+# discovery, proxy-mcp at tools/call).
+json-schema = ["dep:serde_json", "dep:regex"]
 mcp-mandate = ["dep:blake3", "dep:serde_json"]
 # SPKI fingerprint and pin compare for MCP upstream and the hop-2 tunnel.
 # The presented certificate is never a trust anchor.
@@ -180,6 +191,10 @@ name = "hybrid_sig_proptest"
 required-features = ["hybrid-sig"]
 
 [[test]]
+name = "composite_sig_proptest"
+required-features = ["composite-sig"]
+
+[[test]]
 name = "client_acl_proptest"
 required-features = ["client-acl"]
 
@@ -224,3 +239,19 @@ required-features = ["mcp-mandate"]
 
 [[test]]
 name = "mcp_source_invariants"
+
+[[test]]
+name = "json_schema_suite_test"
+required-features = ["json-schema"]
+
+[[test]]
+name = "json_schema_proptest"
+required-features = ["json-schema"]
+
+[[test]]
+name = "json_schema_cpu_attack_test"
+required-features = ["json-schema"]
+
+[[test]]
+name = "json_schema_wire_frozen_test"
+required-features = ["json-schema"]

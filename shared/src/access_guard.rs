@@ -28,7 +28,7 @@
 //! returns [`AccessDecision`] (NEVER `Result`), and every variant other
 //! than `Granted` MUST be treated as a denial by the caller.
 
-use crate::correlated_ipc::{CorrelatedIpcCore, CorrelatedIpcError};
+use crate::correlated_ipc::{CorrelatedIpcCore, CorrelatedIpcError, random_first_id};
 use crate::messages::{AccessRequest, AccessResponse, Message};
 use std::collections::HashMap;
 use std::io;
@@ -393,7 +393,12 @@ impl AccessGuard {
         read_fd: RawFd,
         write_fd: RawFd,
     ) -> Result<AccessGuardWiring, AccessGuardError> {
-        let client = RbacClient::new(read_fd, write_fd)?;
+        let mut client = RbacClient::new(read_fd, write_fd)?;
+        if protocol == PROTOCOL_MCP {
+            // This pipe outlives the proxy when it restarts with web.
+            client.core = client.core.starting_at(random_first_id());
+            client.own_writer = true;
+        }
         let guard = Arc::new(Self {
             client,
             timeout: RBAC_RECHECK_TIMEOUT,
@@ -418,6 +423,10 @@ impl AccessGuard {
     /// and the supervisor's restart loop will eventually replace us.
     pub fn spawn_dispatcher(self: &Arc<Self>) -> tokio::task::JoinHandle<()> {
         let this = Arc::clone(self);
+        if let Err(e) = this.client.start_writer() {
+            // Every request is refused: nothing writes them.
+            error!(protocol = this.protocol, error = %e, "AccessGuard writer not started");
+        }
         tokio::spawn(async move {
             info!(protocol = this.protocol, "AccessGuard dispatcher started");
             if let Err(e) = this.client.run_dispatcher().await {
@@ -546,6 +555,7 @@ impl AccessGuard {
     pub async fn check_step_authorized(
         &self,
         session_id: &str,
+        run: StepRun<'_>,
         tool: &str,
         arguments: &serde_json::Value,
         now_unix: f64,
@@ -556,6 +566,8 @@ impl AccessGuard {
             tool: tool.to_string(),
             arguments_json: arguments.to_string(),
             now_unix,
+            mandate_id: run.mandate_id.to_string(),
+            run_id: run.run_id.to_string(),
         };
         match self.access_rpc(request).await {
             Ok(AccessResponse::McpCheckStepAllowed {
@@ -581,21 +593,47 @@ impl AccessGuard {
         }
     }
 
-    pub async fn commit_mcp_mandate_step(&self, session_id: &str, result: &serde_json::Value) {
-        let _ = self
-            .access_rpc(AccessRequest::CommitMcpMandateStep {
-                session_id: session_id.to_string(),
-                result_json: result.to_string(),
-            })
-            .await;
-    }
-
-    pub async fn rollback_mcp_mandate_step(&self, session_id: &str) {
-        let _ = self
-            .access_rpc(AccessRequest::RollbackMcpMandateStep {
-                session_id: session_id.to_string(),
-            })
-            .await;
+    /// Settle the step named by `call_digest`, tried again when access does
+    /// not answer. `false`: access never said that it did, and the caller
+    /// decides what becomes of the mission.
+    pub async fn settle_mcp_mandate_step(
+        &self,
+        session_id: &str,
+        run: StepRun<'_>,
+        call_digest: &str,
+        outcome: &crate::mcp_mandate::StepOutcome,
+    ) -> bool {
+        let result_json = match outcome {
+            crate::mcp_mandate::StepOutcome::Committed(body)
+            | crate::mcp_mandate::StepOutcome::Failed(body) => body.to_string(),
+            crate::mcp_mandate::StepOutcome::NotSent | crate::mcp_mandate::StepOutcome::Unknown => {
+                String::new()
+            }
+        };
+        // A lost settle would leave the step in flight and refuse every
+        // later call until the mission expires: try again before giving up.
+        for attempt in 0..SETTLE_ATTEMPTS {
+            let sent = self
+                .access_rpc(AccessRequest::SettleMcpMandateStep {
+                    session_id: session_id.to_string(),
+                    call_digest: call_digest.to_string(),
+                    outcome: outcome.wire().to_string(),
+                    result_json: result_json.clone(),
+                    mandate_id: run.mandate_id.to_string(),
+                    run_id: run.run_id.to_string(),
+                })
+                .await;
+            match sent {
+                Ok(AccessResponse::Error(_)) | Err(_) => {
+                    if attempt + 1 < SETTLE_ATTEMPTS {
+                        tokio::time::sleep(SETTLE_BACKOFF * 4u32.pow(attempt)).await;
+                    }
+                }
+                Ok(_) => return true,
+            }
+        }
+        tracing::error!(session_id, "mission step settle never reached access");
+        false
     }
 
     pub async fn clear_mcp_mandate(&self, session_id: &str) {
@@ -662,6 +700,18 @@ impl AccessGuard {
     }
 }
 
+/// One permission to run one step: the mission, and the name the proxy gave
+/// this run (unique, never reused).
+#[derive(Debug, Clone, Copy)]
+pub struct StepRun<'a> {
+    pub mandate_id: &'a str,
+    pub run_id: &'a str,
+}
+
+/// Tries of a mission step settle, and the first pause between them.
+const SETTLE_ATTEMPTS: u32 = 3;
+const SETTLE_BACKOFF: Duration = Duration::from_millis(100);
+
 fn leak_mcp_reason(reason: &str) -> &'static str {
     match reason {
         "args_mismatch_or_precedence" => "args_mismatch_or_precedence",
@@ -669,6 +719,9 @@ fn leak_mcp_reason(reason: &str) -> &'static str {
         "mode_not_supported" => "mode_not_supported",
         "step_inflight" => "step_inflight",
         "mission_expired" => "mission_expired",
+        "mission_interrupted" => "mission_interrupted",
+        "mission_done" => "mission_done",
+        "mission_changed" => "mission_changed",
         "no_mandate" => "no_mandate",
         "pdp_unavailable" => "pdp_unavailable",
         _ => "pdp_unavailable",
@@ -696,7 +749,19 @@ fn read_fd_from_env(name: &'static str) -> Result<RawFd, AccessGuardError> {
 struct RbacClient {
     core: CorrelatedIpcCore,
     pending: StdMutex<HashMap<u64, oneshot::Sender<AccessResponse>>>,
+    /// The pipe is written by a thread of its own (proxy-mcp, whose requests
+    /// carry the arguments of a call). Its write end blocks when access stops
+    /// reading: that thread is then held, never one of the runtime, and a
+    /// request still fails within the guard's timeout.
+    own_writer: bool,
+    writer: std::sync::OnceLock<std::sync::mpsc::SyncSender<Outgoing>>,
 }
+
+/// Requests waiting for the writer thread; past it one fails at once.
+const ACCESS_SEND_QUEUE: usize = 64;
+
+/// A request for the writer thread, and where it says how the write went.
+type Outgoing = (Message, oneshot::Sender<Result<(), String>>);
 
 #[derive(Debug, thiserror::Error)]
 enum RbacClientError {
@@ -726,7 +791,51 @@ impl RbacClient {
         Ok(Self {
             core: CorrelatedIpcCore::from_fds(read_fd, write_fd)?,
             pending: StdMutex::new(HashMap::new()),
+            own_writer: false,
+            writer: std::sync::OnceLock::new(),
         })
+    }
+
+    /// Start the thread that writes, when there is one. It ends with the
+    /// client: its queue closes.
+    fn start_writer(&self) -> io::Result<()> {
+        if !self.own_writer {
+            return Ok(());
+        }
+        let (writer, queue) = std::sync::mpsc::sync_channel::<Outgoing>(ACCESS_SEND_QUEUE);
+        let pipe = self.core.channel_arc();
+        std::thread::Builder::new()
+            .name("access-send".into())
+            .spawn(move || {
+                while let Ok((msg, done)) = queue.recv() {
+                    let _ = done.send(pipe.send(&msg).map_err(|e| e.to_string()));
+                }
+            })?;
+        let _ = self.writer.set(writer);
+        Ok(())
+    }
+
+    /// Send `msg`, which carries `request_id`, and wait for its answer.
+    async fn ask(&self, request_id: u64, msg: Message) -> Result<AccessResponse, RbacClientError> {
+        if !self.own_writer {
+            return Ok(self
+                .core
+                .request(&self.pending, request_id, &msg, None)
+                .await?);
+        }
+        let not_sent = |why: &str| RbacClientError::SendFailed(why.to_string());
+        let writer = self.writer.get().ok_or_else(|| not_sent("no writer"))?;
+        let (tx, answer) = oneshot::channel();
+        let _pending = CorrelatedIpcCore::insert_pending(&self.pending, request_id, tx);
+        let (done, written) = oneshot::channel();
+        writer
+            .try_send((msg, done))
+            .map_err(|_| not_sent("access send queue full"))?;
+        written
+            .await
+            .map_err(|_| not_sent("writer stopped"))?
+            .map_err(RbacClientError::SendFailed)?;
+        answer.await.map_err(|_| RbacClientError::ConnectionClosed)
     }
 
     /// Snapshot of the pending-map size. Test-only observability:
@@ -744,10 +853,7 @@ impl RbacClient {
             request_id,
             request,
         };
-        Ok(self
-            .core
-            .request(&self.pending, request_id, &msg, None)
-            .await?)
+        self.ask(request_id, msg).await
     }
 
     async fn check_access_by_uuid(
@@ -771,11 +877,8 @@ impl RbacClient {
             user_uuid, asset_uuid, protocol, "AccessGuard: CheckAccessByUuid sent"
         );
 
-        // PendingGuard GC is owned by CorrelatedIpcCore::request (INV-CORR-1/3).
-        let response = self
-            .core
-            .request(&self.pending, request_id, &msg, None)
-            .await?;
+        // PendingGuard GC is owned by `ask` (INV-CORR-1/3).
+        let response = self.ask(request_id, msg).await?;
 
         match response {
             AccessResponse::AccessChecked(result) => {
@@ -864,6 +967,26 @@ mod tests {
     use crate::messages::AccessCheckResult;
     use std::os::unix::io::IntoRawFd;
     use std::sync::atomic::{AtomicU64, Ordering};
+
+    /// A refusal keeps its reason from access to the agent; one this proxy
+    /// does not know is not passed on as it is.
+    #[test]
+    fn the_reason_of_a_refused_step_reaches_the_proxy() {
+        use crate::mcp_mandate as m;
+        for reason in [
+            m::REASON_MISSION_INTERRUPTED,
+            m::REASON_MISSION_DONE,
+            m::REASON_MISSION_CHANGED,
+            "step_not_in_contract",
+            "no_mandate",
+        ] {
+            assert_eq!(leak_mcp_reason(reason), reason);
+        }
+        assert_ne!(
+            leak_mcp_reason("a word\nof a later access"),
+            "a word\nof a later access"
+        );
+    }
 
     /// Test sink that just counts each metric callback. We use this in
     /// every test that constructs an `AccessGuard` so we can prove the
@@ -1428,6 +1551,146 @@ mod tests {
         stub_join.await.unwrap();
         assert!(decision.is_granted());
         assert_eq!(metrics.granted.load(Ordering::SeqCst), 1);
+    }
+
+    /// Attack: access stops reading its pipe, and an agent sends calls with
+    /// large arguments, more of them than the proxy has threads. Each one is
+    /// refused in time, and everything else in the proxy goes on: it still
+    /// answers the supervisor, which would restart every proxy otherwise.
+    #[test]
+    fn battle_an_access_that_stops_reading_never_freezes_the_proxy() {
+        const CALLS: usize = ACCESS_SEND_QUEUE + 20;
+        let (read_fd, write_fd, stub) = pipe_pair();
+        let (told, seen) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async move {
+                let mut client = RbacClient::new(read_fd, write_fd).unwrap();
+                client.own_writer = true;
+                let metrics = Arc::new(CountingMetrics::default());
+                let guard = Arc::new(AccessGuard {
+                    client,
+                    timeout: Duration::from_millis(500),
+                    protocol: PROTOCOL_MCP,
+                    metrics: metrics.clone() as Arc<dyn AccessGuardMetrics>,
+                });
+                let _handle = guard.spawn_dispatcher();
+                let calls: Vec<_> = (0..CALLS)
+                    .map(|_| {
+                        let guard = Arc::clone(&guard);
+                        tokio::spawn(
+                            async move { guard.authorize(&"u".repeat(200_000), "a").await },
+                        )
+                    })
+                    .collect();
+                let mut granted = 0;
+                for call in calls {
+                    granted += usize::from(call.await.unwrap().is_granted());
+                }
+                let refused = metrics.timeout.load(Ordering::SeqCst)
+                    + metrics.ipc_error.load(Ordering::SeqCst);
+                let _ = told.send((granted, refused, guard.client.pending_count()));
+            });
+        });
+        let end = seen.recv_timeout(Duration::from_secs(10));
+        // Frees what is still held on the pipe.
+        drop(stub);
+        assert_eq!(end, Ok((0, CALLS as u64, 0)), "(granted, refused, waiting)");
+    }
+
+    /// Without its writer, nothing is sent and nothing granted.
+    #[tokio::test]
+    async fn a_guard_whose_writer_never_started_refuses() {
+        let (read_fd, write_fd, _stub) = pipe_pair();
+        let mut client = RbacClient::new(read_fd, write_fd).unwrap();
+        client.own_writer = true;
+        let refused = client.check_access_by_uuid("u", "a", PROTOCOL_MCP).await;
+        assert!(matches!(refused, Err(RbacClientError::SendFailed(_))));
+        assert_eq!(client.pending_count(), 0);
+    }
+
+    /// Attack: proxy-mcp restarts while access is slow. What access answers to
+    /// the proxy before it, on the same pipe, never grants a request of this one.
+    #[cfg(feature = "test-seams")]
+    #[tokio::test]
+    async fn attack_an_answer_to_the_proxy_before_this_one_grants_nothing() {
+        let (read_fd, write_fd, stub) = pipe_pair();
+        let metrics = Arc::new(CountingMetrics::default());
+        let wiring = AccessGuard::from_fds(
+            PROTOCOL_MCP,
+            metrics.clone() as Arc<dyn AccessGuardMetrics>,
+            read_fd,
+            write_fd,
+        )
+        .unwrap();
+        let _handle = wiring.guard.spawn_dispatcher();
+        let stub_join = tokio::task::spawn_blocking(move || {
+            let Message::AccessRequest { request_id, .. } = stub.recv().unwrap() else {
+                unreachable!("guard sends an AccessRequest")
+            };
+            let late = (1..=5).map(|id| (id, true));
+            for (request_id, allowed) in late.chain([(request_id, false)]) {
+                stub.send(&Message::AccessResponse {
+                    request_id,
+                    response: AccessResponse::AccessChecked(AccessCheckResult {
+                        allowed,
+                        require_mfa: false,
+                        require_approval: false,
+                        max_session_duration: None,
+                    }),
+                })
+                .unwrap();
+            }
+            stub
+        });
+        let decision = wiring.guard.authorize("u", "asset").await;
+        let _stub = stub_join.await.unwrap();
+        assert!(!decision.is_granted(), "{decision:?}");
+        assert_eq!(metrics.denied.load(Ordering::SeqCst), 1);
+    }
+
+    /// A settle access fails to take is sent again; three failures give up.
+    #[tokio::test]
+    async fn a_settle_is_retried_until_access_takes_it() {
+        let (read_fd, write_fd, stub) = pipe_pair();
+        let (guard, _) = wire_guard("mcp", read_fd, write_fd);
+        let stub = Arc::new(stub);
+        let answer = |stub: Arc<IpcChannel>, replies: Vec<AccessResponse>| {
+            tokio::task::spawn_blocking(move || {
+                for response in replies {
+                    let Message::AccessRequest { request_id, .. } = stub.recv().unwrap() else {
+                        unreachable!("settle is an AccessRequest")
+                    };
+                    stub.send(&Message::AccessResponse {
+                        request_id,
+                        response,
+                    })
+                    .unwrap();
+                }
+            })
+        };
+        let outcome = crate::mcp_mandate::StepOutcome::NotSent;
+        let run = StepRun {
+            mandate_id: "m",
+            run_id: "r",
+        };
+        let replies = answer(
+            stub.clone(),
+            vec![
+                AccessResponse::Error("mandate persist failed".into()),
+                AccessResponse::McpMandateAck,
+            ],
+        );
+        assert!(guard.settle_mcp_mandate_step("s", run, "d", &outcome).await);
+        replies.await.unwrap();
+
+        let replies = answer(stub, vec![AccessResponse::Error("down".into()); 3]);
+        assert!(!guard.settle_mcp_mandate_step("s", run, "d", &outcome).await);
+        replies.await.unwrap();
     }
 
     /// Serializes tests that mutate `VAUBAN_ACCESS_IPC_*`. Those vars are

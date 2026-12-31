@@ -42,6 +42,42 @@ pub type Result<T> = std::result::Result<T, IpcError>;
 pub struct IpcChannel {
     read_fd: OwnedFd,
     write_fd: OwnedFd,
+    /// One message at a time: a write larger than the pipe has room for is
+    /// made in several, and another thread's would land in the middle.
+    writing: std::sync::Mutex<()>,
+}
+
+/// Room left in a message beside a page: its header and its ids.
+const PAGE_MARGIN: usize = 1024;
+
+/// The size of `value` in a message; `usize::MAX` when it has none.
+fn encoded_len<T: serde::Serialize>(value: &T) -> usize {
+    bincode::serde::encode_to_vec(value, bincode::config::standard())
+        .map_or(usize::MAX, |bytes| bytes.len())
+}
+
+/// The first of `items` that fit in one message, and whether more follow:
+/// the reader asks for the next page from the number it received. At least
+/// one item is kept: an empty page would end the list.
+pub fn page_that_fits<T: serde::Serialize>(
+    mut items: Vec<T>,
+    has_more: bool,
+) -> crate::messages::IpcPage<T> {
+    let mut size = 2 * PAGE_MARGIN;
+    let kept = items
+        .iter()
+        .take_while(|item| {
+            size = size.saturating_add(encoded_len(item));
+            size <= MAX_MESSAGE_SIZE
+        })
+        .count()
+        .max(1);
+    let cut = kept < items.len();
+    items.truncate(kept);
+    crate::messages::IpcPage {
+        items,
+        has_more: has_more || cut,
+    }
 }
 
 impl IpcChannel {
@@ -55,6 +91,7 @@ impl IpcChannel {
             Self {
                 read_fd: OwnedFd::from_raw_fd(read_fd),
                 write_fd: OwnedFd::from_raw_fd(write_fd),
+                writing: std::sync::Mutex::new(()),
             }
         }
     }
@@ -102,11 +139,13 @@ impl IpcChannel {
         let parent_channel = Self {
             read_fd: c2p_read,
             write_fd: p2c_write,
+            writing: std::sync::Mutex::new(()),
         };
 
         let child_channel = Self {
             read_fd: p2c_read,
             write_fd: c2p_write,
+            writing: std::sync::Mutex::new(()),
         };
 
         Ok((parent_channel, child_channel))
@@ -134,11 +173,11 @@ impl IpcChannel {
         let len = data.len() as u32;
         let len_bytes = len.to_le_bytes();
 
-        // Use a single write for header + data to avoid partial writes
         let mut buffer = Vec::with_capacity(4 + data.len());
         buffer.extend_from_slice(&len_bytes);
         buffer.extend_from_slice(&data);
 
+        let _turn = self.writing.lock().unwrap_or_else(|p| p.into_inner());
         write_all_fd(self.write_fd.as_raw_fd(), &buffer)?;
         Ok(())
     }
@@ -339,6 +378,19 @@ pub fn send_fd(socket_fd: RawFd, fd_to_send: RawFd) -> Result<()> {
         .map_err(|e| IpcError::Io(e.into()))?;
 
     Ok(())
+}
+
+/// [`send_fd`] that never waits: a reader that takes nothing any more is an
+/// error, not a caller stopped with it. The socket itself stops waiting from
+/// then on: macOS does not read `MSG_DONTWAIT` on a send.
+pub fn send_fd_now(socket_fd: RawFd, fd_to_send: RawFd) -> Result<()> {
+    use nix::fcntl::{FcntlArg, OFlag, fcntl};
+    // SAFETY: the caller owns `socket_fd` for the length of this call.
+    let socket = unsafe { BorrowedFd::borrow_raw(socket_fd) };
+    let flags = fcntl(socket, FcntlArg::F_GETFL).map_err(|e| IpcError::Io(e.into()))?;
+    let flags = OFlag::from_bits_retain(flags) | OFlag::O_NONBLOCK;
+    fcntl(socket, FcntlArg::F_SETFL(flags)).map_err(|e| IpcError::Io(e.into()))?;
+    send_fd(socket_fd, fd_to_send)
 }
 
 /// Receive a file descriptor over a Unix socket using SCM_RIGHTS.
@@ -543,6 +595,67 @@ mod tests {
             len,
             MAX_MESSAGE_SIZE
         );
+    }
+
+    /// Large and small messages sent at once by several threads to a slow
+    /// reader all arrive whole.
+    #[test]
+    fn battle_messages_sent_at_once_never_mix() {
+        let (ours, theirs) = IpcChannel::pair().unwrap();
+        let (senders, each) = (8_u64, 40_u64);
+        std::thread::scope(|scope| {
+            for sender in 0..senders {
+                let ours = &ours;
+                scope.spawn(move || {
+                    for n in 0..each {
+                        let size = if (sender + n) % 2 == 0 { 100_000 } else { 100 };
+                        let response = crate::messages::AccessResponse::Error("x".repeat(size));
+                        let request_id = sender * each + n;
+                        ours.send(&Message::AccessResponse {
+                            request_id,
+                            response,
+                        })
+                        .unwrap();
+                    }
+                });
+            }
+            let mut seen = std::collections::HashSet::new();
+            for _ in 0..senders * each {
+                match theirs.recv() {
+                    Ok(Message::AccessResponse { request_id, .. }) => {
+                        assert!(seen.insert(request_id));
+                    }
+                    // Left to run, the senders would wait for ever.
+                    other => {
+                        eprintln!("mixed: {}", other.is_err());
+                        std::process::exit(1);
+                    }
+                }
+            }
+            assert_eq!(seen.len() as u64, senders * each);
+        });
+    }
+
+    /// A page of rules whose MCP tools pass one message is cut short and
+    /// says that more follows; read page after page, no rule is missing.
+    #[test]
+    fn limit_a_page_too_large_for_a_message_is_cut_short() {
+        let items: Vec<String> = (0..60).map(|n| format!("{n:<10000}")).collect();
+        let (mut read, mut pages) = (Vec::new(), 0);
+        loop {
+            let left = items[read.len()..].to_vec();
+            let page = page_that_fits(left, false);
+            assert!(encoded_len(&page) <= MAX_MESSAGE_SIZE - PAGE_MARGIN);
+            read.extend(page.items);
+            pages += 1;
+            if !page.has_more {
+                break;
+            }
+        }
+        assert_eq!((read, pages), (items, 3));
+        let one = page_that_fits(vec!["x".repeat(MAX_MESSAGE_SIZE)], false);
+        assert_eq!(one.items.len(), 1, "never an empty page that ends a list");
+        assert!(page_that_fits(vec![1], true).has_more);
     }
 
     /// Full default page of schema-sized `AssetGroupInfo` rows must fit in one IPC frame.
@@ -924,6 +1037,18 @@ mod tests {
     #[test]
     fn test_max_message_size_constant() {
         assert_eq!(MAX_MESSAGE_SIZE, 256 * 1024);
+    }
+
+    /// A reader that takes nothing any more, its end still open, stops no
+    /// sender: past what the socket holds, the send is an error at once.
+    #[test]
+    fn limit_a_descriptor_nobody_takes_is_never_waited_for() {
+        let (ours, _theirs) = socketpair_for_fd_passing().unwrap();
+        let sent = std::fs::File::open("/dev/null").unwrap();
+        let taken = (0..10_000)
+            .take_while(|_| send_fd_now(ours.as_raw_fd(), sent.as_raw_fd()).is_ok())
+            .count();
+        assert!((1..10_000).contains(&taken), "{taken}");
     }
 
     #[test]

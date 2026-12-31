@@ -42,6 +42,22 @@ pub fn client_config(
     Ok(Arc::new(config))
 }
 
+/// Longest wait for a connection to the bastion.
+pub const CONNECT_WITHIN: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// The client of hop 1 and of the direct door: HTTPS only, and no
+/// redirect followed, so the API key, the ticket and the arguments of a
+/// call go to the bastion of `--url` or nowhere.
+pub fn http_client(tls: &rustls::ClientConfig) -> Result<reqwest::Client, String> {
+    reqwest::Client::builder()
+        .use_preconfigured_tls(tls.clone())
+        .https_only(true)
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(CONNECT_WITHIN)
+        .build()
+        .map_err(|e| format!("http client: {e}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

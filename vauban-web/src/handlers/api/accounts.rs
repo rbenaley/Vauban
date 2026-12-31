@@ -301,6 +301,15 @@ pub async fn update_user(
     // the pool is not pinned with two checkouts at once.
     drop(conn);
 
+    let closer = if old_is_active && new_is_active == Some(false) {
+        crate::services::session_termination::decided_by(&state, &auth_user.uuid).await
+    } else {
+        None
+    };
+    let noted =
+        crate::services::access_decision::stamp_account_closer(&state, target_user_id, closer)
+            .await;
+
     let pool_ref = &state.db_pool;
     // Locals named to avoid clashing with the `users::dsl::*` glob
     // imported at the top of this file (which brings the column tokens
@@ -315,7 +324,7 @@ pub async fn update_user(
     let req_phone_ref = &req_phone;
     let req_preferences_ref = &req_preferences;
 
-    let updated_user = run_serializable::<User, _>(pool_ref, move |c| {
+    let outcome = run_serializable::<User, _>(pool_ref, move |c| {
         let email_clone = req_email_ref.clone();
         let first_name_clone = req_first_name_ref.clone();
         let last_name_clone = req_last_name_ref.clone();
@@ -388,8 +397,13 @@ pub async fn update_user(
             Ok(updated)
         })
     })
-    .await
-    .map_err(|e| match e {
+    .await;
+    if let Err(e) = &outcome {
+        let error = crate::services::access_decision::database_error(e);
+        crate::services::access_decision::forget_account_closer(&state, &noted, closer, error)
+            .await;
+    }
+    let updated_user = outcome.map_err(|e| match e {
         CheckError::Violation(v) => AppError::Authorization(v.flash_message().to_string()),
         CheckError::Db(diesel::result::Error::NotFound) => {
             AppError::NotFound("User not found".to_string())
@@ -407,6 +421,7 @@ pub async fn update_user(
                 target_user_id,
                 &user_uuid_str,
                 "account_deactivated",
+                closer,
             )
             .await;
         } else if !old_is_active && new_active {

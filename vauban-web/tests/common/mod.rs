@@ -27,6 +27,39 @@ use vauban_web::{
     services::rate_limit::RateLimiter,
 };
 
+/// A public key as the asset page shows it (ADR 015), for a row that holds
+/// a sealed identity key: without one web takes the pair for a former one.
+pub fn identity_public_key() -> String {
+    use base64::Engine as _;
+    let pair = shared::composite_sig::CompositeSigningKey::from_seed(&[9; 64]);
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(pair.public_key().to_bytes())
+}
+
+/// For a layer tested alone: the request comes from an administrator, as the
+/// authentication and permission layers would say.
+pub async fn as_an_administrator(
+    mut req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    req.extensions_mut()
+        .insert(vauban_web::middleware::auth::AuthUser {
+            // Of nobody: the cuts of the other tests are not noted with it.
+            uuid: "administrator-of-a-layer-test".into(),
+            username: "admin".into(),
+            mfa_verified: true,
+            is_superuser: true,
+            is_staff: true,
+        });
+    req.extensions_mut()
+        .insert(vauban_web::auth::PermissionContext {
+            assets_manage: true,
+            access_rules_read: true,
+            groups_read: true,
+            ..Default::default()
+        });
+    next.run(req).await
+}
+
 /// Mapping compiled by [`TestApp::spawn_ldap_aggregation`].
 pub const TEST_AGGREGATION_MAPPING: &[u8] = b"\
 resolve user-attr memberOf\n\
@@ -88,7 +121,7 @@ impl vauban_web::services::vault_provenance::HostIdentityVerifier for StaticHost
 ///
 /// Answers `IacsTunnelOpen` with success, `IacsTunnelSnapshotRequest`
 /// with an empty entry list, and ignores terminate/health noise.
-/// Required after Lot A: connect-iacs is fail-closed when
+/// Required since connect-iacs is fail-closed when
 /// `AppState.proxy_iacs` is `None`.
 ///
 /// The client's response pump MUST run on a dedicated OS thread with
@@ -307,6 +340,478 @@ pub fn spawn_mock_proxy_db_recording() -> std::sync::Arc<vauban_web::ipc::ProxyD
 }
 
 /// Test application wrapper.
+/// Events a fake audit service received: type and details.
+pub type AuditLog =
+    std::sync::Arc<std::sync::Mutex<Vec<(shared::messages::AuditEventType, String)>>>;
+
+/// Plug a fake audit service into `state`: every event is recorded, and a
+/// critical one is acknowledged when `accept`, refused otherwise.
+pub fn fake_audit(state: &mut AppState, accept: bool) -> AuditLog {
+    fake_audit_with(state, move |_, _| accept)
+}
+
+/// `(outcome, reason, still_pending)` a [`FakeMcpProxy`] answers a decision
+/// (`approve` | `deny`) with; `None` = no answer.
+pub type HitlAnswer = fn(&str) -> Option<(&'static str, &'static str, bool)>;
+
+/// The proxy that applies every decision as asked.
+pub fn as_decided(decision: &str) -> Option<(&'static str, &'static str, bool)> {
+    use shared::mcp_hitl_outcome as said;
+    let done = if decision == "approve" {
+        said::APPROVED
+    } else {
+        said::DENIED
+    };
+    Some((done, "", false))
+}
+
+/// The proxy's end of web's pipe: keeps what web sends and answers the HITL
+/// decisions, as the real one does. Dropped, its pipe is closed.
+pub struct FakeMcpProxy {
+    pipe: std::sync::Arc<shared::ipc::IpcChannel>,
+    received: std::sync::Arc<std::sync::Mutex<Vec<shared::messages::Message>>>,
+    answer: std::sync::Arc<std::sync::Mutex<HitlAnswer>>,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    reader: Option<std::thread::JoinHandle<()>>,
+}
+
+impl FakeMcpProxy {
+    pub fn new(pipe: shared::ipc::IpcChannel) -> Self {
+        use shared::messages::Message;
+        let pipe = std::sync::Arc::new(pipe);
+        let received = std::sync::Arc::<std::sync::Mutex<Vec<Message>>>::default();
+        let answer = std::sync::Arc::new(std::sync::Mutex::new(as_decided as HitlAnswer));
+        let stop = std::sync::Arc::<std::sync::atomic::AtomicBool>::default();
+        let (own, kept) = (pipe.clone(), received.clone());
+        let (say, over) = (answer.clone(), stop.clone());
+        let reader = std::thread::spawn(move || {
+            while !std::sync::atomic::AtomicBool::load(&over, std::sync::atomic::Ordering::SeqCst) {
+                let Ok(msg) = own.try_recv() else {
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                    continue;
+                };
+                kept.lock().unwrap().push(msg.clone());
+                if let Message::McpHitlDecision {
+                    request_id,
+                    session_id,
+                    pending_id,
+                    decision,
+                    ..
+                } = msg
+                {
+                    let said = (*say.lock().unwrap())(&decision);
+                    if let Some((outcome, reason, still_pending)) = said {
+                        let _ = own.send(&Message::McpHitlOutcome {
+                            request_id,
+                            session_id,
+                            pending_id,
+                            outcome: outcome.into(),
+                            reason: reason.into(),
+                            still_pending,
+                        });
+                    }
+                }
+            }
+        });
+        Self {
+            pipe,
+            received,
+            answer,
+            stop,
+            reader: Some(reader),
+        }
+    }
+
+    pub fn send(&self, msg: &shared::messages::Message) -> shared::ipc::Result<()> {
+        self.pipe.send(msg)
+    }
+
+    pub fn answer_with(&self, answer: HitlAnswer) {
+        *self.answer.lock().unwrap() = answer;
+    }
+
+    /// What web sent since the last call.
+    pub fn take_received(&self) -> Vec<shared::messages::Message> {
+        std::mem::take(&mut *self.received.lock().unwrap())
+    }
+}
+
+impl Drop for FakeMcpProxy {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        if let Some(reader) = self.reader.take() {
+            let _ = reader.join();
+        }
+    }
+}
+
+/// [`fake_audit`] whose answer depends on the event: `decide(type,
+/// details)` acknowledges (`true`) or refuses it.
+pub fn fake_audit_deciding(
+    state: &mut AppState,
+    decide: impl Fn(&shared::messages::AuditEventType, &str) -> bool + Send + 'static,
+) -> AuditLog {
+    fake_audit_with(state, decide)
+}
+
+fn fake_audit_with(
+    state: &mut AppState,
+    decide: impl Fn(&shared::messages::AuditEventType, &str) -> bool + Send + 'static,
+) -> AuditLog {
+    use shared::messages::Message;
+    let (web_side, audit_side) = shared::ipc::IpcChannel::pair().unwrap();
+    let client =
+        vauban_web::ipc::AuditClient::new(web_side.read_fd(), web_side.write_fd()).unwrap();
+    std::mem::forget(web_side);
+    let pump = std::sync::Arc::clone(&client);
+    tokio::spawn(async move { pump.process_incoming().await });
+    state.audit_client = Some(client);
+    let log: AuditLog = std::sync::Arc::default();
+    let seen = std::sync::Arc::clone(&log);
+    std::thread::spawn(move || {
+        while let Ok(msg) = audit_side.recv() {
+            let reply = match msg {
+                Message::AuditEvent {
+                    timestamp,
+                    event_type,
+                    details,
+                    ..
+                } => {
+                    let accept = decide(&event_type, &details);
+                    seen.lock().unwrap().push((event_type, details));
+                    if accept {
+                        Message::AuditAck { timestamp }
+                    } else {
+                        Message::AuditNack {
+                            timestamp,
+                            error: "refused by the test".into(),
+                        }
+                    }
+                }
+                _ => continue,
+            };
+            if audit_side.send(&reply).is_err() {
+                break;
+            }
+        }
+    });
+    log
+}
+
+/// Point `config` at `VAUBAN_TEST_DATABASE_URL` when it is set: two runs on
+/// one database erase each other's rows. The tests empty the database they
+/// use, so only one named `vauban_test*` is taken; `DATABASE_URL`, which a
+/// shell may set to a real one, is not read.
+pub fn use_given_database(config: &mut Config) {
+    let Ok(url) = std::env::var("VAUBAN_TEST_DATABASE_URL") else {
+        return;
+    };
+    let name = url.rsplit('/').next().unwrap_or_default();
+    assert!(
+        name.starts_with("vauban_test"),
+        "VAUBAN_TEST_DATABASE_URL must name a vauban_test* database, not `{name}`"
+    );
+    config.database.url = url.into();
+}
+
+/// An asset's `connection_config` as stored now.
+pub async fn config_of(
+    app: &TestApp,
+    asset: &vauban_web::models::asset::Asset,
+) -> serde_json::Value {
+    use diesel::{ExpressionMethods, QueryDsl};
+    use diesel_async::RunQueryDsl;
+    use vauban_web::schema::assets;
+    let mut conn = app.get_conn().await;
+    assets::table
+        .filter(assets::id.eq(asset.id))
+        .select(assets::connection_config)
+        .first(&mut conn)
+        .await
+        .unwrap()
+}
+
+/// The flash messages a redirect carries (the cookie is base64 JSON,
+/// then a signature).
+pub fn flash_of(r: &axum_test::TestResponse) -> String {
+    use base64::Engine;
+    r.headers()
+        .get_all(axum::http::header::SET_COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .filter_map(|c| c.strip_prefix("__vauban_flash="))
+        .filter_map(|c| c.split(['.', ';']).next())
+        .filter_map(|b| {
+            base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .decode(b)
+                .or_else(|_| base64::engine::general_purpose::STANDARD.decode(b))
+                .ok()
+        })
+        .map(|raw| String::from_utf8_lossy(&raw).into_owned())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// A row held `FOR NO KEY UPDATE` by another connection, to make a write
+/// lose its race on purpose (an `UPDATE` waits on it; an insert whose
+/// foreign key points at the row does not): take the row, start the write under test, wait
+/// until it waits on the lock ([`RowHold::wait_for_waiter`]), change the
+/// row on [`RowHold::conn`], then [`RowHold::commit`]. The write then finds
+/// the row changed, in that order every run.
+pub struct RowHold {
+    conn: vauban_web::db::DbConnection,
+    watch: vauban_web::db::DbConnection,
+}
+
+/// One statement [`RowHold::cancel_waiter`] found waiting on the lock.
+#[derive(diesel::QueryableByName, PartialEq)]
+struct Statement {
+    #[diesel(sql_type = diesel::sql_types::Integer)]
+    pid: i32,
+    #[diesel(sql_type = diesel::sql_types::Nullable<diesel::sql_types::Text>)]
+    since: Option<String>,
+    #[diesel(sql_type = diesel::sql_types::Bool)]
+    sent: bool,
+}
+
+impl RowHold {
+    /// Lock row `id` of `table` (a fixed table name from the test).
+    pub async fn take(app: &TestApp, table: &str, id: impl Into<i64>) -> Self {
+        use diesel_async::RunQueryDsl;
+        let mut conn = app.get_conn().await;
+        diesel::sql_query("BEGIN").execute(&mut conn).await.unwrap();
+        diesel::sql_query(format!(
+            "SELECT id FROM {table} WHERE id = $1 FOR NO KEY UPDATE"
+        ))
+        .bind::<diesel::sql_types::BigInt, _>(id.into())
+        .execute(&mut conn)
+        .await
+        .unwrap();
+        let watch = app.get_conn().await;
+        Self { conn, watch }
+    }
+
+    /// Lock row `id` of `table` against its foreign keys too: a statement
+    /// that names the row runs, then waits for the check of its key.
+    pub async fn take_key(app: &TestApp, table: &str, id: i32) -> Self {
+        use diesel_async::RunQueryDsl;
+        let mut hold = Self::take(app, table, id).await;
+        diesel::sql_query(format!("SELECT id FROM {table} WHERE id = $1 FOR UPDATE"))
+            .bind::<diesel::sql_types::Integer, _>(id)
+            .execute(&mut hold.conn)
+            .await
+            .unwrap();
+        hold
+    }
+
+    /// Lock the rows `select` finds (a fixed text of the test, ended by `id`).
+    pub async fn lock_rows(&mut self, select: &str, id: i32) {
+        use diesel_async::RunQueryDsl;
+        diesel::sql_query(format!("{select}{id} FOR UPDATE"))
+            .execute(&mut self.conn)
+            .await
+            .unwrap();
+    }
+
+    /// Lock the whole `table` (a fixed table name from the test) `ACCESS
+    /// EXCLUSIVE`: every statement on it, reads included, waits until
+    /// [`RowHold::commit`]. Pair with [`RowHold::cancel_waiter`] to make
+    /// one query of a request fail with a database error.
+    pub async fn lock_table(app: &TestApp, table: &str) -> Self {
+        use diesel_async::RunQueryDsl;
+        let mut conn = app.get_conn().await;
+        diesel::sql_query("BEGIN").execute(&mut conn).await.unwrap();
+        diesel::sql_query(format!("LOCK TABLE {table} IN ACCESS EXCLUSIVE MODE"))
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        let watch = app.get_conn().await;
+        Self { conn, watch }
+    }
+
+    /// Wait until a statement starting with `prefix` waits on the lock,
+    /// then cancel it (`pg_cancel_backend`): the code under test gets a
+    /// database error from that statement, and its connection stays usable.
+    pub async fn cancel_waiter(&mut self, prefix: &str) {
+        use diesel_async::RunQueryDsl;
+        self.wait_for_waiter(prefix).await;
+        let pattern = format!("{prefix}%");
+        // A cancel is a signal: until the statement has left the lock, the
+        // next call would find it again and cancel it instead of its own.
+        let waiting = "FROM pg_stat_activity WHERE datname = current_database() \
+             AND wait_event_type = 'Lock' AND query ILIKE $1";
+        let hit: Vec<Statement> = diesel::sql_query(format!(
+            "SELECT pid, xact_start::text AS since, pg_cancel_backend(pid) AS sent {waiting}"
+        ))
+        .bind::<diesel::sql_types::Text, _>(&pattern)
+        .load(&mut self.watch)
+        .await
+        .unwrap();
+        assert!(hit.iter().all(|s| s.sent));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let still: Vec<Statement> = diesel::sql_query(format!(
+                "SELECT pid, xact_start::text AS since, true AS sent {waiting}"
+            ))
+            .bind::<diesel::sql_types::Text, _>(&pattern)
+            .load(&mut self.watch)
+            .await
+            .unwrap();
+            if !still.iter().any(|s| hit.contains(s)) {
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "`{prefix}` was not cancelled"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    }
+
+    /// Release the row to the statement waiting on it, and hold it again
+    /// right behind that statement: the next holder queues on the row
+    /// before it is released, so the code under test cannot write in
+    /// between. Returns the next hold.
+    pub async fn pass_on(self, app: &TestApp, table: &str, id: i32) -> Self {
+        let mut prev = self;
+        let release = async move {
+            prev.wait_for_waiter(&format!("SELECT id FROM {table}"))
+                .await;
+            prev.commit().await;
+        };
+        let (next, ()) = tokio::join!(Self::take(app, table, id), release);
+        next
+    }
+
+    /// Wait until a statement starting with `prefix` (`UPDATE "assets"`)
+    /// waits on a lock; panics after 5 s.
+    pub async fn wait_for_waiter(&mut self, prefix: &str) {
+        self.wait_for_waiters(prefix, 1).await;
+    }
+
+    /// Wait until `n` statements starting with `prefix` wait on a lock.
+    pub async fn wait_for_waiters(&mut self, prefix: &str, n: i64) {
+        use diesel_async::RunQueryDsl;
+        #[derive(diesel::QueryableByName)]
+        struct Waiting {
+            #[diesel(sql_type = diesel::sql_types::BigInt)]
+            n: i64,
+        }
+        for _ in 0..500 {
+            let w: Waiting = diesel::sql_query(
+                "SELECT count(*) AS n FROM pg_stat_activity \
+                 WHERE datname = current_database() AND wait_event_type = 'Lock' \
+                 AND query ILIKE $1",
+            )
+            .bind::<diesel::sql_types::Text, _>(format!("{prefix}%"))
+            .get_result(&mut self.watch)
+            .await
+            .unwrap();
+            if w.n >= n {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        #[derive(diesel::QueryableByName)]
+        struct Activity {
+            #[diesel(sql_type = diesel::sql_types::Text)]
+            q: String,
+        }
+        let seen: Vec<Activity> = diesel::sql_query(
+            "SELECT coalesce(wait_event_type, '-') || ' ' || coalesce(state, '-') || ' ' \
+             || left(query, 120) AS q FROM pg_stat_activity \
+             WHERE datname = current_database() AND pid <> pg_backend_pid()",
+        )
+        .load(&mut self.watch)
+        .await
+        .unwrap_or_default();
+        let seen: Vec<String> = seen.into_iter().map(|a| a.q).collect();
+        panic!("{n} statement(s) `{prefix}` never waited on the held row; seen: {seen:#?}");
+    }
+
+    /// Wait until a statement starting with `prefix` waits on a lock and
+    /// return when it started (`query_start`): two waits of one statement
+    /// give the same value, two statements of one connection do not.
+    pub async fn waiter_started(&mut self, prefix: &str) -> String {
+        use diesel::OptionalExtension;
+        use diesel_async::RunQueryDsl;
+        #[derive(diesel::QueryableByName)]
+        struct Started {
+            #[diesel(sql_type = diesel::sql_types::Text)]
+            at: String,
+        }
+        for _ in 0..500 {
+            let row: Option<Started> = diesel::sql_query(
+                "SELECT max(query_start)::text AS at FROM pg_stat_activity \
+                 WHERE datname = current_database() AND wait_event_type = 'Lock' \
+                 AND query ILIKE $1 HAVING count(*) > 0",
+            )
+            .bind::<diesel::sql_types::Text, _>(format!("{prefix}%"))
+            .get_result(&mut self.watch)
+            .await
+            .optional()
+            .unwrap();
+            if let Some(row) = row {
+                return row.at;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        // Panics with what was seen instead.
+        self.wait_for_waiter(prefix).await;
+        unreachable!("a waiter appeared only after the deadline")
+    }
+
+    /// The connection holding the row, to change it before the commit.
+    pub fn conn(&mut self) -> &mut vauban_web::db::DbConnection {
+        &mut self.conn
+    }
+
+    /// Commit the change: the waiting write goes on and finds it.
+    pub async fn commit(mut self) {
+        use diesel_async::RunQueryDsl;
+        diesel::sql_query("COMMIT")
+            .execute(&mut self.conn)
+            .await
+            .unwrap();
+    }
+}
+
+/// Make the next `n` compare-and-swap writes of asset `id` lose: each
+/// `UPDATE "assets"` waits on the held row while another writer changes
+/// its `connection_config`, then finds the row changed. `hold` is taken
+/// before the code under test starts.
+///
+/// A write that lost can queue on the row once more while it rechecks
+/// the new version (it re-locks it): that is the same statement (same
+/// `query_start`), already lost whatever happens next, so the row is only
+/// passed on, and not counted again.
+pub async fn lose_asset_writes(mut hold: RowHold, app: &TestApp, id: i32, n: usize) {
+    use diesel_async::RunQueryDsl;
+    let mut last: Option<String> = None;
+    let mut lost = 0;
+    loop {
+        let started = hold.waiter_started("UPDATE \"assets\"").await;
+        if last.as_deref() != Some(started.as_str()) {
+            diesel::sql_query(
+                "UPDATE assets SET connection_config = connection_config \
+                 || jsonb_build_object('concurrent_write', $2) WHERE id = $1",
+            )
+            .bind::<diesel::sql_types::Integer, _>(id)
+            .bind::<diesel::sql_types::Integer, _>(lost as i32)
+            .execute(hold.conn())
+            .await
+            .unwrap();
+            last = Some(started);
+            lost += 1;
+            if lost == n {
+                hold.commit().await;
+                return;
+            }
+        }
+        hold = hold.pass_on(app, "assets", id).await;
+    }
+}
+
 pub struct TestApp {
     pub server: TestServer,
     pub db_pool: DbPool,
@@ -623,6 +1128,7 @@ impl TestApp {
             Self::config_dir(),
             Environment::Testing
         ));
+        use_given_database(&mut config);
 
         // `DATABASE_URL` wins over `config/testing.toml`, as it does in
         // the suites of vauban-access and vauban-supervisor. Runs on
@@ -706,7 +1212,7 @@ impl TestApp {
         let iacs_recording_telemetry =
             vauban_web::services::system_health::IacsRecordingTelemetry::default();
 
-        // Lot A removed the in-process IACS sshd fallback: connect-iacs is
+        // The in-process IACS sshd fallback is gone: connect-iacs is
         // fail-closed without `proxy_iacs`. Install a long-lived mock that
         // ACKs `IacsTunnelOpen` / empty Snapshot so E2E connect/status/
         // countdown tests exercise the real handler path.
@@ -1257,6 +1763,10 @@ pub fn build_test_router(state: AppState) -> Router {
             "/sessions/recordings/{uuid}/download",
             get(handlers::web::download_recording),
         )
+        .route(
+            "/recordings/{session_uuid}/session.cast",
+            get(handlers::web::serve_ssh_recording),
+        )
         // Journal of an SFTP session, as a table. `admin_view`, 404
         // otherwise.
         .route(
@@ -1310,6 +1820,10 @@ pub fn build_test_router(state: AppState) -> Router {
                 .route(
                     "/contestations/{uuid}/claim",
                     post(handlers::web::contestation_claim_web),
+                )
+                .route(
+                    "/contestations/{uuid}/take-over",
+                    post(handlers::web::contestation_take_over_web),
                 )
                 .route(
                     "/contestations/{uuid}/uphold",
@@ -1483,6 +1997,10 @@ pub fn build_test_router(state: AppState) -> Router {
                 .route(
                     "/{uuid}/approve-mcp-tools",
                     post(handlers::web::approve_mcp_tools_web),
+                )
+                .route(
+                    "/{uuid}/disapprove-mcp-tool",
+                    post(handlers::web::disapprove_mcp_tool_web),
                 )
                 .route_layer(axum::middleware::from_fn(
                     middleware::require_assets_manage::require_assets_manage,
@@ -1872,6 +2390,10 @@ pub fn build_test_router(state: AppState) -> Router {
 
     web_routes
         .merge(api_routes)
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            middleware::run_to_end::run_to_end,
+        ))
         // Fallback handler for unmatched routes
         .fallback(handlers::web::fallback_handler)
         // Audit middleware (injects RequestId extension required by

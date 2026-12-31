@@ -1305,6 +1305,7 @@ async fn terminating_a_sql_session_pushes_the_close_to_the_proxy() {
         &app.app_state,
         &session,
         "terminated",
+        None,
     )
     .await
     .expect("terminate");
@@ -1323,6 +1324,51 @@ async fn terminating_a_sql_session_pushes_the_close_to_the_proxy() {
             .unwrap()
     };
     assert_eq!(status, "terminated");
+
+    test_db::cleanup(&mut conn).await;
+}
+
+/// A SQL connection names its journal when the proxy starts it: a
+/// termination keeps that location instead of computing another one.
+#[tokio::test]
+#[serial]
+async fn terminating_a_recorded_sql_session_keeps_its_named_journal() {
+    let app = TestApp::spawn_database().await;
+    assert!(app.app_state.config.recording.database_recording_enabled());
+    let mut conn = app.get_conn().await;
+    let f = Fixture::new(&mut conn, app, "db_term_named", "postgres", &["postgres"]).await;
+    let (id, _uuid) =
+        create_test_session_with_uuid(&mut conn, f.user.user.id, f.asset_id, "postgres", "active")
+            .await;
+    let named = "/var/vauban/recordings/sql/named-journal.jsonl";
+    let session: vauban_web::models::session::ProxySession = {
+        use vauban_web::schema::proxy_sessions as ps;
+        diesel::update(ps::table.filter(ps::id.eq(id)))
+            .set(ps::recording_path.eq(Some(named)))
+            .get_result(&mut conn)
+            .await
+            .unwrap()
+    };
+    vauban_web::services::session_termination::terminate_live_session(
+        &app.app_state,
+        &session,
+        "terminated",
+        None,
+    )
+    .await
+    .expect("terminate");
+    let (status, is_recorded, path): (String, bool, Option<String>) = {
+        use vauban_web::schema::proxy_sessions as ps;
+        ps::table
+            .filter(ps::id.eq(id))
+            .select((ps::status, ps::is_recorded, ps::recording_path))
+            .first(&mut conn)
+            .await
+            .unwrap()
+    };
+    assert_eq!(status, "terminated");
+    assert!(is_recorded);
+    assert_eq!(path.as_deref(), Some(named));
 
     test_db::cleanup(&mut conn).await;
 }

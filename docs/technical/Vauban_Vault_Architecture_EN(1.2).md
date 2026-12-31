@@ -23,6 +23,11 @@ Factual repayment for architecture scorecard §9.2 / §10.15 (no 1.3 bump).
 `proxy_db` (the SQL proxy), with `Decrypt{credentials}` only. No
 change of wire format, domain or key.
 
+**Amended:** 30 December 2026 (crates 1.0.0-rc.1) — §4.8: MCP secrets are
+`credentials` ciphertext like SSH, RDP and SQL ones, and the MCP proxy
+checks whose they are; `web` encrypts `credentials` but does not decrypt
+them. No change of wire format, domain or key.
+
 ---
 
 ## Table of Contents
@@ -579,7 +584,7 @@ supervisor handed it. Authorization is thus a pure function of
 `is_authorized(VaultPeer, &Message)` is an EXHAUSTIVE match with a
 `_ => false` catch-all (no fail-open arm). Only these couples are allowed:
 
-- `web`: `Encrypt{credentials, mfa, secrets}`, `Decrypt{credentials, secrets}`,
+- `web`: `Encrypt{credentials, mfa, secrets}`, `Decrypt{secrets}`,
   `MfaGenerate`, `MfaVerify`, `MfaGetSecret`. The `secrets` domain backs the
   organisational Vault Secrets store (Section 11); no other peer may touch it.
 - `auth`: `MfaVerify` only. Deliberately NOT `MfaGetSecret` nor
@@ -587,8 +592,10 @@ supervisor handed it. Authorization is thus a pure function of
   needs a yes/no on a submitted code.
 - `proxy_ssh`, `proxy_rdp`: `Decrypt{credentials}` (read-only).
 - `proxy_mcp`: `Decrypt{credentials}` only. This peer is a live client:
-  the leaf asks the vault to materialise the upstream bearer for a visit.
-  It cannot encrypt, and it cannot touch `mfa`, `secrets`, or `audit`.
+  the leaf asks the vault to materialise the upstream bearer and the
+  identity signing seed for a visit. It cannot encrypt, and it cannot
+  touch `mfa`, `secrets`, or `audit`. The vault does not check whose
+  secret it opens: see "What the vault does not check" below.
 - `proxy_db`: `Decrypt{credentials}` only. The SQL proxy asks for the
   password of the SQL role of an asset, and for the credential of the
   SSH gateway in front of it, at the moment it signs in. It requires
@@ -620,6 +627,30 @@ requires relaxing the vault. `proxy_mcp` and `proxy_db` are not in that
 set: they already send `Decrypt{credentials}`. The SQL proxy receives
 the credential of an asset as a vault envelope and decrypts it itself;
 `vauban-web` never forwards it a plaintext.
+
+#### What the vault does not check
+
+A `credentials` ciphertext says neither its protocol nor its asset, and the
+vault does not know the session it is opened for. So:
+
+- **Accepted limit.** A compromised proxy that may `Decrypt{credentials}`
+  (`proxy_ssh`, `proxy_rdp`, `proxy_mcp`, `proxy_db`) can open any SSH, RDP,
+  SQL or MCP secret whose ciphertext it holds.
+- **MCP.** `vauban-web` puts a label in front of an MCP secret before it is
+  encrypted (asset UUID and kind, `shared::mcp_secret`), and
+  `vauban-proxy-mcp` refuses an opened text whose label is not the one of
+  its session. A compromised web, which cannot decrypt `credentials`,
+  cannot put that label on an SSH password. See the MCP Architecture, §8,
+  "Secrets labelled for their asset".
+- **SSH, RDP and SQL** secrets carry no label and their proxies read none:
+  a compromised web can attach the ciphertext of one asset, an MCP one
+  included, to a session towards another.
+
+For a time MCP secrets were sealed for their asset by the vault itself, in
+two domains (`mcp_credentials`, `mcp_identity`). The service has neither
+these keys nor that format any more; only the offline
+`vauban-supervisor migrate-mcp-secrets` reads them
+(`vauban_vault::legacy_mcp_seal`), and `check_vault_authz.sh` keeps it so.
 
 #### Enforcement and observability
 
@@ -1158,6 +1189,15 @@ fn test_mfa_get_secret_from_encrypted() { ... }
 fn test_mfa_get_secret_rejects_plaintext_secret() { ... }
 ```
 
+MCP secrets: `proxy_mcp_decrypts_credentials_only`,
+`attack_web_decrypt_credentials_is_rejected`,
+`attack_the_former_mcp_doors_are_shut_for_every_peer` (the former domains
+are denied to every peer and the retired messages get no answer), and for the
+offline reader of the former format `secrets_written_by_the_former_release_open`,
+`attack_what_was_never_sealed_does_not_open` and
+`prop_a_former_seal_opens_for_its_asset_and_domain_only`. The other layers
+are in the MCP Architecture, §13.
+
 ### 9.6 Structural Tests (Compile-Time Guarantees)
 
 ```rust
@@ -1240,6 +1280,7 @@ Extend to all credential types with zero vault code changes (new domains only):
 | SSH password/key/passphrase | `credentials` | `assets.connection_config` (JSONB) |
 | Windows/RDP credentials | `credentials` | `assets.connection_config` (JSONB) |
 | Unix credentials | `credentials` | `assets.connection_config` (JSONB) |
+| MCP upstream secret and identity key | `credentials`, labelled for the asset (§4.8) | `assets.connection_config` (JSONB) |
 | LDAP/OIDC bind secrets | `credentials` | Auth service config |
 | Third-party application secrets | `external` | New `secrets` table via REST API |
 

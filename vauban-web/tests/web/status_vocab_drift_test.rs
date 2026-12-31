@@ -280,6 +280,7 @@ fn make_my_requests(status_filter: Option<String>) -> MyRequestsTemplate {
     MyRequestsTemplate {
         require_justification: false,
         iacs_connect_allowed: false,
+        mcp_connect_allowed: true,
         user_has_active_ews: false,
         title: "My Requests".to_string(),
         user: Some(admin_user()),
@@ -377,7 +378,7 @@ fn handlers_derive_status_filters_from_status_vocab() {
 }
 
 // ===================================================================
-// 5. SessionStatus family consts stay in lock-step (Lot D)
+// 5. SessionStatus family consts stay in lock-step
 // ===================================================================
 
 #[test]
