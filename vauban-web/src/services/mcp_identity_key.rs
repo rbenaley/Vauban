@@ -5,9 +5,9 @@
 //! pair, made when forwarding is first turned on: the seed is stored as
 //! vault ciphertext (`identity_signing_key`, a credential field, sealed by
 //! `encrypt_connection_config` like a password) and the public key in
-//! clear (`identity_public_key`) for the asset page. The seed is sealed
-//! for the asset in the `mcp_identity` vault domain: web only ever ships
-//! the ciphertext, and the proxy opens it for that asset only.
+//! clear (`identity_public_key`) for the asset page. The seed is encrypted
+//! with a label naming the asset (`shared::mcp_secret`): web only ever
+//! ships the ciphertext, and the proxy signs with it for that asset only.
 
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};

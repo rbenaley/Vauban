@@ -11,7 +11,7 @@ license.workspace = true
 workspace = true
 
 [dependencies]
-shared = { workspace = true, features = ["json-redact", "json-schema", "access-guard", "session-token", "tls-pin", "vault-bound"] }
+shared = { workspace = true, features = ["json-redact", "json-schema", "access-guard", "session-token", "tls-pin"] }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "signal", "net", "io-util", "time"] }
 libc.workspace = true
 hex = "0.4"
@@ -37,7 +37,9 @@ bytes = "1"
 chrono = { version = "0.4", default-features = false, features = ["std"] }
 
 [dev-dependencies]
-shared = { workspace = true, features = ["test-seams", "json-redact", "json-schema", "access-guard", "session-token", "tls-pin", "vault-bound"] }
+# The tests encrypt and open secrets with the vault's real keys.
+vauban-vault = { path = "../vauban-vault" }
+shared = { workspace = true, features = ["test-seams", "json-redact", "json-schema", "access-guard", "session-token", "tls-pin"] }
 proptest = "1"
 tokio = { workspace = true, features = ["test-util"] }
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }

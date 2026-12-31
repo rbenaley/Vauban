@@ -78,6 +78,10 @@ pub mod tls_pin;
 /// MCP access-rule callable set (mint + web preview — one copy).
 pub mod mcp_policy;
 
+/// The label an MCP secret carries inside its ciphertext: web writes it,
+/// proxy-mcp checks it, the supervisor migration adds it to old rows.
+pub mod mcp_secret;
+
 /// Mission Seal first-drift IAM knob (`access_rules.mcp_drift_iam`).
 pub mod mcp_drift_iam;
 

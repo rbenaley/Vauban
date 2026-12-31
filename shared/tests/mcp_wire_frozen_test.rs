@@ -352,29 +352,18 @@ fn mcp_messages() -> Vec<(&'static str, Message, u8, &'static str)> {
             151,
             "970173020102",
         ),
+        // Retired: the slots keep the later indices where they are.
         (
-            "VaultEncryptBound",
-            Message::VaultEncryptBound {
-                request_id: 7,
-                domain: "mcp_credentials".into(),
-                asset_id: "a".into(),
-                plaintext: shared::messages::SensitiveString::new("p".into()),
-            },
+            "RetiredVaultEncryptBound",
+            Message::RetiredVaultEncryptBound,
             152,
-            // index, id, "mcp_credentials", "a", "p"
-            "98070f6d63705f63726564656e7469616c7301610170",
+            "98",
         ),
         (
-            "VaultDecryptBound",
-            Message::VaultDecryptBound {
-                request_id: 7,
-                domain: "mcp_identity".into(),
-                asset_id: "a".into(),
-                ciphertext: "v1:x".into(),
-            },
+            "RetiredVaultDecryptBound",
+            Message::RetiredVaultDecryptBound,
             153,
-            // index, id, "mcp_identity", "a", "v1:x"
-            "99070c6d63705f6964656e7469747901610476313a78",
+            "99",
         ),
         (
             "McpRecordingSealed",

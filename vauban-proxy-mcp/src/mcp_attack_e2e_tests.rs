@@ -2699,6 +2699,7 @@ async fn attack_a_refusal_never_keeps_the_text_of_the_agent() {
     const SECRET: &str = "Plain-Marker-5521";
     let logged = Logged::default();
     use tracing_subscriber::layer::SubscriberExt;
+    crate::test_support::listen_on_every_thread();
     let subscriber = tracing_subscriber::registry().with(logged.clone());
     let _on = tracing::subscriber::set_default(subscriber);
 

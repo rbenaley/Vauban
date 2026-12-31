@@ -13,22 +13,22 @@
 //! Decrypt-only IPC client for vauban-vault (MCP mirror of proxy-ssh).
 //!
 //! SECURITY: vauban-web ships only vault ciphertext in
-//! `McpSessionOpen.credential_blob` and `McpSessionSigningKey.key_blob`,
-//! each sealed for one asset (`mcp_credentials` / `mcp_identity`, the asset
-//! UUID authenticated with the text). This client materialises them inside
-//! the Capsicum-sealed proxy address space, for the asset the session token
-//! names and nothing else. Authz: `VaultPeer::ProxyMcp` →
-//! `DecryptBound{mcp_credentials, mcp_identity}` only
-//! (`vauban-vault/src/authz.rs`); the shared `credentials` domain (SSH /
-//! RDP secrets) is out of its reach.
+//! `McpSessionOpen.credential_blob` and `McpSessionSigningKey.key_blob`.
+//! The vault opens any secret of the `credentials` domain (SSH, RDP, SQL
+//! and MCP ones) without knowing whose it is; authz: `VaultPeer::ProxyMcp`
+//! → `Decrypt{credentials}` only (`vauban-vault/src/authz.rs`). So this
+//! client reads the label inside the opened text (`shared::mcp_secret`)
+//! and gives back a secret only when it names the asset of the session
+//! token and what the secret is asked for: a compromised web can hand over
+//! any ciphertext, but cannot open one to label it. A text it refuses is
+//! wiped and never leaves this module.
 
 use crate::async_ipc::{AsyncIpcChannel, IpcError};
 use secrecy::{ExposeSecret, SecretString};
 use shared::ipc::IpcChannel;
+use shared::mcp_secret::{LabelError, unlabel};
 use shared::messages::Message;
-use shared::vault_envelope::{
-    BoundCheck, DOMAIN_MCP_CREDENTIALS, DOMAIN_MCP_IDENTITY, check_bound,
-};
+use shared::vault_envelope::is_vault_envelope;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -36,45 +36,35 @@ use std::time::Duration;
 use tokio::sync::{Mutex, oneshot};
 use tracing::{debug, error, info, warn};
 
-/// Why a secret saved before MCP secrets were bound is refused, and what
-/// the operator runs once to re-seal it.
+/// What the vault opens is for one of these (`bearer`, `identity_key` in
+/// the audit).
+pub use shared::mcp_secret::McpSecretKind as SecretKind;
+
+/// The vault domain of every asset secret.
+const DOMAIN: &str = "credentials";
+
+/// Why a secret without a label is refused, and what the operator runs
+/// once to label those saved before the upgrade.
 pub const SECRET_NOT_SEALED_FOR_ASSET: &str = "the secret is not sealed for this MCP asset \
 (saved before the upgrade, or taken from another asset): run `vauban-supervisor \
 migrate-mcp-secrets`, or enter the secret again";
 
-/// Why a secret sealed for another asset is refused.
+/// Why a secret labelled for another asset is refused.
 pub const SECRET_OF_ANOTHER_ASSET: &str = "the secret is sealed for another asset (refused)";
 
-/// Which secret of an open a refusal is about.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SecretKind {
-    /// `McpSessionOpen.credential_blob` / `McpDiscover.credential_blob`.
-    Bearer,
-    /// `McpSessionSigningKey.key_blob`.
-    IdentityKey,
-}
+/// Why the other secret of the asset is refused: its bearer as a signing
+/// key would sign with a text the MCP server knows, its signing key as a
+/// bearer would send the key.
+pub const SECRET_OF_ANOTHER_KIND: &str =
+    "the secret is this asset's other secret (upstream secret and identity key swapped, refused)";
 
-impl SecretKind {
-    /// The name the audit line gives the secret.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            SecretKind::Bearer => "bearer",
-            SecretKind::IdentityKey => "identity_key",
-        }
-    }
+/// Why a secret whose label cannot be read is refused.
+pub const SECRET_LABEL_UNREADABLE: &str =
+    "the label of the secret cannot be read (refused): enter the secret again";
 
-    fn domain(self) -> &'static str {
-        match self {
-            SecretKind::Bearer => DOMAIN_MCP_CREDENTIALS,
-            SecretKind::IdentityKey => DOMAIN_MCP_IDENTITY,
-        }
-    }
-}
-
-/// Reason code of a secret whose plaintext header names this asset but
-/// that the vault refuses to open (the sealed part was not sealed with
-/// it: a forged header over another ciphertext fails the AES-GCM tag).
-/// A forgery: a critical WORM line.
+/// Reason code of a secret the vault's key does not open: forged, damaged,
+/// or of another domain (an MCP secret not yet migrated from the former
+/// domains included). Audited as a forgery: a critical WORM line.
 pub const VAULT_REFUSED_SEAL: &str = "vault_refused_seal";
 
 /// Reason code of a secret the vault could not open for a reason other
@@ -88,29 +78,24 @@ pub const VAULT_ERROR: &str = "vault_error";
 /// the open fails closed and may be tried again.
 pub const VAULT_UNAVAILABLE: &str = "vault_unavailable";
 
-/// What an open reads when the vault refuses a secret's seal. The vault's
-/// own words go to the log only.
-pub const SECRET_SEAL_REFUSED: &str = "the vault cannot open the secret with this asset's key \
-(forged or damaged secret, refused): enter the secret again";
+/// What an open reads when the vault cannot open a secret with its key.
+/// The vault's own words go to the log only.
+pub const SECRET_SEAL_REFUSED: &str = "the vault cannot open the secret (forged, damaged, or \
+saved before the upgrade; refused): run `vauban-supervisor migrate-mcp-secrets`, or enter the \
+secret again";
 
 /// What an open reads first when the vault cannot answer; the detail
 /// (which way the pipe failed) follows.
 pub const VAULT_UNAVAILABLE_SENTENCE: &str = shared::mcp_policy::OPEN_VAULT_UNAVAILABLE;
 
-/// How the vault words a seal its key does not open: the AES-GCM tag
-/// failed (a header rewritten over another ciphertext, a secret of the
-/// other MCP domain), or the binding header names no asset or another
-/// one (`vauban-vault/src/keyring.rs`, `decrypt_bound`; pinned against the
-/// vault's source by a test here).
-const VAULT_SEAL_ERRORS: [&str; 2] = [
-    "crypto error: decryption failed",
-    "binding refused: ciphertext is ",
-];
+/// How the vault words a ciphertext its key does not open: the AES-GCM tag
+/// failed (pinned against the vault's source by a test here).
+const VAULT_SEAL_ERROR: &str = "crypto error: decryption failed";
 
 /// The vault's `error` says the seal does not open (a forgery), not that
 /// the vault could not try.
 fn is_seal_refusal(error: &str) -> bool {
-    VAULT_SEAL_ERRORS.iter().any(|p| error.starts_with(p))
+    error.starts_with(VAULT_SEAL_ERROR)
 }
 
 /// Longest an open waits for the vault to take one decrypt and answer it;
@@ -132,10 +117,11 @@ type Outgoing = (Message, oneshot::Sender<Result<(), String>>);
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SecretRefused {
     pub secret: SecretKind,
-    /// `missing`, `plaintext`, `not_sealed_for_asset`,
-    /// `sealed_for_another_asset` (key-free header check),
-    /// [`VAULT_REFUSED_SEAL`], [`VAULT_ERROR`] or [`VAULT_UNAVAILABLE`]
-    /// (the vault's answer, or its silence).
+    /// `missing`, `plaintext` (before any decrypt); `not_sealed_for_asset`,
+    /// `sealed_for_another_asset`, `wrong_secret_kind`, `unreadable_label`
+    /// (the label of the opened text); [`VAULT_REFUSED_SEAL`],
+    /// [`VAULT_ERROR`] or [`VAULT_UNAVAILABLE`] (the vault's answer, or its
+    /// silence).
     pub reason: &'static str,
     pub message: String,
 }
@@ -149,9 +135,10 @@ impl std::fmt::Display for SecretRefused {
 /// Why a secret could not be opened.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SecretError {
-    /// Refused by the header check or by the vault's seal check
-    /// ([`VAULT_REFUSED_SEAL`]): a forged or stale secret, audited by the
-    /// caller as a privilege escalation attempt.
+    /// Refused for what it is: no ciphertext, a ciphertext the vault's key
+    /// does not open ([`VAULT_REFUSED_SEAL`]), or a label that is not this
+    /// asset's and kind's. Audited by the caller as a privilege escalation
+    /// attempt.
     Refused(SecretRefused),
     /// The vault answered with an error that is not about the seal
     /// ([`VAULT_ERROR`]): the open fails closed, audited as no forgery.
@@ -182,60 +169,69 @@ impl From<SecretRefused> for SecretError {
     }
 }
 
-/// The ciphertext of `blob` when it is sealed for `asset_id`, read without
-/// any key. An empty blob is `Ok(None)`; plaintext, a shared-domain
-/// ciphertext (an SSH or RDP secret, or an MCP secret not yet re-sealed)
-/// and a ciphertext of another asset are refused before any decryption.
-pub fn sealed_for_asset(
-    secret: SecretKind,
-    blob: &[u8],
-    asset_id: &str,
-) -> Result<Option<String>, SecretRefused> {
-    let refuse = |reason, message: &str| SecretRefused {
-        secret,
-        reason,
-        message: message.to_string(),
-    };
-    let plaintext = match secret {
-        SecretKind::Bearer => "credential_blob is not a vault envelope (plaintext refused)",
-        SecretKind::IdentityKey => "the signing key is not vault ciphertext (refused)",
-    };
+/// The vault ciphertext in `blob`; an empty blob is `Ok(None)`, plaintext is
+/// refused. Whose secret it is, only the opened text says ([`labelled`]).
+fn ciphertext_of(secret: SecretKind, blob: &[u8]) -> Result<Option<&str>, SecretRefused> {
     if blob.is_empty() {
         return Ok(None);
     }
-    let Ok(ct) = std::str::from_utf8(blob) else {
-        return Err(refuse("plaintext", plaintext));
-    };
-    match check_bound(ct, asset_id) {
-        BoundCheck::ForAsset => Ok(Some(ct.to_string())),
-        BoundCheck::NotEnvelope => Err(refuse("plaintext", plaintext)),
-        BoundCheck::NotBound => Err(refuse("not_sealed_for_asset", SECRET_NOT_SEALED_FOR_ASSET)),
-        BoundCheck::OtherAsset => Err(refuse("sealed_for_another_asset", SECRET_OF_ANOTHER_ASSET)),
+    match std::str::from_utf8(blob) {
+        Ok(ct) if is_vault_envelope(ct) => Ok(Some(ct)),
+        _ => Err(SecretRefused {
+            secret,
+            reason: "plaintext",
+            message: match secret {
+                SecretKind::Bearer => "credential_blob is not a vault envelope (plaintext refused)",
+                SecretKind::IdentityKey => "the signing key is not vault ciphertext (refused)",
+            }
+            .to_string(),
+        }),
     }
 }
 
 /// The identity key of a visit that forwards identity: required.
-fn identity_key_for_asset(key_blob: &[u8], asset_id: &str) -> Result<String, SecretRefused> {
-    sealed_for_asset(SecretKind::IdentityKey, key_blob, asset_id)?.ok_or_else(|| SecretRefused {
+fn identity_ciphertext(key_blob: &[u8]) -> Result<&str, SecretRefused> {
+    ciphertext_of(SecretKind::IdentityKey, key_blob)?.ok_or_else(|| SecretRefused {
         secret: SecretKind::IdentityKey,
         reason: "missing",
         message: "no signing key arrived for this visit".to_string(),
     })
 }
 
-/// Check every secret of an open before the upstream is touched: the
-/// bearer, and the identity key when the visit forwards identity. Nothing
-/// is decrypted here.
+/// Check, without the vault, that every secret of an open is there and is
+/// ciphertext: the bearer, and the identity key when the visit forwards
+/// identity. Whose they are is checked when they are opened.
 pub fn check_open_secrets(
     credential_blob: &[u8],
     identity_key: Option<&[u8]>,
-    asset_id: &str,
 ) -> Result<(), SecretRefused> {
-    sealed_for_asset(SecretKind::Bearer, credential_blob, asset_id)?;
+    ciphertext_of(SecretKind::Bearer, credential_blob)?;
     if let Some(key) = identity_key {
-        identity_key_for_asset(key, asset_id)?;
+        identity_ciphertext(key)?;
     }
     Ok(())
+}
+
+/// The secret in an opened text, when its label names `asset_id` and
+/// `secret`. The refusal never holds any of the text.
+pub(crate) fn labelled<'a>(
+    secret: SecretKind,
+    opened: &'a str,
+    asset_id: &str,
+) -> Result<&'a str, SecretRefused> {
+    unlabel(opened, secret, asset_id).map_err(|e| {
+        let (reason, message) = match e {
+            LabelError::Unlabelled => ("not_sealed_for_asset", SECRET_NOT_SEALED_FOR_ASSET),
+            LabelError::OtherAsset => ("sealed_for_another_asset", SECRET_OF_ANOTHER_ASSET),
+            LabelError::WrongKind => ("wrong_secret_kind", SECRET_OF_ANOTHER_KIND),
+            LabelError::Unreadable => ("unreadable_label", SECRET_LABEL_UNREADABLE),
+        };
+        SecretRefused {
+            secret,
+            reason,
+            message: message.to_string(),
+        }
+    })
 }
 
 #[derive(Debug)]
@@ -244,10 +240,9 @@ struct DecryptOutcome {
     error: Option<String>,
 }
 
-/// What the vault's answer to one decrypt of `secret` means. The header
-/// said this asset; when the vault, holding the key, says the seal does
-/// not open, the caller audits a forgery (the vault's words stay out of
-/// the sentence). Any other error of the vault is no forgery.
+/// What the vault's answer to one decrypt of `secret` means. When its key
+/// does not open the ciphertext, the caller audits a forgery (the vault's
+/// words stay out of the sentence). Any other error of the vault is none.
 fn read_answer(secret: SecretKind, outcome: DecryptOutcome) -> Result<SecretString, SecretError> {
     match outcome {
         DecryptOutcome {
@@ -256,7 +251,7 @@ fn read_answer(secret: SecretKind, outcome: DecryptOutcome) -> Result<SecretStri
         } => Ok(SecretString::from(pt.into_inner())),
         DecryptOutcome { error: Some(e), .. } if is_seal_refusal(&e) => {
             let kind = secret.as_str();
-            warn!(kind, vault_error = %e, "vault refused a seal");
+            warn!(kind, vault_error = %e, "the vault's key does not open a secret");
             Err(SecretError::Refused(SecretRefused {
                 secret,
                 reason: VAULT_REFUSED_SEAL,
@@ -332,15 +327,26 @@ impl VaultDecryptClient {
         }
     }
 
-    /// Open a secret sealed for `asset_id` in one of the MCP domains. The
-    /// only decrypt this client sends: it never names a shared domain.
-    async fn decrypt_bound(
+    /// Open the ciphertext of `secret` and give it back only when its label
+    /// names `asset_id` and `secret`. The one way out of this client.
+    async fn open(
         &self,
         secret: SecretKind,
         asset_id: &str,
         ciphertext: &str,
+    ) -> Result<zeroize::Zeroizing<String>, SecretError> {
+        let opened = self.decrypt(secret, ciphertext).await?;
+        let own = labelled(secret, opened.expose_secret(), asset_id)?;
+        Ok(zeroize::Zeroizing::new(own.to_string()))
+    }
+
+    /// Ask the vault for the text of `ciphertext`, label included: for
+    /// [`Self::open`] only.
+    async fn decrypt(
+        &self,
+        secret: SecretKind,
+        ciphertext: &str,
     ) -> Result<SecretString, SecretError> {
-        let domain = secret.domain();
         let unavailable = |detail: &str| {
             SecretError::Unavailable(SecretRefused {
                 secret,
@@ -355,10 +361,9 @@ impl VaultDecryptClient {
             None => return Err(unavailable("vault connection closed")),
         };
 
-        let msg = Message::VaultDecryptBound {
+        let msg = Message::VaultDecrypt {
             request_id,
-            domain: domain.to_string(),
-            asset_id: asset_id.to_string(),
+            domain: DOMAIN.to_string(),
             ciphertext: ciphertext.to_string(),
         };
         // The write and the answer share one deadline.
@@ -379,17 +384,17 @@ impl VaultDecryptClient {
         };
         if let Err(e) = sent {
             self.forget(request_id).await;
-            warn!(request_id, domain, error = %e, "vault decrypt not sent");
+            warn!(request_id, error = %e, "vault decrypt not sent");
             return Err(unavailable(&e));
         }
-        debug!(request_id, domain, "VaultDecryptBound request sent");
+        debug!(request_id, "VaultDecrypt request sent");
 
         let outcome = match tokio::time::timeout_at(deadline_at, rx).await {
             Ok(Ok(outcome)) => outcome,
             Ok(Err(_)) => return Err(unavailable("vault response channel dropped")),
             Err(_elapsed) => {
                 self.forget(request_id).await;
-                warn!(request_id, domain, "vault did not answer a decrypt in time");
+                warn!(request_id, "vault did not answer a decrypt in time");
                 return Err(unavailable("vault did not answer in time"));
             }
         };
@@ -449,76 +454,47 @@ impl VaultDecryptClient {
 pub type UpstreamBearer = Arc<zeroize::Zeroizing<String>>;
 
 /// - Empty blob → `Ok(None)` (auth_type none / no upstream secret).
-/// - Non-empty → must be vault ciphertext sealed for `asset_id` in
-///   `mcp_credentials`; anything else is refused before the vault is asked
-///   (fail-closed), then the vault checks the seal: its refusal is a
-///   [`SecretError::Refused`] with [`VAULT_REFUSED_SEAL`].
+/// - Non-empty → vault ciphertext whose text is labelled as the bearer of
+///   `asset_id`; anything else is a [`SecretError::Refused`] (fail-closed).
 pub async fn materialise_upstream_bearer(
     vault: Option<&Arc<VaultDecryptClient>>,
     credential_blob: Vec<u8>,
     asset_id: &str,
 ) -> Result<Option<UpstreamBearer>, SecretError> {
-    let Some(ct) = sealed_for_asset(SecretKind::Bearer, &credential_blob, asset_id)? else {
+    let Some(ct) = ciphertext_of(SecretKind::Bearer, &credential_blob)? else {
         return Ok(None);
     };
     let vault = vault.ok_or_else(no_vault)?;
-    let secret = vault
-        .decrypt_bound(SecretKind::Bearer, asset_id, &ct)
-        .await?;
-    Ok(Some(Arc::new(zeroize::Zeroizing::new(
-        secret.expose_secret().to_string(),
-    ))))
+    let bearer = vault.open(SecretKind::Bearer, asset_id, ct).await?;
+    Ok(Some(Arc::new(bearer)))
 }
 
 /// The asset's identity signing seed from `McpSessionSigningKey.key_blob`:
-/// vault ciphertext sealed for `asset_id` in `mcp_identity`, decrypted here.
-/// A missing key, plaintext, a key of another asset or one not sealed for
-/// an asset, a key the vault refuses to open, or a vault that cannot
-/// answer is refused.
+/// vault ciphertext whose text is labelled as the identity key of
+/// `asset_id`. A missing key, plaintext, any other secret, one the vault
+/// cannot open, or a vault that cannot answer is refused.
 pub async fn materialise_identity_seed(
     vault: Option<&Arc<VaultDecryptClient>>,
     key_blob: Vec<u8>,
     asset_id: &str,
 ) -> Result<zeroize::Zeroizing<String>, SecretError> {
-    let ct = identity_key_for_asset(&key_blob, asset_id)?;
+    let ct = identity_ciphertext(&key_blob)?;
     let vault = vault.ok_or_else(no_vault)?;
-    let seed = vault
-        .decrypt_bound(SecretKind::IdentityKey, asset_id, &ct)
-        .await?;
-    Ok(zeroize::Zeroizing::new(seed.expose_secret().to_string()))
+    vault.open(SecretKind::IdentityKey, asset_id, ct).await
 }
 
 fn no_vault() -> SecretError {
     SecretError::Failed("vault client not available".into())
 }
 
-/// Test fixtures: a ciphertext shaped like one the vault sealed for an
-/// asset (the header is real, the sealed part is not: the test vaults
-/// answer without a key).
-#[cfg(test)]
-pub(crate) fn test_sealed_for(asset_id: &str) -> Vec<u8> {
-    use base64::Engine as _;
-    let mut raw = shared::vault_envelope::bound_header(asset_id)
-        .expect("canonical test asset id")
-        .to_vec();
-    raw.extend_from_slice(&[0x5a; 44]);
-    format!(
-        "v1:{}",
-        base64::engine::general_purpose::STANDARD.encode(raw)
-    )
-    .into_bytes()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::{credentials_vault, sealed, sealed_for, unlabelled};
     use shared::messages::SensitiveString;
 
     const ASSET_A: &str = "0f6c2a8e-1b2d-4c3e-9f4a-5b6c7d8e9f01";
     const ASSET_B: &str = "7a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d";
-
-    /// A shared-domain ciphertext (an SSH password): nonce first, no seal.
-    const SHARED_DOMAIN_CT: &[u8] = b"v1:CQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQk=";
 
     /// A vault that did not answer for `secret`, which way it failed.
     fn gone(secret: SecretKind, detail: &str) -> SecretError {
@@ -563,64 +539,105 @@ mod tests {
             SECRET_OF_ANOTHER_ASSET,
             "the secret is sealed for another asset (refused)"
         );
+        assert_eq!(
+            SECRET_OF_ANOTHER_KIND,
+            "the secret is this asset's other secret (upstream secret and identity key \
+             swapped, refused)"
+        );
+        assert_eq!(
+            SECRET_LABEL_UNREADABLE,
+            "the label of the secret cannot be read (refused): enter the secret again"
+        );
         assert_eq!(SecretKind::Bearer.as_str(), "bearer");
         assert_eq!(SecretKind::IdentityKey.as_str(), "identity_key");
     }
 
-    /// A shared-domain ciphertext or another asset's secret is refused with
-    /// no vault at all: nothing is decrypted.
+    /// SECURITY: the vault opens each of these, and none comes out: a
+    /// secret without a label (an SSH password, an MCP secret saved before
+    /// labels), another asset's, the asset's other secret, a label that
+    /// cannot be read. No refusal, nor the log, holds any of the text.
     #[tokio::test]
-    async fn a_secret_not_sealed_for_the_asset_is_refused_before_any_decrypt() {
-        let other = test_sealed_for(ASSET_B);
-        for (blob, why) in [
-            (SHARED_DOMAIN_CT.to_vec(), SECRET_NOT_SEALED_FOR_ASSET),
-            (other.clone(), SECRET_OF_ANOTHER_ASSET),
+    async fn attack_an_opened_secret_comes_out_for_its_asset_and_kind_only() {
+        let (_guard, logs) = crate::test_support::capture_logs();
+        let vault = credentials_vault();
+        let own = |kind| sealed(kind, ASSET_A, "s3cret");
+        for (kind, other) in [
+            (SecretKind::Bearer, SecretKind::IdentityKey),
+            (SecretKind::IdentityKey, SecretKind::Bearer),
         ] {
-            assert_eq!(
-                materialise_upstream_bearer(None, blob.clone(), ASSET_A)
-                    .await
-                    .unwrap_err()
-                    .to_string(),
-                why
-            );
-            assert_eq!(
-                materialise_identity_seed(None, blob, ASSET_A)
-                    .await
-                    .unwrap_err()
-                    .to_string(),
-                why
-            );
+            let open = |blob: Vec<u8>, asset: &'static str| {
+                let vault = Arc::clone(&vault);
+                async move {
+                    match kind {
+                        SecretKind::Bearer => {
+                            materialise_upstream_bearer(Some(&vault), blob, asset)
+                                .await
+                                .map(|b| b.unwrap().to_string())
+                        }
+                        SecretKind::IdentityKey => {
+                            materialise_identity_seed(Some(&vault), blob, asset)
+                                .await
+                                .map(|s| s.to_string())
+                        }
+                    }
+                }
+            };
+            assert_eq!(open(own(kind), ASSET_A).await, Ok("s3cret".to_string()));
+            for (blob, asset, reason, message) in [
+                (
+                    unlabelled("s3cret"),
+                    ASSET_A,
+                    "not_sealed_for_asset",
+                    SECRET_NOT_SEALED_FOR_ASSET,
+                ),
+                (
+                    own(kind),
+                    ASSET_B,
+                    "sealed_for_another_asset",
+                    SECRET_OF_ANOTHER_ASSET,
+                ),
+                // An asset id the token wrote otherwise is another asset.
+                (
+                    own(kind),
+                    "asset-a",
+                    "sealed_for_another_asset",
+                    SECRET_OF_ANOTHER_ASSET,
+                ),
+                (
+                    own(other),
+                    ASSET_A,
+                    "wrong_secret_kind",
+                    SECRET_OF_ANOTHER_KIND,
+                ),
+                (
+                    unlabelled("vauban-mcp-secret:v2:s3cret"),
+                    ASSET_A,
+                    "unreadable_label",
+                    SECRET_LABEL_UNREADABLE,
+                ),
+            ] {
+                let got = open(blob, asset).await.unwrap_err();
+                assert!(!format!("{got:?}").contains("s3cret"));
+                assert_eq!(
+                    got,
+                    SecretError::Refused(SecretRefused {
+                        secret: kind,
+                        reason,
+                        message: message.to_string(),
+                    })
+                );
+            }
         }
-        // An asset id the open could not bind refuses its own secret too.
-        assert_eq!(
-            materialise_upstream_bearer(None, other, "asset-b")
-                .await
-                .unwrap_err()
-                .to_string(),
-            SECRET_OF_ANOTHER_ASSET
-        );
+        assert!(!logs.text().contains("s3cret"));
     }
 
     #[test]
     fn check_open_secrets_names_the_refused_secret() {
-        let ok = test_sealed_for(ASSET_A);
-        assert_eq!(check_open_secrets(&ok, Some(&ok), ASSET_A), Ok(()));
-        assert_eq!(check_open_secrets(&[], None, ASSET_A), Ok(()));
-        let r = check_open_secrets(SHARED_DOMAIN_CT, None, ASSET_A).unwrap_err();
-        assert_eq!(
-            (r.secret, r.reason, r.to_string().as_str()),
-            (
-                SecretKind::Bearer,
-                "not_sealed_for_asset",
-                SECRET_NOT_SEALED_FOR_ASSET
-            )
-        );
-        let r = check_open_secrets(&ok, Some(&test_sealed_for(ASSET_B)), ASSET_A).unwrap_err();
-        assert_eq!(
-            (r.secret, r.reason),
-            (SecretKind::IdentityKey, "sealed_for_another_asset")
-        );
-        let r = check_open_secrets(&ok, Some(&[]), ASSET_A).unwrap_err();
+        // Whose secret it is, only the opened text says.
+        let ok = unlabelled("root-password");
+        assert_eq!(check_open_secrets(&ok, Some(&ok)), Ok(()));
+        assert_eq!(check_open_secrets(&[], None), Ok(()));
+        let r = check_open_secrets(&ok, Some(&[])).unwrap_err();
         assert_eq!(
             (r.secret, r.reason, r.message.as_str()),
             (
@@ -629,8 +646,10 @@ mod tests {
                 "no signing key arrived for this visit"
             )
         );
-        let r = check_open_secrets(b"Bearer sk", None, ASSET_A).unwrap_err();
+        let r = check_open_secrets(b"Bearer sk", None).unwrap_err();
         assert_eq!((r.secret, r.reason), (SecretKind::Bearer, "plaintext"));
+        let r = check_open_secrets(&ok, Some(b"seed")).unwrap_err();
+        assert_eq!((r.secret, r.reason), (SecretKind::IdentityKey, "plaintext"));
     }
 
     #[tokio::test]
@@ -645,7 +664,7 @@ mod tests {
                 vec![0xff, 0xfe],
                 "the signing key is not vault ciphertext (refused)",
             ),
-            (test_sealed_for(ASSET_A), "vault client not available"),
+            (sealed_for(ASSET_A), "vault client not available"),
         ] {
             assert_eq!(
                 materialise_identity_seed(None, blob, ASSET_A)
@@ -659,7 +678,7 @@ mod tests {
 
     #[tokio::test]
     async fn envelope_without_vault_refused() {
-        let err = materialise_upstream_bearer(None, test_sealed_for(ASSET_A), ASSET_A)
+        let err = materialise_upstream_bearer(None, sealed_for(ASSET_A), ASSET_A)
             .await
             .expect_err("must need vault");
         assert_eq!(
@@ -668,89 +687,33 @@ mod tests {
         );
     }
 
-    /// The only decrypt the proxy sends: the bound verb, an MCP domain, the
-    /// asset of the open. Never the shared credentials domain. The vault
-    /// thread only records and answers; every check runs in the test body
-    /// (an assert in the thread would stop the vault and hang the test).
+    /// The only decrypt the proxy sends names the `credentials` domain and
+    /// carries the ciphertext as web gave it.
     #[tokio::test]
-    async fn decrypt_round_trip_names_the_mcp_domain_and_the_asset() {
+    async fn the_proxy_asks_the_vault_in_the_credentials_domain() {
         let (client_ch, vault_ch) = IpcChannel::pair().unwrap();
         let client = VaultDecryptClient::new(client_ch).unwrap();
-        tokio::spawn(Arc::clone(&client).process_incoming());
-        let sealed = test_sealed_for(ASSET_A);
-        let expect_ct = String::from_utf8(sealed.clone()).unwrap();
-
-        let vault_handle = tokio::task::spawn_blocking(move || {
-            let answers = [
-                Ok("upstream-bearer"),
-                Ok("identity-seed"),
-                Err("binding refused: ciphertext is sealed for another asset"),
-            ];
-            let mut seen = Vec::new();
-            for answer in answers {
-                let Ok(req) = vault_ch.recv() else { break };
-                if let Message::VaultDecryptBound { request_id, .. } = &req {
-                    let (plaintext, error) = match answer {
-                        Ok(p) => (Some(SensitiveString::new(p.to_string())), None),
-                        Err(e) => (None, Some(e.to_string())),
-                    };
-                    let _ = vault_ch.send(&Message::VaultDecryptResponse {
-                        request_id: *request_id,
-                        plaintext,
-                        error,
-                    });
-                }
-                seen.push(req);
-            }
-            seen
+        let blobs = [sealed_for(ASSET_A), unlabelled("seed")];
+        let want = blobs.clone().map(|b| String::from_utf8(b).unwrap());
+        let vault = tokio::task::spawn_blocking(move || {
+            let asked = [vault_ch.recv().unwrap(), vault_ch.recv().unwrap()];
+            drop(vault_ch);
+            asked
         });
-
-        let run = async {
-            let got = materialise_upstream_bearer(Some(&client), sealed.clone(), ASSET_A)
-                .await
-                .expect("decrypt ok");
-            assert_eq!(got.as_deref().map(|b| b.as_str()), Some("upstream-bearer"));
-            let seed = materialise_identity_seed(Some(&client), sealed.clone(), ASSET_A)
-                .await
-                .expect("decrypt ok");
-            assert_eq!(seed.as_str(), "identity-seed");
-            // The vault refuses: an audited refusal naming the vault's reason.
-            assert_eq!(
-                materialise_upstream_bearer(Some(&client), sealed, ASSET_A)
-                    .await
-                    .unwrap_err(),
-                SecretError::Refused(SecretRefused {
-                    secret: SecretKind::Bearer,
-                    reason: "vault_refused_seal",
-                    message: SECRET_SEAL_REFUSED.into(),
-                })
-            );
-        };
-        tokio::time::timeout(std::time::Duration::from_secs(5), run)
-            .await
-            .expect("the vault answered every request");
-        let seen = vault_handle.await.unwrap();
-        let named: Vec<(String, String, String)> = seen
-            .into_iter()
-            .map(|m| match m {
-                Message::VaultDecryptBound {
-                    domain,
-                    asset_id,
-                    ciphertext,
-                    ..
-                } => (domain, asset_id, ciphertext),
-                other => panic!("expected VaultDecryptBound, got {other:?}"),
-            })
-            .collect();
-        let want = |d: &str| (d.to_string(), ASSET_A.to_string(), expect_ct.clone());
-        assert_eq!(
-            named,
-            [
-                want("mcp_credentials"),
-                want("mcp_identity"),
-                want("mcp_credentials")
-            ]
+        let reader = tokio::spawn(Arc::clone(&client).process_incoming());
+        let [bearer, seed] = blobs;
+        let _ = tokio::join!(
+            materialise_upstream_bearer(Some(&client), bearer, ASSET_A),
+            materialise_identity_seed(Some(&client), seed, ASSET_A),
         );
+        let asked = vault.await.unwrap().map(|m| match m {
+            Message::VaultDecrypt {
+                domain, ciphertext, ..
+            } => (domain, ciphertext),
+            other => panic!("expected VaultDecrypt, got {other:?}"),
+        });
+        assert_eq!(asked, want.map(|ct| ("credentials".to_string(), ct)));
+        reader.await.unwrap();
     }
 
     /// Attack: the proxy restarts while the vault is slow. The secret of
@@ -762,20 +725,24 @@ mod tests {
         let client = VaultDecryptClient::new(client_ch).unwrap();
         tokio::spawn(Arc::clone(&client).process_incoming());
         let vault = tokio::task::spawn_blocking(move || {
-            let Ok(Message::VaultDecryptBound { request_id, .. }) = vault_ch.recv() else {
+            let Ok(Message::VaultDecrypt { request_id, .. }) = vault_ch.recv() else {
                 return vault_ch;
+            };
+            let label = |s: &str| {
+                let text = shared::mcp_secret::label(SecretKind::Bearer, ASSET_A, s);
+                text.unwrap().to_string()
             };
             let late = (1..=5).map(|id| (id, "another-server"));
             for (request_id, secret) in late.chain([(request_id, "own")]) {
                 let _ = vault_ch.send(&Message::VaultDecryptResponse {
                     request_id,
-                    plaintext: Some(SensitiveString::new(secret.to_string())),
+                    plaintext: Some(SensitiveString::new(label(secret))),
                     error: None,
                 });
             }
             vault_ch
         });
-        let got = materialise_upstream_bearer(Some(&client), test_sealed_for(ASSET_A), ASSET_A)
+        let got = materialise_upstream_bearer(Some(&client), sealed_for(ASSET_A), ASSET_A)
             .await
             .expect("decrypt ok");
         assert_eq!(got.as_deref().map(|b| b.as_str()), Some("own"));
@@ -789,7 +756,7 @@ mod tests {
         let (client_ch, vault_ch) = IpcChannel::pair().unwrap();
         let client = VaultDecryptClient::new(client_ch).unwrap();
         let reader = tokio::spawn(Arc::clone(&client).process_incoming());
-        let sealed = test_sealed_for(ASSET_A);
+        let sealed = sealed_for(ASSET_A);
         let waiting = {
             let client = Arc::clone(&client);
             let sealed = sealed.clone();
@@ -831,7 +798,7 @@ mod tests {
     #[tokio::test]
     async fn every_broken_vault_pipe_fails_the_decrypt() {
         let limit = std::time::Duration::from_secs(5);
-        let sealed = test_sealed_for(ASSET_A);
+        let sealed = sealed_for(ASSET_A);
 
         // The vault is gone before the request is written.
         let (client_ch, vault_ch) = IpcChannel::pair().unwrap();
@@ -851,7 +818,7 @@ mod tests {
         let client = VaultDecryptClient::new(client_ch).unwrap();
         tokio::spawn(Arc::clone(&client).process_incoming());
         let vault = tokio::task::spawn_blocking(move || {
-            if let Ok(Message::VaultDecryptBound { request_id, .. }) = vault_ch.recv() {
+            if let Ok(Message::VaultDecrypt { request_id, .. }) = vault_ch.recv() {
                 let _ = vault_ch.send(&Message::VaultDecryptResponse {
                     request_id,
                     plaintext: None,
@@ -897,13 +864,13 @@ mod tests {
         );
     }
 
-    /// A test vault answering every bound decrypt with `error`.
+    /// A test vault answering every decrypt with `error`.
     fn erring_vault(error: &'static str) -> Arc<VaultDecryptClient> {
         let (client_ch, vault_ch) = IpcChannel::pair().unwrap();
         let client = VaultDecryptClient::new(client_ch).unwrap();
         tokio::spawn(Arc::clone(&client).process_incoming());
         std::thread::spawn(move || {
-            while let Ok(Message::VaultDecryptBound { request_id, .. }) = vault_ch.recv() {
+            while let Ok(Message::VaultDecrypt { request_id, .. }) = vault_ch.recv() {
                 let _ = vault_ch.send(&Message::VaultDecryptResponse {
                     request_id,
                     plaintext: None,
@@ -914,9 +881,8 @@ mod tests {
         client
     }
 
-    /// Only the vault's words for a seal its key does not open (the
-    /// AES-GCM tag, a binding header of no asset or another asset) are a
-    /// refused seal, audited as a forgery. Any other error (an unknown
+    /// Only the vault's words for a ciphertext its key does not open (the
+    /// AES-GCM tag) are a refused seal, audited as a forgery. Any other error (an unknown
     /// domain, a capability denied, an unknown key version, a malformed
     /// ciphertext) fails the open with `vault_error`, no forgery.
     #[tokio::test]
@@ -927,26 +893,17 @@ mod tests {
                 "crypto error: decryption failed (wrong key or tampered data)",
                 true,
             ),
-            (
-                "binding refused: ciphertext is sealed for another asset",
-                true,
-            ),
-            (
-                "binding refused: ciphertext is not sealed for an asset",
-                true,
-            ),
-            ("unknown domain: 'mcp_credentials'", false),
+            ("unknown domain: 'credentials'", false),
             ("unauthorized: vault capability denied", false),
-            ("unknown key version 9 for domain 'mcp_identity'", false),
+            ("unknown key version 9 for domain 'credentials'", false),
             ("invalid ciphertext format: invalid base64: x", false),
             ("crypto error: invalid ciphertext (too short)", false),
-            ("binding refused: asset id is not a canonical UUID", false),
             ("", false),
         ] {
             let vault = erring_vault(error);
             let got = tokio::time::timeout(
                 limit,
-                materialise_upstream_bearer(Some(&vault), test_sealed_for(ASSET_A), ASSET_A),
+                materialise_upstream_bearer(Some(&vault), sealed_for(ASSET_A), ASSET_A),
             )
             .await
             .unwrap()
@@ -986,7 +943,7 @@ mod tests {
         });
         let got = tokio::time::timeout(
             crate::test_support::WAIT_LIMIT,
-            materialise_identity_seed(Some(&client), test_sealed_for(ASSET_A), ASSET_A),
+            materialise_identity_seed(Some(&client), sealed_for(ASSET_A), ASSET_A),
         )
         .await
         .expect("the deadline answers");
@@ -1026,12 +983,8 @@ mod tests {
                     .unwrap()
                     .with_deadline(Duration::from_millis(100));
                 let big = "A".repeat(200 * 1024);
-                let first = client
-                    .decrypt_bound(SecretKind::Bearer, ASSET_A, &big)
-                    .await;
-                let second = client
-                    .decrypt_bound(SecretKind::IdentityKey, ASSET_A, "v1:AAAA")
-                    .await;
+                let first = client.decrypt(SecretKind::Bearer, &big).await;
+                let second = client.decrypt(SecretKind::IdentityKey, "v1:AAAA").await;
                 let forgotten = client
                     .pending_requests
                     .lock()
@@ -1066,7 +1019,7 @@ mod tests {
         let client = with(full_tx);
         assert_eq!(
             client
-                .decrypt_bound(SecretKind::Bearer, ASSET_A, "v1:AAAA")
+                .decrypt(SecretKind::Bearer, "v1:AAAA")
                 .await
                 .map(|_| ())
                 .unwrap_err(),
@@ -1077,7 +1030,7 @@ mod tests {
         let client = with(gone_tx);
         assert_eq!(
             client
-                .decrypt_bound(SecretKind::Bearer, ASSET_A, "v1:AAAA")
+                .decrypt(SecretKind::Bearer, "v1:AAAA")
                 .await
                 .map(|_| ())
                 .unwrap_err(),
@@ -1089,7 +1042,7 @@ mod tests {
         let dropper = std::thread::spawn(move || drop(drop_rx.recv()));
         assert_eq!(
             client
-                .decrypt_bound(SecretKind::Bearer, ASSET_A, "v1:AAAA")
+                .decrypt(SecretKind::Bearer, "v1:AAAA")
                 .await
                 .map(|_| ())
                 .unwrap_err(),
@@ -1121,10 +1074,14 @@ mod tests {
         let (timed_out_tx, timed_out_rx) = std::sync::mpsc::channel::<()>();
         let vault = std::thread::spawn(move || {
             let answer = |m: Message, pt: &str| {
-                if let Message::VaultDecryptBound { request_id, .. } = m {
+                if let Message::VaultDecrypt { request_id, .. } = m {
                     let _ = vault_ch.send(&Message::VaultDecryptResponse {
                         request_id,
-                        plaintext: Some(SensitiveString::new(pt.to_string())),
+                        plaintext: Some(SensitiveString::new(
+                            shared::mcp_secret::label(SecretKind::Bearer, ASSET_A, pt)
+                                .unwrap()
+                                .to_string(),
+                        )),
                         error: None,
                     });
                 }
@@ -1137,7 +1094,7 @@ mod tests {
             vault_ch
         });
         let limit = crate::test_support::WAIT_LIMIT;
-        let sealed = test_sealed_for(ASSET_A);
+        let sealed = sealed_for(ASSET_A);
         let first = tokio::time::timeout(
             limit,
             materialise_upstream_bearer(Some(&client), sealed.clone(), ASSET_A),
@@ -1174,7 +1131,7 @@ mod tests {
             .with_deadline(limit);
         tokio::spawn(Arc::clone(&client).process_incoming());
         let vault = std::thread::spawn(move || {
-            let Message::VaultDecryptBound { request_id, .. } = vault_ch.recv().unwrap() else {
+            let Message::VaultDecrypt { request_id, .. } = vault_ch.recv().unwrap() else {
                 panic!("a decrypt request");
             };
             vault_ch
@@ -1185,7 +1142,11 @@ mod tests {
             vault_ch
                 .send(&Message::VaultDecryptResponse {
                     request_id,
-                    plaintext: Some(SensitiveString::new("the-bearer".to_string())),
+                    plaintext: Some(SensitiveString::new(
+                        shared::mcp_secret::label(SecretKind::Bearer, ASSET_A, "the-bearer")
+                            .unwrap()
+                            .to_string(),
+                    )),
                     error: None,
                 })
                 .unwrap();
@@ -1193,7 +1154,7 @@ mod tests {
         });
         let got = tokio::time::timeout(
             limit,
-            materialise_upstream_bearer(Some(&client), test_sealed_for(ASSET_A), ASSET_A),
+            materialise_upstream_bearer(Some(&client), sealed_for(ASSET_A), ASSET_A),
         )
         .await
         .unwrap()
@@ -1224,13 +1185,7 @@ mod tests {
         let arm = prod.find("if is_seal_refusal(&e) =>").unwrap();
         let reason = prod.find("reason: VAULT_REFUSED_SEAL").unwrap();
         assert!(arm < reason && reason - arm < 400);
-        assert_eq!(
-            VAULT_SEAL_ERRORS,
-            [
-                "crypto error: decryption failed",
-                "binding refused: ciphertext is "
-            ]
-        );
+        assert_eq!(VAULT_SEAL_ERROR, "crypto error: decryption failed");
     }
 
     proptest::proptest! {
@@ -1241,8 +1196,7 @@ mod tests {
         #[test]
         fn only_the_seal_words_make_a_forgery(
             prefix in proptest::sample::select(vec![
-                "", "crypto error: decryption failed", "binding refused: ciphertext is ",
-                "crypto error: ", "binding refused: ", "unauthorized: ", "unknown key version ",
+                "", "crypto error: decryption failed", "crypto error: ", "unauthorized: ", "unknown key version ",
             ]),
             tail in "[ -~]{0,40}",
             plaintext in proptest::option::of("[a-z]{1,8}"),
@@ -1265,7 +1219,7 @@ mod tests {
                 ),
                 (true, _) => {
                     let err = got.map(|_| ()).unwrap_err();
-                    let forgery = VAULT_SEAL_ERRORS.iter().any(|w| error.starts_with(w));
+                    let forgery = error.starts_with(VAULT_SEAL_ERROR);
                     match &err {
                         SecretError::Refused(r) => {
                             proptest::prop_assert!(forgery);
@@ -1294,41 +1248,42 @@ mod tests {
         let (keyring, crypto) = (read("keyring.rs"), read("crypto.rs"));
         assert!(keyring.contains("#[error(\"crypto error: {0}\")]"));
         assert!(crypto.contains("#[error(\"decryption failed (wrong key or tampered data)\")]"));
-        assert!(keyring.contains("#[error(\"binding refused: {0}\")]"));
-        for refused in [
-            "\"ciphertext is not sealed for an asset\"",
-            "\"ciphertext is sealed for another asset\"",
-        ] {
-            assert!(keyring.contains(refused), "{refused}");
-        }
-        assert!(keyring.contains("\"asset id is not a canonical UUID\""));
-        assert!(!is_seal_refusal(
-            "binding refused: asset id is not a canonical UUID"
-        ));
     }
 
-    /// Invariant: this client never names the shared credentials domain nor
-    /// sends the unbound decrypt verb (source scan of the production part).
+    /// Invariant: what the vault opens is seen by `open` alone, which gives
+    /// it back only behind the label check; no other file of the proxy asks
+    /// the vault for anything (source scan of the production part).
     #[test]
-    fn the_proxy_never_asks_the_shared_credentials_domain() {
+    fn nothing_the_vault_opens_comes_out_without_the_label_check() {
         let src = include_str!("vault.rs");
         let prod = &src[..src.find("#[cfg(test)]\nmod tests").unwrap()];
-        assert!(!prod.contains("\"credentials\""));
-        assert!(!prod.contains("DOMAIN_CREDENTIALS"));
-        assert!(!prod.contains("Message::VaultDecrypt {"));
-        assert!(prod.contains("Message::VaultDecryptBound {"));
-        for f in [
-            "main.rs",
-            "upstream_http.rs",
-            "tunnel.rs",
-            "upstream_rebroker.rs",
-        ] {
-            let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("src")
-                .join(f);
+        assert_eq!(prod.matches("Message::VaultDecrypt {").count(), 1);
+        assert_eq!(prod.matches(".decrypt(").count(), 1, "only `open` decrypts");
+        let open = &prod[prod.find("async fn open(").unwrap()..];
+        let open = &open[..open.find("\n    }\n").unwrap()];
+        let asked = open
+            .find("self.decrypt(secret, ciphertext).await?")
+            .unwrap();
+        let checked = open
+            .find("let own = labelled(secret, opened.expose_secret(), asset_id)?;")
+            .unwrap();
+        let out = open
+            .find("Ok(zeroize::Zeroizing::new(own.to_string()))")
+            .unwrap();
+        assert!(asked < checked && checked < out);
+        assert_eq!(prod.matches("expose_secret()").count(), 1);
+        // The label is read in this crate for that check only.
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            let name = path.file_name().unwrap().to_str().unwrap().to_string();
+            if name == "vault.rs" || name == "test_support.rs" || name.ends_with("_tests.rs") {
+                continue;
+            }
             let body = std::fs::read_to_string(&path).unwrap();
-            assert!(!body.contains("Message::VaultDecrypt {"), "{f}");
-            assert!(!body.contains("vault::DOMAIN_CREDENTIALS"), "{f}");
+            for word in ["Message::VaultDecrypt", "unlabel(", "vault::labelled("] {
+                assert!(!body.contains(word), "{name}: {word}");
+            }
         }
     }
 }

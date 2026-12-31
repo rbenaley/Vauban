@@ -144,11 +144,6 @@ vauban-proxy-mcp/src/upstream_http.rs:673
 #   before a Compiled exists, and refuses the schema if one does not build.
 shared/src/json_schema.rs:1644  # `return Ok(false);` for a pattern that was never compiled
 
-# run_service needs the vault master key file, the supervisor's pipe fds
-# and enters the sandbox: not runnable under cargo test. build_keyrings
-# itself is covered by the_service_has_a_keyring_for_every_domain.
-vauban-vault/src/main.rs:~let keyrings = build_keyrings(master_key.as_bytes(), key_version);
-
 # Operator CLI wrappers: they read the master key and key version from
 # /var/vauban/vault, the database URL from the supervisor configuration
 # file, and `migrate-secrets` asks for a "yes" on stdin. The steps they

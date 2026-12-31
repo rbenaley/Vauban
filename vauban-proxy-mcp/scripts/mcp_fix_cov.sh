@@ -54,7 +54,7 @@ export DATABASE_URL="${DATABASE_URL:-postgresql://vauban_test:vauban_test@localh
 if [[ "${MCP_FIX_COV_SKIP_RUN:-0}" != "1" ]]; then
   cargo llvm-cov clean --workspace
   # Single-threaded like `just test`: the DB-backed suites share one schema.
-  cargo llvm-cov --no-report -p shared --features json-redact,json-schema,mcp-mandate,session-token,access-guard,vault-bound -- --test-threads=1
+  cargo llvm-cov --no-report -p shared --features json-redact,json-schema,mcp-mandate,session-token,access-guard -- --test-threads=1
   cargo llvm-cov --no-report -p vauban-vault -- --test-threads=1
   cargo llvm-cov --no-report -p vauban-access -- --test-threads=1
   cargo llvm-cov --no-report -p vauban-proxy-mcp -- --test-threads=1

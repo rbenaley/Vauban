@@ -316,16 +316,16 @@ do step 1 first. Steps 1, 4 and 5 stay manual.
    `identity_signing_key` and `identity_public_key`, as for an asset
    saved before signing keys existed, then open a visit. Pass: the
    visit opens; the row now holds a `v1:`
-   ciphertext sealed for this asset (`vauban-supervisor
+   ciphertext labelled for this asset (`vauban-supervisor
    migrate-mcp-secrets --dry-run` counts it under "Secrets already
    sealed") and the edit page shows the new public key (give it to the
-   server). The key is written first, then audited: the audit log has
+   server). The key is audited first, then written: the audit log has
    an `AssetUpdated` line with `"action":"mcp_identity_key_sealed"`, the
    `asset_id` and the new public key; an audit that does not confirm it
-   does not refuse the visit. A key saved by the previous version is
-   not missing: it is a ciphertext of the shared domain, and the open is
-   refused (`mcp_secret_refused`, section X) until `migrate-mcp-secrets`
-   re-seals it.
+   refuses the visit and nothing is stored. A key saved by the previous version is
+   not missing: it has no label or is sealed in the former domains, and
+   the open is refused (`mcp_secret_refused`, section X) until
+   `migrate-mcp-secrets` labels it.
 5. Repeat step 4 with vauban-vault stopped. Pass: the open is refused
    (no key can be sealed); nothing reaches the server and the row is
    unchanged. Restart vauban-vault.
@@ -568,14 +568,14 @@ Before: Forward identity on for "local mcp ops"; two users A and B granted
    JSONL `phase:"result"` line has `outcome` `upstream_error` and
    `reason_code` `upstream_protocol_error`.
 
-## X -- secrets sealed for their asset
+## X -- secrets labelled for their asset
 
 Before: a backup of the lab database; the vault master key at hand
 (`VAUBAN_VAULT_MASTER_KEY_PATH` on the lab). Both commands run offline,
 as the operator, never from web.
 
 1. In the database, copy an SSH asset's `connection_config->>'password'`
-   (a `v1:` ciphertext of the shared `credentials` domain) into the MCP
+   (a `v1:` ciphertext without a label) into the MCP
    asset's `password`, then open a visit. Pass: the open is refused
    with "Credential refused: the secret is not sealed for this MCP asset
    (saved before the upgrade, or taken from another asset): run
@@ -583,9 +583,13 @@ as the operator, never from web.
    the WORM log has one critical `McpPrivilegeEscalationAttempt` with
    `event` `mcp_secret_refused`, `reason_code`
    `mcp_secret_not_sealed_for_asset`, `secret_kind` `bearer`, `reason`
-   `not_sealed_for_asset` and no ciphertext; the lab's `/stats` is
-   unchanged. **Discover tools** on the asset is refused the same way,
-   with `"discovery": true` on the WORM line.
+   `not_sealed_for_asset`, neither the ciphertext nor the password; the
+   password is not in the proxy's log either; the lab's `/stats` is
+   unchanged. (Open the visit with **Connect**: `POST
+   /api/v1/mcp/sessions` answers a plain HTTP 500, the sentence is in the
+   web log.) **Discover tools** on the asset is refused the same way: the
+   page says "Tool discovery failed. The cause is in the vauban-web log.",
+   that log has the sentence, and the WORM line has `"discovery": true`.
 2. Run `vauban-supervisor migrate-mcp-secrets --dry-run`, then without
    the flag. Pass: both print a line "WARNING: '<asset>' (<uuid>,
    upstream https://<host>:<port>/mcp): password not re-sealed: the
@@ -603,16 +607,16 @@ as the operator, never from web.
    `accept_shared_unknown`).
    `vauban-supervisor migrate-secrets` exits non-zero too while that
    secret is left. A ciphertext found in another asset's row is never
-   re-sealed, even with `--accept-shared`: enter the bearer again on the
+   labelled, even with `--accept-shared`: enter the bearer again on the
    asset's edit page. Pass: the next visit opens and both commands exit
    zero.
-2b. Legacy shared-domain secret. Copy the SSH asset's ciphertext into
+2b. Old secret without a label. Copy the SSH asset's ciphertext into
    the MCP asset's `password` again, then change the SSH asset's
    password from its edit page, so the old ciphertext is left only in
    the MCP row (as on an asset saved before the upgrade). Run
    `vauban-supervisor migrate-mcp-secrets --dry-run`. Pass: "WARNING:
    '<asset>' (<uuid>, upstream https://<host>:<port>/mcp): password not
-   re-sealed: a shared credentials ciphertext, maybe another asset's
+   re-sealed: a ciphertext without a label, maybe another asset's
    secret: check the upstream, then run again with --accept-shared
    <asset uuid>, or enter this secret again", exit non-zero. Check that
    the upstream shown is the MCP server, then run `vauban-supervisor
@@ -632,19 +636,35 @@ as the operator, never from web.
    ciphertext; the next visit opens and the server gets the bearer. Run
    it again. Pass: "Secrets sealed:            0", nothing written
    (idempotent).
+3b. Secret of the former MCP domains. On a database saved by a version
+   that sealed MCP secrets for their asset (`mcp_credentials` /
+   `mcp_identity`; restore such a backup), open a visit before the
+   migration. Pass: refused with "Credential refused: the vault cannot
+   open the secret (forged, damaged, or saved before the upgrade;
+   refused): run `vauban-supervisor migrate-mcp-secrets`, or enter the
+   secret again", `reason` `vault_refused_seal`. Run
+   `vauban-supervisor migrate-mcp-secrets` without `--accept-shared`.
+   Pass: "'<asset>' (<uuid>): password sealed for the asset", exit zero;
+   the next visit opens and the server gets the same bearer as before; a
+   signed identity still verifies with the same public key.
 4. Copy the identity signing key of one MCP asset with Forward identity
    on into another such asset, then open a visit on the second. Pass:
    refused with "Identity cannot be signed: …", `secret_kind`
    `identity_key`, `reason` `sealed_for_another_asset`; the server
    receives nothing. Restore the key from the backup.
-5. Forged seal. Take a second MCP asset's `password` ciphertext and put
-   this asset's 24-byte header on it: `python3 -c 'import base64,sys;
-   a=base64.b64decode(sys.argv[1][3:]); b=base64.b64decode(sys.argv[2][3:]);
-   print("v1:"+base64.b64encode(a[:24]+b[24:]).decode())' <this asset's
-   v1:...> <other asset's v1:...>`; store the result as this asset's
-   `password` and open a visit. Pass: refused with "Credential refused:
-   the vault cannot open the secret with this asset's key (forged or
-   damaged secret, refused): enter the secret again"; the WORM log has
+4b. Swap the two secrets of one MCP asset with Forward identity on: put
+   its `identity_signing_key` ciphertext in `password`, then open a visit.
+   Pass: refused with "Credential refused: the secret is this asset's
+   other secret (upstream secret and identity key swapped, refused)",
+   `secret_kind` `bearer`, `reason` `wrong_secret_kind`; the server
+   receives nothing. Do the same the other way round (`password` in
+   `identity_signing_key`): "Identity cannot be signed: …",
+   `secret_kind` `identity_key`. Restore both from the backup.
+5. Damaged or forged secret. Change one character in the middle of this
+   asset's `password` ciphertext, store it and open a visit. Pass: refused
+   with "Credential refused: the vault cannot open the secret (forged,
+   damaged, or saved before the upgrade; refused): run `vauban-supervisor
+   migrate-mcp-secrets`, or enter the secret again"; the WORM log has
    one critical `McpPrivilegeEscalationAttempt`, `event`
    `mcp_secret_refused`, `secret_kind` `bearer`, `reason`
    `vault_refused_seal`, no ciphertext and no vault sentence; the lab's

@@ -1581,12 +1581,12 @@ impl McpAudit {
         Ok(())
     }
 
-    /// An open whose bearer or identity key is not sealed for its asset
-    /// (a shared-domain ciphertext such as an SSH password, another
-    /// asset's secret, plaintext): refused before any decryption; or one
-    /// whose header names the asset but that the vault refuses to open
-    /// (`reason: "vault_refused_seal"`, a forged header). WORM only: the
-    /// visit has no recording.
+    /// An open whose bearer or identity key is missing, in clear, or not
+    /// this asset's: no label (an SSH password), another asset's, the
+    /// asset's other secret, an unreadable label, or a ciphertext the
+    /// vault's key does not open (`reason: "vault_refused_seal"`). Never
+    /// the ciphertext nor the opened text. WORM only: the visit has no
+    /// recording.
     pub async fn record_secret_refused(
         &self,
         session_id: &str,
@@ -1640,7 +1640,7 @@ impl McpAudit {
         .await
     }
 
-    /// A secret the vault did not open for a reason other than its seal:
+    /// A secret the vault did not open for a reason other than its key:
     /// `reason: "vault_error"` (a capability denied, an unknown key
     /// version) or `"vault_unavailable"` (its pipe closed or stalled past
     /// the deadline). The open fails closed and this line says so, as an

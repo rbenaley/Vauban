@@ -749,6 +749,13 @@ async fn attack_a_silent_database_or_a_closed_page_does_not_hold_the_audit_line(
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
     assert_eq!(alterations(&rig), 1);
+    // The first marking still waits for the database: another reader leaves
+    // at once, without a second line and without saying it is marked.
+    let audit = state.audit_client.clone();
+    let second = note_alteration(&state.db_pool, audit, rig.uuid, "session.cast");
+    let second = tokio::time::timeout(std::time::Duration::from_secs(10), second).await;
+    assert!(!second.expect("it never waits for the first marking"));
+    assert_eq!(alterations(&rig), 1);
     // Marked as soon as the database answers again.
     drop(held);
     for _ in 0..500 {

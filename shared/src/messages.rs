@@ -5558,33 +5558,19 @@ pub enum Message {
     },
     /// The asset's identity signing key for one visit (Web -> Proxy-MCP),
     /// sent before its `McpSessionOpen` when the asset forwards identity:
-    /// the Ed25519 seed as vault ciphertext only (`mcp_identity` domain),
-    /// never in clear. The proxy decrypts it and signs `X-Vauban-Identity`
+    /// the Ed25519 seed as vault ciphertext only, labelled for the asset
+    /// ([`crate::mcp_secret`]), never in clear. The proxy decrypts it and signs `X-Vauban-Identity`
     /// on every upstream request. Appended at END.
     McpSessionSigningKey {
         session_id: String,
         key_blob: Vec<u8>,
     },
-    /// Encrypt plaintext for one asset in a key domain bound to assets
-    /// (`mcp_credentials`, `mcp_identity`). The asset UUID (canonical form)
-    /// is authenticated with the text: the ciphertext opens only for that
-    /// asset and that domain. Answered by `VaultEncryptResponse`.
-    /// Appended at END.
-    VaultEncryptBound {
-        request_id: u64,
-        domain: String,
-        asset_id: String,
-        plaintext: SensitiveString,
-    },
-    /// Decrypt a ciphertext sealed by `VaultEncryptBound` for `asset_id`.
-    /// A shared-domain ciphertext, or one sealed for another asset, is
-    /// refused. Answered by `VaultDecryptResponse`. Appended at END.
-    VaultDecryptBound {
-        request_id: u64,
-        domain: String,
-        asset_id: String,
-        ciphertext: String,
-    },
+    /// Retired (index 152): sealed an MCP secret for its asset in a key
+    /// domain of its own. Nobody sends it and every service ignores it; the
+    /// variant stays so that the ones after it keep their index (ADR 004).
+    RetiredVaultEncryptBound,
+    /// Retired (index 153): opened what index 152 sealed. Same rule.
+    RetiredVaultDecryptBound,
     /// The digests of a recording its proxy just sealed (ProxyMcp -> Web).
     /// Web keeps them away from the recording's folder and compares the
     /// files with them whenever they are read. Appended at END.
@@ -5654,8 +5640,6 @@ impl Message {
             | Message::VaultEncryptResponse { request_id, .. }
             | Message::VaultDecrypt { request_id, .. }
             | Message::VaultDecryptResponse { request_id, .. }
-            | Message::VaultEncryptBound { request_id, .. }
-            | Message::VaultDecryptBound { request_id, .. }
             | Message::VaultMfaGenerate { request_id, .. }
             | Message::VaultMfaGenerateResponse { request_id, .. }
             | Message::VaultMfaVerify { request_id, .. }
@@ -5723,24 +5707,6 @@ impl Message {
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn bound_vault_verbs_carry_their_request_id() {
-        let seal = Message::VaultEncryptBound {
-            request_id: 9,
-            domain: "mcp_credentials".into(),
-            asset_id: "a".into(),
-            plaintext: super::SensitiveString::new("p".into()),
-        };
-        let open = Message::VaultDecryptBound {
-            request_id: 10,
-            domain: "mcp_identity".into(),
-            asset_id: "a".into(),
-            ciphertext: "v1:x".into(),
-        };
-        assert_eq!(seal.request_id(), Some(9));
-        assert_eq!(open.request_id(), Some(10));
-    }
-
     use super::*;
     use std::net::{IpAddr, Ipv4Addr};
 

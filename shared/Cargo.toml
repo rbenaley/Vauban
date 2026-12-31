@@ -130,10 +130,6 @@ sftp-mandate = ["mandate"]
 # validation of `[ssh.database]`).
 db-mandate = ["mandate", "dep:x509-cert", "dep:base64"]
 json-redact = ["dep:serde_json", "dep:base64"]
-# shared::vault_envelope bound form (MCP secrets sealed for one asset):
-# vauban-vault seals and opens it, proxy-mcp checks the asset before
-# asking the vault, the supervisor migration re-seals legacy rows.
-vault-bound = ["dep:base64"]
 # shared::json_schema: verify or refuse MCP tool arguments (web at
 # discovery, proxy-mcp at tools/call).
 json-schema = ["dep:serde_json", "dep:regex"]

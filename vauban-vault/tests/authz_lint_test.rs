@@ -84,144 +84,140 @@ fn vault_authz_lint_script_covers_core_invariants() {
     }
 }
 
-/// Runs the script with `authz.rs` replaced by `authz` (main.rs stays).
-fn lint_with_authz(authz: &str) -> std::process::Output {
+/// Runs the script with the file named by `var` replaced by `body`.
+fn lint_with(var: &str, body: &str) -> std::process::Output {
     static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let n = N.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
         .join(format!("authz-fixture-{}-{n}.rs", std::process::id()));
-    std::fs::write(&path, authz).expect("write fixture");
+    std::fs::write(&path, body).expect("write fixture");
     let out = Command::new("bash")
         .arg(script_path())
-        .env("VAULT_AUTHZ_FILE", &path)
+        .env(var, &path)
         .output()
         .expect("spawn lint");
     let _ = std::fs::remove_file(&path);
     out
 }
 
-fn real_authz() -> String {
-    std::fs::read_to_string(
-        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("src")
-            .join("authz.rs"),
-    )
-    .expect("read authz.rs")
+fn source(file: &str) -> String {
+    let src = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src");
+    std::fs::read_to_string(src.join(file)).expect("read source")
 }
 
 /// The proxy_mcp arm of the real matrix.
 const MCP_ARM: &str =
-    "(VaultPeer::ProxyMcp, Message::VaultDecryptBound { domain, .. }) => is_mcp_domain(domain),";
+    "(VaultPeer::ProxyMcp, Message::VaultDecrypt { domain, .. }) => domain == DOMAIN_CREDENTIALS,";
 
-/// Check 1b reads match arms, not lines (audit: a grant rustfmt wraps
-/// over several lines slipped past a per-line grep). Each bad fixture
-/// fails the script; the real matrix and a lookalike pass.
-#[test]
-fn check_1b_refuses_a_credentials_grant_to_proxy_mcp_however_it_is_wrapped() {
-    let real = real_authz();
+/// The script's output with the proxy_mcp arm replaced by `arms`.
+fn lint_with_arms(arms: &str) -> std::process::Output {
+    let real = source("authz.rs");
     assert!(real.contains(MCP_ARM), "the fixture anchor moved");
+    lint_with("VAULT_AUTHZ_FILE", &real.replacen(MCP_ARM, arms, 1))
+}
+
+fn passes(arms: &str) {
+    let out = lint_with_arms(arms);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "refused:\n{arms}\n{stdout}");
+}
+
+fn refused(arms: &str) {
+    let out = lint_with_arms(arms);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(!out.status.success(), "passed with:\n{arms}\n{stdout}");
     assert!(
-        lint_with_authz(&real).status.success(),
-        "the real matrix passes"
-    );
-    for grant in [
-        // One line, as the old grep read it.
-        "(VaultPeer::ProxyMcp, Message::VaultDecrypt { domain, .. }) => domain == DOMAIN_CREDENTIALS,",
-        // Wrapped by rustfmt: the peer and the domain on different lines.
-        "(\n            VaultPeer::ProxyMcp,\n            Message::VaultDecrypt { domain, .. },\n        ) => domain == DOMAIN_CREDENTIALS,",
-        // The verb on one line, the literal domain on another.
-        "(VaultPeer::ProxyMcp, Message::VaultDecryptBound { domain, .. }) => {\n            is_mcp_domain(domain)\n                || domain == \"credentials\"\n        }",
-        // Shared with another proxy's arm.
-        "(\n            VaultPeer::ProxySsh | VaultPeer::ProxyMcp,\n            Message::VaultDecrypt { domain, .. },\n        ) => domain == DOMAIN_CREDENTIALS,",
-    ] {
-        let out = lint_with_authz(&real.replacen(MCP_ARM, grant, 1));
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        assert!(!out.status.success(), "passed with:\n{grant}\n{stdout}");
-        assert!(
-            stdout.contains("grants proxy_mcp the shared credentials domain"),
-            "{stdout}"
-        );
-    }
-    // A block-bodied credentials arm of another proxy right before the
-    // proxy_mcp arm is not read as part of it.
-    let lookalike = format!(
-        "(VaultPeer::ProxyRdp, Message::VaultEncrypt {{ domain, .. }}) => {{\n            domain == DOMAIN_CREDENTIALS\n        }}\n        {MCP_ARM}"
-    );
-    let out = lint_with_authz(&real.replacen(MCP_ARM, &lookalike, 1));
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stdout)
+        stdout.contains("grants proxy_mcp more than Decrypt{credentials}"),
+        "{stdout}"
     );
 }
 
-fn refused_for_proxy_mcp(authz: &str) -> bool {
-    let out = lint_with_authz(authz);
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    !out.status.success() && stdout.contains("grants proxy_mcp the shared credentials domain")
+/// Check 1b reads match arms, not lines: anything more than the decrypt of
+/// `credentials` is refused however rustfmt wraps it.
+#[test]
+fn check_1b_refuses_any_wider_grant_to_proxy_mcp_however_it_is_wrapped() {
+    passes(MCP_ARM);
+    passes(
+        "(\n            VaultPeer::ProxyMcp,\n            Message::VaultDecrypt { domain, .. },\n        ) => {\n            domain == DOMAIN_CREDENTIALS\n        }",
+    );
+    for grant in [
+        "(VaultPeer::ProxyMcp, Message::VaultDecrypt { .. }) => true,",
+        "(VaultPeer::ProxyMcp, Message::VaultEncrypt { domain, .. }) => domain == DOMAIN_CREDENTIALS,",
+        "(VaultPeer::ProxyMcp, Message::VaultMfaGetSecret { .. }) => true,",
+        "(\n            VaultPeer::ProxyMcp,\n            Message::VaultDecrypt { domain, .. },\n        ) => domain == DOMAIN_CREDENTIALS || domain == DOMAIN_SECRETS,",
+        "(VaultPeer::ProxyMcp, Message::VaultDecrypt { domain, .. }) => {\n            domain == DOMAIN_CREDENTIALS\n                || domain == \"mfa\"\n        }",
+        "(\n            VaultPeer::ProxyMcp,\n            Message::VaultDecrypt { domain, .. } | Message::VaultEncrypt { domain, .. },\n        ) => domain == DOMAIN_CREDENTIALS,",
+        // Shared with another peer's arm.
+        "(\n            VaultPeer::Web | VaultPeer::ProxyMcp,\n            Message::VaultDecrypt { domain, .. },\n        ) => domain == DOMAIN_SECRETS,",
+    ] {
+        refused(&format!("{MCP_ARM}\n        {grant}"));
+    }
+    // A block-bodied arm of another peer right before is not read as part
+    // of the proxy_mcp arm.
+    passes(&format!(
+        "(VaultPeer::ProxyRdp, Message::VaultEncrypt {{ domain, .. }}) => {{\n            domain == DOMAIN_MFA\n        }}\n        {MCP_ARM}"
+    ));
 }
 
 /// The comment strip reads string literals: a `//` inside one (a URL) is
-/// not a comment. Audit: cutting the line there left an unterminated
-/// string that hid every arm after it, a credentials grant included.
+/// not a comment, and does not hide the arms after it.
 #[test]
 fn check_1b_reads_a_string_literal_holding_a_double_slash_as_code() {
-    let real = real_authz();
-    assert!(real.contains(MCP_ARM), "the fixture anchor moved");
-    // On the grant's own line.
-    let same_line = "(VaultPeer::ProxyMcp, Message::VaultDecrypt { domain, .. }) => {\n            domain == \"https://\" || domain == DOMAIN_CREDENTIALS\n        }";
-    assert!(
-        refused_for_proxy_mcp(&real.replacen(MCP_ARM, same_line, 1)),
-        "{same_line}"
+    refused(
+        "(VaultPeer::ProxyMcp, Message::VaultDecrypt { domain, .. }) => {\n            domain == \"https://\" || domain == DOMAIN_CREDENTIALS\n        }",
     );
-    // On an earlier arm, the grant further down.
-    let earlier = format!(
-        "(VaultPeer::Web, Message::VaultMfaGetSecret {{ .. }}) => \"a//b\".is_empty(),\n        (VaultPeer::ProxyMcp, Message::VaultDecrypt {{ domain, .. }}) => domain == DOMAIN_CREDENTIALS,\n        {MCP_ARM}"
-    );
-    assert!(
-        refused_for_proxy_mcp(&real.replacen(MCP_ARM, &earlier, 1)),
-        "{earlier}"
-    );
+    refused(&format!(
+        "(VaultPeer::Web, Message::VaultMfaGetSecret {{ .. }}) => \"a//b\".is_empty(),\n        (VaultPeer::ProxyMcp, Message::VaultMfaVerify {{ .. }}) => true,\n        {MCP_ARM}"
+    ));
     // A real comment still hides what it says; strings and char literals
     // around it are kept.
-    let commented = format!(
-        "// (VaultPeer::ProxyMcp, Message::VaultDecrypt {{ .. }}) => true,\n        /* (VaultPeer::ProxyMcp, Message::VaultDecrypt {{ .. }}) => true, */\n        (VaultPeer::Web, Message::VaultMfaVerify {{ .. }}) => '\"' != 'x' && \"//\" != r#\"//\"#,\n        {MCP_ARM}"
-    );
-    let out = lint_with_authz(&real.replacen(MCP_ARM, &commented, 1));
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stdout)
-    );
+    passes(&format!(
+        "// (VaultPeer::ProxyMcp, Message::VaultEncrypt {{ .. }}) => true,\n        /* (VaultPeer::ProxyMcp, Message::VaultEncrypt {{ .. }}) => true, */\n        (VaultPeer::Web, Message::VaultMfaVerify {{ .. }}) => '\"' != 'x' && \"//\" != r#\"//\"#,\n        {MCP_ARM}"
+    ));
 }
 
 /// An arm whose peer is a wildcard or a binding grants every peer,
-/// proxy_mcp included: one naming the unbound verb or the shared domain
-/// is refused unless it denies.
+/// proxy_mcp included: refused unless it denies.
 #[test]
-fn check_1b_refuses_a_wildcard_peer_grant_of_the_unbound_verb() {
-    let real = real_authz();
-    assert!(real.contains(MCP_ARM), "the fixture anchor moved");
+fn check_1b_refuses_a_wildcard_peer_grant() {
     for grant in [
         "(_, Message::VaultDecrypt { .. }) => true,",
         "(_, Message::VaultDecrypt { domain, .. }) => domain == DOMAIN_CREDENTIALS,",
         "(\n            _,\n            Message::VaultDecrypt { domain, .. },\n        ) => {\n            domain == DOMAIN_AUDIT\n        }",
-        "(peer, Message::VaultDecrypt { .. }) if peer != VaultPeer::Web => true,",
+        "(peer, Message::VaultMfaVerify { .. }) if peer != VaultPeer::Web => true,",
         "(_, Message::VaultEncrypt { domain, .. }) => domain == \"credentials\",",
     ] {
-        let fixture = real.replacen(MCP_ARM, &format!("{grant}\n        {MCP_ARM}"), 1);
-        assert!(refused_for_proxy_mcp(&fixture), "passed with:\n{grant}");
+        refused(&format!("{grant}\n        {MCP_ARM}"));
     }
     for deny in [
         "(_, Message::VaultDecrypt { .. }) => false,",
         "(VaultPeer::Web, _) => false,",
     ] {
-        let fixture = real.replacen(MCP_ARM, &format!("{deny}\n        {MCP_ARM}"), 1);
-        let out = lint_with_authz(&fixture);
+        passes(&format!("{deny}\n        {MCP_ARM}"));
+    }
+}
+
+/// Check 2b: the service that would derive the former MCP keys again, or
+/// read their format, is refused; its tests may name them.
+#[test]
+fn check_2b_refuses_a_service_that_reads_the_former_mcp_format() {
+    let real = source("main.rs");
+    for line in [
+        "use vauban_vault::legacy_mcp_seal;",
+        "const OLD: &str = \"mcp_credentials\";",
+        "const OLD: &str = \"mcp_identity\";",
+    ] {
+        let out = lint_with("VAULT_MAIN_FILE", &format!("{line}\n{real}"));
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(!out.status.success(), "passed with {line}");
         assert!(
-            out.status.success(),
-            "{deny}: {}",
-            String::from_utf8_lossy(&out.stdout)
+            stdout.contains("uses the former format of MCP secrets"),
+            "{stdout}"
+        );
+        assert!(
+            lint_with("VAULT_MAIN_FILE", &format!("{real}\n// {line}"))
+                .status
+                .success()
         );
     }
 }

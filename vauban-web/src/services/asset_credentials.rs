@@ -925,7 +925,7 @@ pub(crate) fn build_connection_config(
                 serde_json::Value::Array(Vec::new()),
             );
             // The upstream secret (sent as `Authorization: Bearer`), in
-            // clear here and sealed for the asset in `mcp_credentials` by
+            // clear here, labelled for the asset and encrypted by
             // `encrypt_connection_config`. Key material and a domain are
             // never kept on an MCP row.
             if let Some(p) = password.filter(|s| !s.is_empty()) {
@@ -1315,11 +1315,11 @@ pub(crate) fn compute_updated_connection_config(
 /// Encrypts the `CREDENTIAL_FIELDS` in-place. Non-credential fields
 /// (username, auth_type, host_key, etc.) are left as-is.
 ///
-/// An MCP asset's secrets are sealed for the asset (`asset_uuid`): the
-/// upstream bearer in `mcp_credentials`, the identity signing seed in
-/// `mcp_identity`. The MCP proxy can open only those, for the asset its
-/// session token names, so no SSH / RDP secret (shared `credentials`
-/// domain) or other asset's secret can ever be sent to an MCP upstream.
+/// Every secret goes to the vault's `credentials` domain. An MCP asset's
+/// is encrypted with a label naming the asset (`asset_uuid`) and what the
+/// secret is for (`shared::mcp_secret`): the MCP proxy uses only a secret
+/// whose label names the asset of its session, so no SSH / RDP secret nor
+/// another asset's can be sent to an MCP upstream.
 pub(crate) async fn encrypt_connection_config(
     vault: &crate::ipc::VaultCryptoClient,
     config: &mut serde_json::Value,
@@ -1334,10 +1334,12 @@ pub(crate) async fn encrypt_connection_config(
                 && !val.is_empty()
                 && !is_vault_envelope(val)
             {
-                let encrypted = match mcp_secret_domain(asset_type, field) {
-                    Some(domain) => vault.encrypt_bound(domain, &asset_id, val).await?,
-                    None => vault.encrypt("credentials", val).await?,
-                };
+                // `label` always takes a `Uuid` and a secret that is not
+                // empty; without a label the MCP proxy would refuse it.
+                let labelled = mcp_secret_kind(asset_type, field)
+                    .and_then(|kind| shared::mcp_secret::label(kind, &asset_id, val));
+                let text = labelled.as_ref().map_or(val.as_str(), |t| t.as_str());
+                let encrypted = vault.encrypt("credentials", text).await?;
                 obj.insert(field.to_string(), serde_json::Value::String(encrypted));
             }
         }
@@ -1345,15 +1347,19 @@ pub(crate) async fn encrypt_connection_config(
     Ok(())
 }
 
-/// The domain bound to assets a credential field of an MCP asset is sealed
-/// in, or `None` for the shared `credentials` domain (every other asset).
-pub(crate) fn mcp_secret_domain(asset_type: AssetType, field: &str) -> Option<&'static str> {
-    use shared::vault_envelope::{DOMAIN_MCP_CREDENTIALS, DOMAIN_MCP_IDENTITY};
+/// What a credential field of an MCP asset is for. `None` for every other
+/// asset, and for a field an MCP asset does not use: encrypted without a
+/// label, the MCP proxy would refuse it.
+pub(crate) fn mcp_secret_kind(
+    asset_type: AssetType,
+    field: &str,
+) -> Option<shared::mcp_secret::McpSecretKind> {
+    use shared::mcp_secret::McpSecretKind;
     match (asset_type, field) {
+        (AssetType::Mcp, "password") => Some(McpSecretKind::Bearer),
         (AssetType::Mcp, crate::services::mcp_identity_key::SIGNING_KEY_FIELD) => {
-            Some(DOMAIN_MCP_IDENTITY)
+            Some(McpSecretKind::IdentityKey)
         }
-        (AssetType::Mcp, _) => Some(DOMAIN_MCP_CREDENTIALS),
         _ => None,
     }
 }

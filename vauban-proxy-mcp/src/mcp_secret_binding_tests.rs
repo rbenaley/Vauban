@@ -1,22 +1,27 @@
-//! The secrets of an MCP open are sealed for its asset, through the real
-//! open handler: a forged open carrying an SSH password or another asset's
-//! identity key is refused before the vault is asked and before the
-//! upstream is touched, and the refusal is audited.
+//! A secret is used for its own MCP asset only, through the real open and
+//! discovery handlers and the vault's real keys: an SSH password, another
+//! asset's secret, or the asset's bearer and identity key swapped are
+//! opened by the vault, then refused by the proxy before the upstream is
+//! touched or anything is signed, and the refusal is audited without the
+//! secret.
 
 use super::*;
 use crate::mcp_fix_e2e_tests::{
     OPEN_ASSET, TEST_IDENTITY_SEED, granting_access_guard, mint_open_token, open_message,
+    sealed_seed,
 };
+use crate::test_support::{capture_logs, sealed, sealed_for, unlabelled, vault_opens};
 use crate::test_upstream::{FakeUpstream, Mode};
-use crate::vault::{SECRET_NOT_SEALED_FOR_ASSET, SECRET_OF_ANOTHER_ASSET, test_sealed_for};
+use crate::vault::{
+    SECRET_NOT_SEALED_FOR_ASSET, SECRET_OF_ANOTHER_ASSET, SECRET_OF_ANOTHER_KIND, SecretKind,
+};
 use shared::messages::{AuditEventType, SensitiveString};
 
 /// Another asset of the appliance.
 const OTHER_ASSET: &str = "7a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d";
 
-/// What an SSH asset's password looks like in the database: a vault
-/// envelope of the shared `credentials` domain (nonce first, no seal).
-const SSH_PASSWORD_CT: &[u8] = b"v1:CQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQk=";
+/// The password of an SSH asset, in clear.
+const SSH_PASSWORD: &str = "root-password";
 
 /// What a test vault saw: every message the proxy sent it. Checked in
 /// the test body (a failed assert inside the vault thread would only stop
@@ -25,28 +30,20 @@ const SSH_PASSWORD_CT: &[u8] = b"v1:CQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQk=
 struct VaultSeen(Arc<std::sync::Mutex<Vec<Message>>>);
 
 impl VaultSeen {
-    /// How many decrypts were asked, each the bound verb, an MCP domain and
-    /// the open's asset.
+    /// How many decrypts were asked, each in the `credentials` domain.
     fn count(&self) -> usize {
         let seen = self.0.lock().unwrap();
         for msg in seen.iter() {
-            let Message::VaultDecryptBound {
-                domain, asset_id, ..
-            } = msg
-            else {
+            let Message::VaultDecrypt { domain, .. } = msg else {
                 panic!("the proxy sent {msg:?}");
             };
-            assert!(
-                domain == "mcp_credentials" || domain == "mcp_identity",
-                "{domain}"
-            );
-            assert_eq!(asset_id, OPEN_ASSET);
+            assert_eq!(domain, "credentials");
         }
         seen.len()
     }
 }
 
-/// A test vault that answers every bound decrypt with `answer(ciphertext)`
+/// A test vault that answers every decrypt with `answer(ciphertext)`
 /// (a plaintext, or the vault's error) and keeps what it saw.
 fn answering_vault(
     answer: impl Fn(&str) -> Result<String, String> + Send + 'static,
@@ -59,7 +56,7 @@ fn answering_vault(
     std::thread::spawn(move || {
         while let Ok(msg) = vault_ch.recv() {
             log.0.lock().unwrap().push(msg.clone());
-            if let Message::VaultDecryptBound {
+            if let Message::VaultDecrypt {
                 request_id,
                 ciphertext,
                 ..
@@ -80,9 +77,9 @@ fn answering_vault(
     (client, seen)
 }
 
-/// A test vault that opens every bound decrypt to `plaintext`.
-fn counting_vault(plaintext: &'static str) -> (Arc<VaultDecryptClient>, VaultSeen) {
-    answering_vault(move |_| Ok(plaintext.into()))
+/// A vault that opens with its real keys, whosever the secret is.
+fn real_vault() -> (Arc<VaultDecryptClient>, VaultSeen) {
+    answering_vault(vault_opens)
 }
 
 /// A gateway whose WORM lines land in the returned receiver.
@@ -191,107 +188,168 @@ fn refused_lines(rx: &mut tokio::sync::mpsc::Receiver<Message>) -> Vec<(AuditEve
     out
 }
 
-/// A compromised web hands the proxy an SSH asset's password ciphertext as
-/// an MCP bearer: refused before any decrypt, the upstream FD never
-/// claimed, nothing sent upstream, a WORM line names the refusal.
+/// The one `mcp_secret_refused` line of a secret whose label is not the
+/// one asked for, checked field by field: nothing of the secret in it.
+fn the_label_refusal_line(
+    rx: &mut tokio::sync::mpsc::Receiver<Message>,
+    sid: &str,
+    kind: &str,
+    reason: &str,
+) -> Value {
+    let mut lines = refused_lines(rx);
+    assert_eq!(lines.len(), 1, "{sid}: {lines:?}");
+    let (event_type, d) = lines.remove(0);
+    assert_eq!(event_type, AuditEventType::McpPrivilegeEscalationAttempt);
+    assert_eq!(d["reason_code"], "mcp_secret_not_sealed_for_asset");
+    assert_eq!(d["secret_kind"], kind);
+    assert_eq!(d["reason"], reason);
+    assert_eq!(d["asset_id"], OPEN_ASSET);
+    assert_eq!(d["session_id"], sid);
+    let text = d.to_string();
+    for secret in [SSH_PASSWORD, TEST_IDENTITY_SEED, "sk-", "v1:"] {
+        assert!(!text.contains(secret), "{text}");
+    }
+    d
+}
+
+/// A compromised web hands the proxy an SSH asset's password ciphertext, or
+/// an MCP secret saved before labels, as an MCP bearer. The vault opens it;
+/// the proxy refuses it: the upstream FD is never claimed, nothing is sent,
+/// a WORM line names the refusal, and the password is in no answer, line
+/// nor log.
 #[tokio::test]
-async fn attack_an_ssh_password_in_an_mcp_open_is_refused_before_any_decrypt() {
+async fn attack_an_ssh_password_in_an_mcp_open_is_refused_once_opened() {
+    let (_guard, logs) = capture_logs();
     let up = FakeUpstream::start(Mode::default()).await;
     let (state, mut rx) = audited_state("ssh");
-    let (vault, asked) = counting_vault("root-password");
-    let msg = open_with(&state, &up, "s-ssh-ct", SSH_PASSWORD_CT.to_vec(), None);
+    let (vault, asked) = real_vault();
+    let msg = open_with(&state, &up, "s-ssh-ct", unlabelled(SSH_PASSWORD), None);
     let (reply, unclaimed) = deliver(&state, &up, msg, vault).await;
     assert_eq!(
         refusal(&reply),
         format!("Credential refused: {SECRET_NOT_SEALED_FOR_ASSET}")
     );
-    assert_eq!(asked.count(), 0, "the vault is never asked");
+    assert_eq!(asked.count(), 1);
     assert!(unclaimed, "the upstream connection is never used");
     assert!(up.received().is_empty(), "nothing reaches the upstream");
     assert!(state.lock_inner().sessions.is_empty());
-    let lines = refused_lines(&mut rx);
-    assert_eq!(lines.len(), 1, "{lines:?}");
-    let (kind, d) = &lines[0];
-    assert_eq!(*kind, AuditEventType::McpPrivilegeEscalationAttempt);
-    assert_eq!(d["reason_code"], "mcp_secret_not_sealed_for_asset");
-    assert_eq!(d["secret_kind"], "bearer");
-    assert_eq!(d["reason"], "not_sealed_for_asset");
-    assert_eq!(d["asset_id"], OPEN_ASSET);
-    assert_eq!(d["session_id"], "s-ssh-ct");
-    assert!(!d.to_string().contains("CQkJ"), "no ciphertext in the log");
+    the_label_refusal_line(&mut rx, "s-ssh-ct", "bearer", "not_sealed_for_asset");
+    let log = logs.text();
+    assert!(log.contains("not_sealed_for_asset"), "{log}");
+    assert!(!log.contains(SSH_PASSWORD), "{log}");
 }
 
-/// Another asset's identity seed (or bearer) handed to this asset's open
-/// is refused the same way: nothing is signed with a key not its own.
+/// An SSH password handed over as the identity key signs nothing, though
+/// the visit's bearer is its own.
 #[tokio::test]
-async fn attack_another_assets_secret_is_refused_before_any_decrypt() {
+async fn attack_an_ssh_password_as_identity_key_signs_nothing() {
     let up = FakeUpstream::start(Mode::default()).await;
-    let (state, mut rx) = audited_state("other");
-    let (vault, asked) = counting_vault(TEST_IDENTITY_SEED);
+    let (state, mut rx) = audited_state("ssh-key");
+    let (vault, asked) = real_vault();
     let msg = open_with(
         &state,
         &up,
-        "s-other-seed",
-        Vec::new(),
-        Some(test_sealed_for(OTHER_ASSET)),
+        "s-ssh-key",
+        sealed_for(OPEN_ASSET),
+        Some(unlabelled(SSH_PASSWORD)),
     );
-    let (reply, unclaimed) = deliver(&state, &up, msg, Arc::clone(&vault)).await;
+    let (reply, unclaimed) = deliver(&state, &up, msg, vault).await;
     assert_eq!(
         refusal(&reply),
-        format!("Identity cannot be signed: {SECRET_OF_ANOTHER_ASSET}")
+        format!("Identity cannot be signed: {SECRET_NOT_SEALED_FOR_ASSET}")
     );
-    let msg = open_with(
-        &state,
-        &up,
-        "s-other-bearer",
-        test_sealed_for(OTHER_ASSET),
-        None,
-    );
-    let (reply2, unclaimed2) = deliver(&state, &up, msg, vault).await;
-    assert_eq!(
-        refusal(&reply2),
-        format!("Credential refused: {SECRET_OF_ANOTHER_ASSET}")
-    );
-    assert_eq!(asked.count(), 0);
-    assert!(unclaimed && unclaimed2);
+    assert_eq!(asked.count(), 2, "bearer, then the identity key");
+    assert!(unclaimed && up.received().is_empty());
+    assert!(state.lock_inner().sessions.is_empty());
+    the_label_refusal_line(&mut rx, "s-ssh-key", "identity_key", "not_sealed_for_asset");
+}
+
+/// Another MCP asset's identity seed or bearer handed to this asset's open
+/// is refused the same way: nothing is signed with a key not its own.
+#[tokio::test]
+async fn attack_another_mcp_servers_secret_is_refused_once_opened() {
+    let up = FakeUpstream::start(Mode::default()).await;
+    let (state, mut rx) = audited_state("other");
+    let (vault, asked) = real_vault();
+    for (sid, bearer, key, why, kind) in [
+        (
+            "s-other-seed",
+            Vec::new(),
+            Some(sealed_seed(OTHER_ASSET)),
+            "Identity cannot be signed",
+            "identity_key",
+        ),
+        (
+            "s-other-bearer",
+            sealed_for(OTHER_ASSET),
+            None,
+            "Credential refused",
+            "bearer",
+        ),
+    ] {
+        let msg = open_with(&state, &up, sid, bearer, key);
+        let (reply, unclaimed) = deliver(&state, &up, msg, Arc::clone(&vault)).await;
+        assert_eq!(refusal(&reply), format!("{why}: {SECRET_OF_ANOTHER_ASSET}"));
+        assert!(unclaimed);
+        the_label_refusal_line(&mut rx, sid, kind, "sealed_for_another_asset");
+    }
+    assert_eq!(asked.count(), 2);
     assert!(up.received().is_empty());
     assert!(
         state.lock_inner().signing_keys.is_empty(),
         "no key left behind"
     );
-    let lines = refused_lines(&mut rx);
-    let got: Vec<(&str, &str)> = lines
-        .iter()
-        .map(|(_, d)| {
-            (
-                d["secret_kind"].as_str().unwrap(),
-                d["reason"].as_str().unwrap(),
-            )
-        })
-        .collect();
-    assert_eq!(
-        got,
-        vec![
-            ("identity_key", "sealed_for_another_asset"),
-            ("bearer", "sealed_for_another_asset")
-        ]
-    );
 }
 
-/// The legitimate path: secrets sealed for the asset are opened through
-/// the bound verb (asserted by the vault), and the upstream gets the bearer
-/// and a signed identity.
+/// The asset's own two secrets swapped: its signing key is never sent as a
+/// bearer, and its bearer (which the MCP server knows) never signs an
+/// identity.
+#[tokio::test]
+async fn attack_the_bearer_and_the_identity_key_swapped_are_refused() {
+    let up = FakeUpstream::start(Mode::default()).await;
+    let (state, mut rx) = audited_state("swapped");
+    let (vault, asked) = real_vault();
+    let bearer_that_is_a_seed = sealed(SecretKind::Bearer, OPEN_ASSET, TEST_IDENTITY_SEED);
+    for (sid, bearer, key, why, kind) in [
+        (
+            "s-key-as-bearer",
+            sealed_seed(OPEN_ASSET),
+            None,
+            "Credential refused",
+            "bearer",
+        ),
+        (
+            "s-bearer-as-key",
+            Vec::new(),
+            Some(bearer_that_is_a_seed),
+            "Identity cannot be signed",
+            "identity_key",
+        ),
+    ] {
+        let msg = open_with(&state, &up, sid, bearer, key);
+        let (reply, unclaimed) = deliver(&state, &up, msg, Arc::clone(&vault)).await;
+        assert_eq!(refusal(&reply), format!("{why}: {SECRET_OF_ANOTHER_KIND}"));
+        assert!(unclaimed);
+        the_label_refusal_line(&mut rx, sid, kind, "wrong_secret_kind");
+    }
+    assert_eq!(asked.count(), 2);
+    assert!(up.received().is_empty());
+    assert!(state.lock_inner().sessions.is_empty());
+}
+
+/// The legitimate path: the secrets labelled for the asset are opened, and
+/// the upstream gets the bearer, without its label, and a signed identity.
 #[tokio::test]
 async fn e2e_secrets_sealed_for_the_asset_open_and_reach_the_upstream() {
     let up = FakeUpstream::start(Mode::default()).await;
     let (state, mut rx) = audited_state("ok");
-    let (vault, asked) = counting_vault(TEST_IDENTITY_SEED);
+    let (vault, asked) = real_vault();
     let mut msg = open_with(
         &state,
         &up,
         "s-sealed-ok",
-        test_sealed_for(OPEN_ASSET),
-        Some(test_sealed_for(OPEN_ASSET)),
+        sealed_for(OPEN_ASSET),
+        Some(sealed_seed(OPEN_ASSET)),
     );
     if let Message::McpSessionOpen { api_key_id, .. } = &mut msg {
         *api_key_id = "key-sealed".into();
@@ -312,21 +370,80 @@ async fn e2e_secrets_sealed_for_the_asset_open_and_reach_the_upstream() {
     let rx_up = up.received();
     assert_eq!(
         rx_up[0].headers.get("authorization").map(String::as_str),
-        Some(format!("Bearer {TEST_IDENTITY_SEED}").as_str())
+        Some("Bearer upstream-bearer")
     );
-    assert!(rx_up[0].headers.contains_key("x-vauban-identity"));
+    let claims = crate::identity_jwt::verify(
+        &rx_up[0].headers["x-vauban-identity"],
+        &crate::mcp_fix_e2e_tests::test_identity_public_key(),
+        OPEN_ASSET,
+        unix_now() as u64,
+    )
+    .expect("signed with the asset's own key");
+    assert_eq!(claims.name, "alice");
     assert!(refused_lines(&mut rx).is_empty());
 }
 
-/// Battle: opens read while the migration re-seals the asset race opens
-/// read after it, on one gateway and one vault pipe (forced to interleave
-/// by a barrier). Every stale open is refused with the operator sentence
-/// and audited; every re-sealed one opens; the vault sees only the latter.
+/// The upgrade of one asset, on one gateway and one vault pipe. Given a
+/// secret saved before labels, or under a key the vault no longer has, its
+/// visit is refused and the server hears nothing. When the migration has
+/// written the same secret with its label, the visit opens and the server
+/// gets that very bearer, without its label.
+#[tokio::test]
+async fn gwt_an_asset_refused_before_the_migration_opens_with_the_same_secret_after_it() {
+    let up = FakeUpstream::start(Mode::default()).await;
+    let (state, mut rx) = audited_state("upgrade");
+    let (vault, _) = real_vault();
+    for (sid, before, why) in [
+        (
+            "s-up-unlabelled",
+            unlabelled("upstream-bearer"),
+            SECRET_NOT_SEALED_FOR_ASSET,
+        ),
+        (
+            "s-up-former-key",
+            unopenable("upstream-bearer"),
+            SEAL_REFUSED,
+        ),
+    ] {
+        let msg = open_with(&state, &up, sid, before, None);
+        let (reply, unclaimed) = deliver(&state, &up, msg, Arc::clone(&vault)).await;
+        assert_eq!(refusal(&reply), format!("Credential refused: {why}"));
+        assert!(unclaimed, "{sid}: the upstream connection is never used");
+        assert_eq!(refused_lines(&mut rx).len(), 1, "{sid}");
+    }
+    assert!(up.received().is_empty());
+    assert!(state.lock_inner().sessions.is_empty());
+
+    let msg = open_with(&state, &up, "s-up-after", sealed_for(OPEN_ASSET), None);
+    let (reply, _) = deliver(&state, &up, msg, vault).await;
+    assert!(
+        matches!(reply, Message::McpSessionOpened { success: true, .. }),
+        "{reply:?}"
+    );
+    let sess = state.lock_inner().sessions["s-up-after"].clone_snapshot();
+    let list = json!({"jsonrpc": "2.0", "id": 3, "method": "tools/list"});
+    post_json_on_brokered_fd(&state, &sess, "tools/list", &list, None, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        up.received()[0]
+            .headers
+            .get("authorization")
+            .map(String::as_str),
+        Some("Bearer upstream-bearer")
+    );
+    assert!(refused_lines(&mut rx).is_empty());
+}
+
+/// Battle: opens read before the migration labelled the asset's secret race
+/// opens read after it, on one gateway and one vault pipe (forced to
+/// interleave by a barrier). Every stale open is refused with the operator
+/// sentence and audited; every labelled one opens.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn battle_opens_racing_the_reseal_fail_closed_until_it_lands() {
+async fn battle_opens_racing_the_migration_fail_closed_until_it_lands() {
     let up = FakeUpstream::start(Mode::default()).await;
     let (state, mut rx) = audited_state("race");
-    let (vault, asked) = counting_vault("upstream-secret");
+    let (vault, asked) = real_vault();
     const N: usize = 6;
     let barrier = Arc::new(tokio::sync::Barrier::new(2 * N));
     let mut tasks = Vec::new();
@@ -334,9 +451,9 @@ async fn battle_opens_racing_the_reseal_fail_closed_until_it_lands() {
         let stale = i % 2 == 0;
         let sid = format!("s-race-{i}");
         let blob = if stale {
-            SSH_PASSWORD_CT.to_vec()
+            unlabelled("upstream-bearer")
         } else {
-            test_sealed_for(OPEN_ASSET)
+            sealed_for(OPEN_ASSET)
         };
         let msg = open_with(&state, &up, &sid, blob, None);
         let fd = std::os::fd::OwnedFd::from(up.tcp().await.into_std().unwrap());
@@ -371,69 +488,51 @@ async fn battle_opens_racing_the_reseal_fail_closed_until_it_lands() {
             );
         }
     }
-    assert_eq!(asked.count(), N);
+    assert_eq!(asked.count(), 2 * N);
     assert_eq!(state.lock_inner().sessions.len(), N);
     for sess in state.lock_inner().sessions.values() {
         assert_eq!(
             sess.upstream_bearer.as_deref().map(|b| b.as_str()),
-            Some("upstream-secret")
+            Some("upstream-bearer")
         );
     }
     assert_eq!(refused_lines(&mut rx).len(), N);
 }
 
 /// A refusal is still a refusal when the WORM line cannot be written (the
-/// audit pipe not attached): the open fails closed, nothing is decrypted.
+/// audit pipe not attached): the open fails closed.
 #[tokio::test]
 async fn a_refusal_the_audit_cannot_record_still_refuses() {
     let up = FakeUpstream::start(Mode::default()).await;
     let dir = std::env::temp_dir().join(format!("mcp-secret-noaudit-{}", std::process::id()));
     let rec = crate::mcp_recording::McpRecording::with_storage_base(dir);
     let state = GatewayState::new(crate::audit::McpAudit::with_recording(rec), None);
-    let (vault, asked) = counting_vault("root-password");
-    let msg = open_with(&state, &up, "s-no-audit", SSH_PASSWORD_CT.to_vec(), None);
+    let (vault, asked) = real_vault();
+    let msg = open_with(&state, &up, "s-no-audit", unlabelled(SSH_PASSWORD), None);
     let (reply, unclaimed) = deliver(&state, &up, msg, vault).await;
     assert_eq!(
         refusal(&reply),
         format!("Credential refused: {SECRET_NOT_SEALED_FOR_ASSET}")
     );
-    assert_eq!(asked.count(), 0);
+    assert_eq!(asked.count(), 1);
     assert!(unclaimed);
     assert!(state.lock_inner().sessions.is_empty());
 }
 
-/// What an open or a discovery reads when the vault refuses a secret's
-/// seal (wire, frozen in `mcp_wire_tests.rs` too).
-const SEAL_REFUSED: &str = "the vault cannot open the secret with this asset's key \
-(forged or damaged secret, refused): enter the secret again";
+/// What an open or a discovery reads when the vault's key does not open a
+/// secret (wire, frozen in `mcp_wire_tests.rs` too).
+const SEAL_REFUSED: &str = "the vault cannot open the secret (forged, damaged, or saved before \
+the upgrade; refused): run `vauban-supervisor migrate-mcp-secrets`, or enter the secret again";
 
 /// What an open or a discovery reads first when the vault cannot answer.
 const VAULT_UNAVAILABLE: &str = "the vault is unavailable, try again: ";
 
-/// The vault's answer to a ciphertext whose header names the asset but
-/// whose sealed part was not sealed with it: AES-GCM fails the tag
-/// (`vauban-vault` `KeyError::CryptoError(CryptoError::DecryptionFailed)`).
-const VAULT_TAG_REFUSAL: &str = "crypto error: decryption failed (wrong key or tampered data)";
-
-/// A test vault that refuses every decrypt, as the real one does a forged
-/// header (the asset's header over another ciphertext).
-fn refusing_vault() -> (Arc<VaultDecryptClient>, VaultSeen) {
-    answering_vault(|_| Err(VAULT_TAG_REFUSAL.into()))
-}
-
-/// A ciphertext sealed for `asset_id` whose sealed part is `fill`: two
-/// fills are two different secrets of the same asset.
-fn sealed_for_with(asset_id: &str, fill: u8) -> Vec<u8> {
-    use base64::Engine as _;
-    let mut raw = shared::vault_envelope::bound_header(asset_id)
-        .unwrap()
-        .to_vec();
-    raw.extend_from_slice(&[fill; 44]);
-    format!(
-        "v1:{}",
-        base64::engine::general_purpose::STANDARD.encode(raw)
-    )
-    .into_bytes()
+/// A ciphertext the vault's key does not open: `secret` encrypted with the
+/// former `mcp_credentials` key. A forged or damaged one fails the same
+/// AES-GCM tag.
+fn unopenable(secret: &str) -> Vec<u8> {
+    let former = vauban_vault::keyring::Keyring::new(&[7; 32], "mcp_credentials", 1);
+    former.encrypt(secret.as_bytes()).unwrap().into_bytes()
 }
 
 /// Every WORM line received so far, by `event`.
@@ -466,7 +565,7 @@ fn the_vault_refusal_line(rx: &mut tokio::sync::mpsc::Receiver<Message>, sid: &s
     assert_eq!(d["asset_id"], OPEN_ASSET);
     assert_eq!(d["session_id"], sid);
     let text = d.to_string();
-    assert!(!text.contains("v1:") && !text.contains("Wlpa"), "{text}");
+    assert!(!text.contains("v1:"), "{text}");
     assert!(!text.contains("crypto error"), "{text}");
 }
 
@@ -491,18 +590,17 @@ fn the_unopened_line(
     d
 }
 
-/// Attack: a compromised web forges a bearer whose plaintext header names
-/// this asset over another ciphertext. The key-free header check passes
-/// it; the vault fails the AES-GCM tag. The open is refused with a clear
+/// Attack: a bearer the vault's key does not open (forged, damaged, or not
+/// yet migrated from the former domains). The open is refused with a clear
 /// sentence (the vault's words stay in the log), a critical WORM line says
-/// the vault refused the seal, and the upstream is never touched: the
-/// secret is opened before the brokered connection is claimed.
+/// the vault refused it, and the upstream is never touched: the secret is
+/// opened before the brokered connection is claimed.
 #[tokio::test]
 async fn attack_a_forged_bearer_the_vault_refuses_is_audited_before_the_upstream() {
     let up = FakeUpstream::start(Mode::default()).await;
     let (state, mut rx) = audited_state("tag");
-    let (vault, asked) = refusing_vault();
-    let msg = open_with(&state, &up, "s-bad-tag", test_sealed_for(OPEN_ASSET), None);
+    let (vault, asked) = real_vault();
+    let msg = open_with(&state, &up, "s-bad-tag", unopenable("sk-1"), None);
     let (reply, unclaimed) = deliver(&state, &up, msg, vault).await;
     assert_eq!(
         refusal(&reply),
@@ -515,27 +613,20 @@ async fn attack_a_forged_bearer_the_vault_refuses_is_audited_before_the_upstream
     the_vault_refusal_line(&mut rx, "s-bad-tag", "bearer");
 }
 
-/// The same forgery on the identity key of a visit that forwards identity
+/// The same on the identity key of a visit that forwards identity
 /// (the bearer is genuine): refused, audited as `identity_key`, nothing
 /// signed, the upstream never touched.
 #[tokio::test]
 async fn attack_a_forged_identity_key_the_vault_refuses_is_audited_before_the_upstream() {
     let up = FakeUpstream::start(Mode::default()).await;
     let (state, mut rx) = audited_state("tag-id");
-    let genuine = String::from_utf8(sealed_for_with(OPEN_ASSET, 0x11)).unwrap();
-    let (vault, asked) = answering_vault(move |ct| {
-        if ct == genuine {
-            Ok("upstream-bearer".into())
-        } else {
-            Err(VAULT_TAG_REFUSAL.into())
-        }
-    });
+    let (vault, asked) = real_vault();
     let msg = open_with(
         &state,
         &up,
         "s-bad-key",
-        sealed_for_with(OPEN_ASSET, 0x11),
-        Some(test_sealed_for(OPEN_ASSET)),
+        sealed_for(OPEN_ASSET),
+        Some(unopenable(TEST_IDENTITY_SEED)),
     );
     let (reply, unclaimed) = deliver(&state, &up, msg, vault).await;
     assert_eq!(
@@ -558,16 +649,13 @@ async fn attack_a_forged_identity_key_the_vault_refuses_is_audited_before_the_up
 async fn a_vault_error_refuses_the_open_with_a_line_that_is_no_forgery() {
     for (tag, error) in [
         ("denied", "unauthorized: vault capability denied"),
-        (
-            "version",
-            "unknown key version 9 for domain 'mcp_credentials'",
-        ),
+        ("version", "unknown key version 9 for domain 'credentials'"),
     ] {
         let up = FakeUpstream::start(Mode::default()).await;
         let (state, mut rx) = audited_state(&format!("vault-error-{tag}"));
         let (vault, asked) = answering_vault(move |_| Err(error.into()));
         let sid = format!("s-vault-error-{tag}");
-        let msg = open_with(&state, &up, &sid, test_sealed_for(OPEN_ASSET), None);
+        let msg = open_with(&state, &up, &sid, sealed_for(OPEN_ASSET), None);
         let (reply, unclaimed) = deliver(&state, &up, msg, Arc::clone(&vault)).await;
         assert_eq!(
             refusal(&reply),
@@ -586,7 +674,7 @@ async fn a_vault_error_refuses_the_open_with_a_line_that_is_no_forgery() {
 
         let dsid = format!("mcp-discover-vault-error-{tag}");
         let (reply, unclaimed) =
-            discover_through_web(&state, &up, &dsid, test_sealed_for(OPEN_ASSET), vault).await;
+            discover_through_web(&state, &up, &dsid, sealed_for(OPEN_ASSET), vault).await;
         assert_eq!(
             discover_refusal(&reply),
             format!("credential decrypt: vault decrypt error: {error}")
@@ -605,14 +693,12 @@ async fn a_vault_error_the_audit_cannot_record_still_refuses() {
     let dir = std::env::temp_dir().join(format!("mcp-vault-error-noaudit-{}", std::process::id()));
     let rec = crate::mcp_recording::McpRecording::with_storage_base(dir);
     let state = GatewayState::new(crate::audit::McpAudit::with_recording(rec), None);
-    for (sid, vault) in [
-        (
-            "s-vault-error-no-audit",
-            answering_vault(|_| Err("unauthorized: vault capability denied".into())).0,
-        ),
-        ("s-forged-no-audit", refusing_vault().0),
+    let denied = answering_vault(|_| Err("unauthorized: vault capability denied".into())).0;
+    for (sid, vault, blob) in [
+        ("s-vault-error-no-audit", denied, sealed_for(OPEN_ASSET)),
+        ("s-forged-no-audit", real_vault().0, unopenable("sk-1")),
     ] {
-        let msg = open_with(&state, &up, sid, test_sealed_for(OPEN_ASSET), None);
+        let msg = open_with(&state, &up, sid, blob, None);
         let (reply, unclaimed) = deliver(&state, &up, msg, vault).await;
         assert!(refusal(&reply).starts_with("Credential "), "{reply:?}");
         assert!(unclaimed, "the upstream connection is never used");
@@ -637,13 +723,7 @@ async fn a_vault_that_goes_away_fails_the_open_promptly_with_a_retryable_reason(
         drop(vault_ch);
         asked
     });
-    let msg = open_with(
-        &state,
-        &up,
-        "s-vault-gone",
-        test_sealed_for(OPEN_ASSET),
-        None,
-    );
+    let msg = open_with(&state, &up, "s-vault-gone", sealed_for(OPEN_ASSET), None);
     let (reply, unclaimed) = tokio::time::timeout(
         crate::test_support::WAIT_LIMIT,
         deliver(&state, &up, msg, Arc::clone(&vault)),
@@ -666,7 +746,7 @@ async fn a_vault_that_goes_away_fails_the_open_promptly_with_a_retryable_reason(
             &state,
             &up,
             "mcp-discover-gone",
-            test_sealed_for(OPEN_ASSET),
+            sealed_for(OPEN_ASSET),
             vault,
         ),
     )
@@ -704,7 +784,7 @@ async fn a_silent_vault_fails_the_open_past_the_deadline() {
         &up,
         "s-vault-silent",
         Vec::new(),
-        Some(test_sealed_for(OPEN_ASSET)),
+        Some(sealed_for(OPEN_ASSET)),
     );
     let (reply, unclaimed) = tokio::time::timeout(
         crate::test_support::WAIT_LIMIT,
@@ -737,31 +817,18 @@ async fn battle_forged_and_genuine_opens_on_one_vault_pipe_each_get_their_own_ve
     let up = FakeUpstream::start(Mode::default()).await;
     let (state, mut rx) = audited_state("forged-race");
     const N: usize = 6;
-    let (vault, asked) = answering_vault(|ct| {
-        let raw = {
-            use base64::Engine as _;
-            base64::engine::general_purpose::STANDARD
-                .decode(ct.trim_start_matches("v1:"))
-                .unwrap()
-        };
-        let fill = *raw.last().unwrap();
-        if fill % 2 == 0 {
-            Ok(format!("secret-{fill}"))
-        } else {
-            Err(VAULT_TAG_REFUSAL.into())
-        }
-    });
+    let (vault, asked) = real_vault();
     let barrier = Arc::new(tokio::sync::Barrier::new(2 * N));
     let mut tasks = Vec::new();
     for i in 0..2 * N {
         let sid = format!("s-forged-race-{i}");
-        let msg = open_with(
-            &state,
-            &up,
-            &sid,
-            sealed_for_with(OPEN_ASSET, i as u8),
-            None,
-        );
+        let secret = format!("secret-{i}");
+        let blob = if i % 2 == 0 {
+            sealed(SecretKind::Bearer, OPEN_ASSET, &secret)
+        } else {
+            unopenable(&secret)
+        };
+        let msg = open_with(&state, &up, &sid, blob, None);
         let fd = std::os::fd::OwnedFd::from(up.tcp().await.into_std().unwrap());
         let (state, vault, barrier) = (state.clone(), Arc::clone(&vault), Arc::clone(&barrier));
         tasks.push(tokio::spawn(async move {
@@ -837,13 +904,13 @@ async fn battle_forged_and_genuine_opens_on_one_vault_pipe_each_get_their_own_ve
 async fn an_identity_key_that_opens_to_no_seed_refuses_the_open() {
     let up = FakeUpstream::start(Mode::default()).await;
     let (state, _rx) = audited_state("bad-seed");
-    let (vault, asked) = counting_vault("not a seed");
+    let (vault, asked) = real_vault();
     let msg = open_with(
         &state,
         &up,
         "s-bad-seed",
         Vec::new(),
-        Some(test_sealed_for(OPEN_ASSET)),
+        Some(sealed(SecretKind::IdentityKey, OPEN_ASSET, "not a seed")),
     );
     let (reply, unclaimed) = deliver(&state, &up, msg, vault).await;
     assert!(
@@ -913,27 +980,34 @@ fn discover_refusal(reply: &Message) -> String {
     }
 }
 
-/// A compromised web hands the proxy an SSH password ciphertext, or
-/// another asset's bearer, in a discovery: refused before any decrypt, the
-/// upstream FD never claimed, nothing sent upstream, and a WORM line says
-/// it was a discovery (no ciphertext in it).
+/// A compromised web hands the proxy an SSH password ciphertext, another
+/// asset's bearer, or the asset's signing key, in a discovery: opened by
+/// the vault, then refused, the upstream FD never claimed, nothing sent
+/// upstream, and a WORM line says it was a discovery. Plaintext is refused
+/// without asking the vault.
 #[tokio::test]
-async fn attack_a_secret_not_sealed_for_the_asset_in_a_discovery_is_refused_and_audited() {
+async fn attack_a_secret_not_of_the_asset_in_a_discovery_is_refused_and_audited() {
     let up = FakeUpstream::start(Mode::default()).await;
     let (state, mut rx) = audited_state("discover");
-    let (vault, asked) = counting_vault("root-password");
+    let (vault, asked) = real_vault();
     let cases = [
         (
             "mcp-discover-ssh",
-            SSH_PASSWORD_CT.to_vec(),
+            unlabelled(SSH_PASSWORD),
             SECRET_NOT_SEALED_FOR_ASSET,
             "not_sealed_for_asset",
         ),
         (
             "mcp-discover-other",
-            test_sealed_for(OTHER_ASSET),
+            sealed_for(OTHER_ASSET),
             SECRET_OF_ANOTHER_ASSET,
             "sealed_for_another_asset",
+        ),
+        (
+            "mcp-discover-key",
+            sealed_seed(OPEN_ASSET),
+            SECRET_OF_ANOTHER_KIND,
+            "wrong_secret_kind",
         ),
         (
             "mcp-discover-plain",
@@ -942,7 +1016,7 @@ async fn attack_a_secret_not_sealed_for_the_asset_in_a_discovery_is_refused_and_
             "plaintext",
         ),
     ];
-    for (sid, blob, why, reason) in cases.clone() {
+    for (sid, blob, why, reason) in cases {
         let (reply, unclaimed) =
             discover_through_web(&state, &up, sid, blob, Arc::clone(&vault)).await;
         assert_eq!(
@@ -950,39 +1024,24 @@ async fn attack_a_secret_not_sealed_for_the_asset_in_a_discovery_is_refused_and_
             format!("Credential refused: {why}")
         );
         assert!(unclaimed, "{sid}: the upstream connection is never used");
-        let lines = refused_lines(&mut rx);
-        assert_eq!(lines.len(), 1, "{sid}: {lines:?}");
-        let (kind, d) = &lines[0];
-        assert_eq!(*kind, AuditEventType::McpPrivilegeEscalationAttempt);
+        let d = the_label_refusal_line(&mut rx, sid, "bearer", reason);
         assert_eq!(d["discovery"], true);
-        assert_eq!(d["secret_kind"], "bearer");
-        assert_eq!(d["reason"], reason);
-        assert_eq!(d["asset_id"], OPEN_ASSET);
-        assert_eq!(d["session_id"], sid);
-        let text = d.to_string();
-        assert!(!text.contains("CQkJ") && !text.contains("v1:") && !text.contains("sk-live"));
     }
-    assert_eq!(asked.count(), 0, "the vault is never asked");
+    assert_eq!(asked.count(), 3, "all but the plaintext");
     assert!(up.received().is_empty(), "nothing reaches the upstream");
     assert!(state.lock_inner().sessions.is_empty());
 }
 
-/// Attack on a discovery: the forged bearer (this asset's header over
-/// another ciphertext) is refused by the vault before the upstream is
-/// touched, and the critical line says it was a discovery.
+/// Attack on a discovery: a bearer the vault's key does not open is refused
+/// before the upstream is touched, and the critical line says it was a
+/// discovery.
 #[tokio::test]
 async fn attack_a_forged_bearer_in_a_discovery_is_audited_before_the_upstream() {
     let up = FakeUpstream::start(Mode::default()).await;
     let (state, mut rx) = audited_state("discover-tag");
-    let (vault, asked) = refusing_vault();
-    let (reply, unclaimed) = discover_through_web(
-        &state,
-        &up,
-        "mcp-discover-tag",
-        test_sealed_for(OPEN_ASSET),
-        vault,
-    )
-    .await;
+    let (vault, asked) = real_vault();
+    let (reply, unclaimed) =
+        discover_through_web(&state, &up, "mcp-discover-tag", unopenable("sk-1"), vault).await;
     assert_eq!(
         discover_refusal(&reply),
         format!("Credential refused: {SEAL_REFUSED}")
@@ -1001,19 +1060,19 @@ async fn attack_a_forged_bearer_in_a_discovery_is_audited_before_the_upstream() 
 }
 
 /// A discovery refused when the WORM line cannot be written (audit pipe
-/// not attached) is still refused, before any decrypt.
+/// not attached) is still refused.
 #[tokio::test]
 async fn a_discovery_refusal_the_audit_cannot_record_still_refuses() {
     let up = FakeUpstream::start(Mode::default()).await;
     let dir = std::env::temp_dir().join(format!("mcp-secret-disc-noaudit-{}", std::process::id()));
     let rec = crate::mcp_recording::McpRecording::with_storage_base(dir);
     let state = GatewayState::new(crate::audit::McpAudit::with_recording(rec), None);
-    let (vault, asked) = counting_vault("root-password");
+    let (vault, asked) = real_vault();
     let (reply, unclaimed) = discover_through_web(
         &state,
         &up,
         "mcp-discover-noaudit",
-        SSH_PASSWORD_CT.to_vec(),
+        unlabelled(SSH_PASSWORD),
         vault,
     )
     .await;
@@ -1021,23 +1080,23 @@ async fn a_discovery_refusal_the_audit_cannot_record_still_refuses() {
         discover_refusal(&reply),
         format!("Credential refused: {SECRET_NOT_SEALED_FOR_ASSET}")
     );
-    assert_eq!(asked.count(), 0);
+    assert_eq!(asked.count(), 1);
     assert!(unclaimed);
     assert!(up.received().is_empty());
 }
 
-/// The legitimate discovery: a bearer sealed for the asset is opened by the
-/// vault (bound verb, this asset) and reaches the upstream; no refusal line.
+/// The legitimate discovery: the asset's bearer is opened and reaches the
+/// upstream without its label; no refusal line.
 #[tokio::test]
 async fn e2e_a_discovery_with_a_bearer_sealed_for_the_asset_lists_the_tools() {
     let up = FakeUpstream::start(Mode::default()).await;
     let (state, mut rx) = audited_state("discover-ok");
-    let (vault, asked) = counting_vault("upstream-bearer");
+    let (vault, asked) = real_vault();
     let (reply, unclaimed) = discover_through_web(
         &state,
         &up,
         "mcp-discover-ok",
-        test_sealed_for(OPEN_ASSET),
+        sealed_for(OPEN_ASSET),
         vault,
     )
     .await;
@@ -1063,13 +1122,13 @@ async fn e2e_a_discovery_with_a_bearer_sealed_for_the_asset_lists_the_tools() {
     assert!(refused_lines(&mut rx).is_empty());
 }
 
-/// Invariant: every production place that decrypts an MCP secret runs the
-/// key-free header check first and audits its refusal. The decrypting
-/// helpers are called from `main.rs` only; each function of `main.rs` that
+/// Invariant: every production place that opens an MCP secret checks first
+/// that the secrets are ciphertext, opens them before the upstream
+/// connection is claimed, and audits both refusals. The opening helpers are called from `main.rs` only; each function of `main.rs` that
 /// calls one (or `sign_identity`, which wraps the identity seed) calls
 /// `vault::check_open_secrets(` and a `record_*secret_refused(` before it.
 #[test]
-fn every_mcp_secret_decrypt_is_preceded_by_the_audited_header_check() {
+fn every_mcp_secret_is_opened_and_checked_before_the_upstream_is_claimed() {
     let src_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     // The production part: up to the first inline test module (a
     // `#[cfg(test)] mod name;` declaration is not one).
@@ -1088,14 +1147,16 @@ fn every_mcp_secret_decrypt_is_preceded_by_the_audited_header_check() {
     for entry in std::fs::read_dir(&src_dir).unwrap() {
         let path = entry.unwrap().path();
         let name = path.file_name().unwrap().to_str().unwrap().to_string();
-        if name == "main.rs" || name == "vault.rs" || name.ends_with("_tests.rs") {
+        if ["main.rs", "vault.rs", "test_support.rs"].contains(&name.as_str())
+            || name.ends_with("_tests.rs")
+        {
             continue;
         }
         let body = prod_of(&std::fs::read_to_string(&path).unwrap());
         for helper in [
             "materialise_upstream_bearer(",
             "materialise_identity_seed(",
-            "decrypt_bound(",
+            ".decrypt(",
         ] {
             assert!(!body.contains(helper), "{name} calls {helper}");
         }
@@ -1136,14 +1197,23 @@ fn every_mcp_secret_decrypt_is_preceded_by_the_audited_header_check() {
         let Some(call) = call else { continue };
         let check = f
             .find("vault::check_open_secrets(")
-            .unwrap_or_else(|| panic!("{name} decrypts without the header check"));
+            .unwrap_or_else(|| panic!("{name} opens a secret without the first check"));
         let audit = f
             .find("secret_refused(")
             .unwrap_or_else(|| panic!("{name} does not audit a refused secret"));
         assert!(
             check < audit && audit < call,
-            "{name}: check, audit, then decrypt"
+            "{name}: check, audit, then open"
         );
+        let claimed = f.find("claim_pending_wait(").unwrap();
+        let opened = &f[call..claimed];
+        assert_eq!(
+            opened.matches("report_secret_error(").count(),
+            2,
+            "{name}: the bearer's refusal and the key's are audited"
+        );
+        assert!(!f[claimed..].contains("materialise_"), "{name}");
+        assert!(!f[claimed..].contains("sign_identity("), "{name}");
         checked.push(name);
     }
     checked.sort();

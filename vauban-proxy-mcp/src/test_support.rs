@@ -68,11 +68,21 @@ impl tracing::field::Visit for LineFields<'_> {
     }
 }
 
+/// Call before a test sets its own subscriber. While a single one exists,
+/// `tracing` asks the thread that first reaches a log line whether anyone
+/// listens, and keeps the answer: a test on another thread would silence
+/// it for this one. A second subscriber, kept forever, makes it ask all.
+pub(crate) fn listen_on_every_thread() {
+    static SECOND: std::sync::OnceLock<tracing::Dispatch> = std::sync::OnceLock::new();
+    SECOND.get_or_init(|| tracing::Dispatch::new(tracing_subscriber::registry()));
+}
+
 /// Record every log event of this thread, at every level, until the
 /// guard drops.
 pub(crate) fn capture_logs() -> (tracing::subscriber::DefaultGuard, Logs) {
     use tracing_subscriber::layer::SubscriberExt as _;
     let logs = Logs::default();
+    listen_on_every_thread();
     let subscriber = tracing_subscriber::registry().with(logs.clone());
     (tracing::subscriber::set_default(subscriber), logs)
 }
@@ -97,6 +107,71 @@ pub(crate) fn json_request(body: serde_json::Value) -> axum::extract::Request {
         .header("content-type", "application/json")
         .body(axum::body::Body::from(body.to_string()))
         .unwrap()
+}
+
+/// The vault's key ring for asset secrets, as the vault derives it.
+fn credentials() -> vauban_vault::keyring::Keyring {
+    vauban_vault::keyring::Keyring::new(&[7; 32], "credentials", 1)
+}
+
+/// What the database holds for an SSH, RDP or SQL secret, or for an MCP one
+/// saved before labels: `secret` really encrypted in `credentials`.
+pub(crate) fn unlabelled(secret: &str) -> Vec<u8> {
+    credentials()
+        .encrypt(secret.as_bytes())
+        .unwrap()
+        .into_bytes()
+}
+
+/// What web stores for the secret `kind` of the MCP asset `asset`.
+pub(crate) fn sealed(
+    kind: shared::mcp_secret::McpSecretKind,
+    asset: &str,
+    secret: &str,
+) -> Vec<u8> {
+    unlabelled(&shared::mcp_secret::label(kind, asset, secret).unwrap())
+}
+
+/// A bearer of `asset`, whatever it is.
+pub(crate) fn sealed_for(asset: &str) -> Vec<u8> {
+    sealed(
+        shared::mcp_secret::McpSecretKind::Bearer,
+        asset,
+        "upstream-bearer",
+    )
+}
+
+/// What the vault answers to a ciphertext of `credentials`: its text, or
+/// its own error.
+pub(crate) fn vault_opens(ciphertext: &str) -> Result<String, String> {
+    let opened = credentials().decrypt(ciphertext);
+    opened
+        .map(|text| String::from_utf8(text).unwrap())
+        .map_err(|e| e.to_string())
+}
+
+/// A vault that opens with its real keys whatever the proxy asks.
+pub(crate) fn credentials_vault() -> std::sync::Arc<crate::vault::VaultDecryptClient> {
+    use shared::messages::{Message, SensitiveString};
+    let (client_ch, vault_ch) = shared::ipc::IpcChannel::pair().unwrap();
+    let client = crate::vault::VaultDecryptClient::new(client_ch).unwrap();
+    tokio::spawn(std::sync::Arc::clone(&client).process_incoming());
+    std::thread::spawn(move || {
+        while let Ok(Message::VaultDecrypt {
+            request_id,
+            ciphertext,
+            ..
+        }) = vault_ch.recv()
+        {
+            let opened = vault_opens(&ciphertext);
+            let _ = vault_ch.send(&Message::VaultDecryptResponse {
+                request_id,
+                error: opened.as_ref().err().cloned(),
+                plaintext: opened.ok().map(SensitiveString::new),
+            });
+        }
+    });
+    client
 }
 
 #[cfg(test)]

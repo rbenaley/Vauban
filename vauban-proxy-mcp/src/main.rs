@@ -4643,7 +4643,7 @@ async fn sign_identity(
         .map_err(vault::SecretError::Failed)
 }
 
-/// Write the WORM line of a refused secret (header check or vault seal);
+/// Write the WORM line of a refused secret;
 /// a line the audit cannot write is logged, the refusal stands.
 async fn audit_secret_refused(
     audit: &McpAudit,
@@ -4666,8 +4666,9 @@ async fn audit_secret_refused(
     }
 }
 
-/// Log a secret the vault did not open and audit it: a seal the vault
-/// refuses is a forgery (critical line), a vault error (`vault_error`) or
+/// Log a secret that was not opened and audit it: one whose label is not
+/// this asset's, or that the vault's key does not open, is a forgery
+/// (critical line), a vault error (`vault_error`) or
 /// a vault that did not answer (`vault_unavailable`) a line that is no
 /// forgery, anything else only a warning.
 async fn report_secret_error(
@@ -4680,7 +4681,7 @@ async fn report_secret_error(
     match err {
         vault::SecretError::Refused(refused) => {
             let kind = refused.secret.as_str();
-            warn!(session_id = %session_id, kind, reason = refused.reason, discovery, "MCP secret refused by the vault");
+            warn!(session_id = %session_id, kind, reason = refused.reason, discovery, "MCP secret refused");
             audit_secret_refused(audit, ids, refused, discovery).await;
         }
         vault::SecretError::VaultError(unopened) | vault::SecretError::Unavailable(unopened) => {
@@ -4699,8 +4700,8 @@ async fn report_secret_error(
     }
 }
 
-/// The sentence of a bearer the vault did not open: `refused` when the
-/// seal was refused (a forgery), `failed` otherwise.
+/// The sentence of a bearer that was not opened: `refused` when the secret
+/// itself was, `failed` otherwise.
 fn bearer_refusal(refused: &str, failed: &str, err: &vault::SecretError) -> String {
     match err {
         vault::SecretError::Refused(_) => identity_refusal(refused, err),
@@ -4898,17 +4899,16 @@ async fn open_with_parts(
         None
     };
 
-    // Every secret must be sealed for this asset (the one the token names)
-    // before the upstream is touched or the vault asked: an SSH password or
-    // another asset's key swapped into the open goes nowhere. Audited.
+    // Every secret must be there and be ciphertext before the vault is
+    // asked. Audited.
     let identity_key = identity.is_some().then_some(signing_key.as_slice());
-    if let Err(refused) = vault::check_open_secrets(&credential_blob, identity_key, &asset_id) {
+    if let Err(refused) = vault::check_open_secrets(&credential_blob, identity_key) {
         let kind = refused.secret.as_str();
         warn!(
             session_id = %session_id,
             kind,
             reason = refused.reason,
-            "McpSessionOpen refused: secret not sealed for this asset"
+            "McpSessionOpen refused: secret missing or in clear"
         );
         let ids = (session_id.as_str(), user_id.as_str(), asset_id.as_str());
         audit_secret_refused(&state.audit, ids, &refused, false).await;
@@ -4965,10 +4965,11 @@ async fn open_with_parts(
         }
     }
 
-    // The vault opens the secrets before the upstream connection is
-    // claimed: a forged one (this asset's header over another ciphertext)
-    // is refused by the vault, audited, and never reaches the upstream; a
-    // vault that does not answer fails the open within its deadline.
+    // The secrets are opened, and their label compared with the asset the
+    // token names, before the upstream connection is claimed: an SSH
+    // password, another asset's secret or the bearer and the key swapped
+    // are refused, audited, and never sent nor signed with; a vault that
+    // does not answer fails the open within its deadline.
     let ids = (session_id.as_str(), user_id.as_str(), asset_id.as_str());
     let bearer = materialise_upstream_bearer(vault.as_ref(), credential_blob, &asset_id).await;
     let upstream_bearer = match bearer {
@@ -5902,10 +5903,9 @@ async fn discover_catalogue(
         return fail("Access denied".into());
     }
 
-    // The bearer must be sealed for this asset before the upstream is
-    // touched or the vault asked, as on an open: an SSH password or
-    // another asset's secret goes nowhere. Audited; a refusal the audit
-    // cannot record still refuses.
+    // The secrets must be there and be ciphertext before the vault is
+    // asked, as on an open. Audited; a refusal the audit cannot record
+    // still refuses.
     let who = match state.take_discover_identity(&session_id, unix_now()) {
         Ok(who) => who,
         Err(why) => {
@@ -5914,11 +5914,11 @@ async fn discover_catalogue(
         }
     };
     let identity_key = who.as_ref().map(|w| w.key_blob.as_slice());
-    if let Err(refused) = vault::check_open_secrets(&credential_blob, identity_key, &asset_id) {
+    if let Err(refused) = vault::check_open_secrets(&credential_blob, identity_key) {
         warn!(
             session_id = %session_id,
             reason = refused.reason,
-            "McpDiscover refused: secret not sealed for this asset"
+            "McpDiscover refused: secret missing or in clear"
         );
         let ids = (session_id.as_str(), user_id.as_str(), asset_id.as_str());
         audit_secret_refused(audit, ids, &refused, true).await;
@@ -5929,8 +5929,8 @@ async fn discover_catalogue(
         return fail(identity_refusal(why, &refused));
     }
 
-    // The vault checks the seal before the upstream is touched: a forged
-    // header over another ciphertext is refused here and audited.
+    // Opened, and its label compared with the asset the token names, before
+    // the upstream is touched: any other secret is refused and audited.
     let ids = (session_id.as_str(), user_id.as_str(), asset_id.as_str());
     let bearer = materialise_upstream_bearer(vault.as_ref(), credential_blob, &asset_id).await;
     let bearer_secret = match bearer {
@@ -9679,9 +9679,17 @@ mod gwt_tests {
         })
         .await;
         assert_eq!(e, INVALID_EXPIRES_AT);
-        for (sid, blob) in [
-            ("s-sealed", b"v1:CIPHER".to_vec()),
-            ("s-plain", b"Secret-Bearer-9".to_vec()),
+        for (sid, blob, why) in [
+            (
+                "s-sealed",
+                b"v1:CIPHER".to_vec(),
+                "Credential decrypt failed: vault client not available",
+            ),
+            (
+                "s-plain",
+                b"Secret-Bearer-9".to_vec(),
+                "Credential refused: credential_blob is not a vault envelope (plaintext refused)",
+            ),
         ] {
             let e = refused_open(sid, OpenWiring::Granting, |m| {
                 if let Message::McpSessionOpen {
@@ -9692,10 +9700,7 @@ mod gwt_tests {
                 }
             })
             .await;
-            assert_eq!(
-                e,
-                "Credential refused: credential_blob is not a vault envelope (plaintext refused)"
-            );
+            assert_eq!(e, why);
             assert!(
                 !e.contains("Secret-Bearer-9"),
                 "the secret is never echoed: {e}"

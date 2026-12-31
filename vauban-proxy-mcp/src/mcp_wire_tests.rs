@@ -1211,7 +1211,7 @@ async fn visit_life_records_are_frozen() {
     assert!(keys(decided).contains("overridden"));
 }
 
-/// The WORM line of a secret refused before any decrypt, on an open and
+/// The WORM line of a secret whose label is another asset's, on an open and
 /// on an admin's discovery: auditors read these names and values.
 #[tokio::test]
 async fn the_secret_refused_worm_lines_are_frozen() {
@@ -1220,9 +1220,15 @@ async fn the_secret_refused_worm_lines_are_frozen() {
         std::env::temp_dir().join(format!("mcp-wire-secret-{}", std::process::id())),
     )
     .with_audit_tx(tx);
-    let refused = crate::vault::sealed_for_asset(
+    let text = shared::mcp_secret::label(
         crate::vault::SecretKind::Bearer,
-        &crate::vault::test_sealed_for("7a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d"),
+        "7a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d",
+        "sk-1",
+    )
+    .unwrap();
+    let refused = crate::vault::labelled(
+        crate::vault::SecretKind::Bearer,
+        &text,
         "0f6c2a8e-1b2d-4c3e-9f4a-5b6c7d8e9f01",
     )
     .unwrap_err();
@@ -1779,9 +1785,8 @@ async fn refusal_flood_reason_sentence_and_fields_are_frozen() {
     assert_eq!(sealed["session_id"], e.sid.as_str(), "{sealed}");
 }
 
-/// The WORM line of a secret whose header names the asset but that the
-/// vault refuses to open (a forged header over another ciphertext): the
-/// whole line an auditor reads, `ts` aside, a privilege escalation
+/// The WORM line of a secret the vault's key does not open (forged or
+/// damaged, or of the former domains): the whole line an auditor reads, `ts` aside, a privilege escalation
 /// attempt, on an open and a discovery. The vault's words stay out.
 #[tokio::test]
 async fn the_vault_refused_seal_worm_line_is_frozen() {
@@ -1907,8 +1912,8 @@ fn the_vault_refusal_sentences_are_frozen() {
     assert_eq!(crate::vault::VAULT_UNAVAILABLE, "vault_unavailable");
     assert_eq!(
         crate::vault::SECRET_SEAL_REFUSED,
-        "the vault cannot open the secret with this asset's key (forged or damaged secret, \
-         refused): enter the secret again"
+        "the vault cannot open the secret (forged, damaged, or saved before the upgrade; refused): \
+         run `vauban-supervisor migrate-mcp-secrets`, or enter the secret again"
     );
     assert_eq!(
         crate::vault::VAULT_UNAVAILABLE_SENTENCE,
@@ -1931,7 +1936,7 @@ fn the_vault_refusal_sentences_are_frozen() {
     let erred = vault::SecretError::VaultError(SecretRefused {
         secret: SecretKind::Bearer,
         reason: crate::vault::VAULT_ERROR,
-        message: "vault decrypt error: unknown key version 9 for domain 'mcp_credentials'".into(),
+        message: "vault decrypt error: unknown key version 9 for domain 'credentials'".into(),
     });
     let open =
         |e| crate::bearer_refusal(crate::CREDENTIAL_REFUSED, crate::CREDENTIAL_NOT_OPENED, e);
@@ -1944,8 +1949,8 @@ fn the_vault_refusal_sentences_are_frozen() {
     };
     assert_eq!(
         open(&seal),
-        "Credential refused: the vault cannot open the secret with this asset's key \
-         (forged or damaged secret, refused): enter the secret again"
+        "Credential refused: the vault cannot open the secret (forged, damaged, or saved before the upgrade; refused): \
+         run `vauban-supervisor migrate-mcp-secrets`, or enter the secret again"
     );
     assert_eq!(
         open(&late),
@@ -1955,12 +1960,12 @@ fn the_vault_refusal_sentences_are_frozen() {
     assert_eq!(
         open(&erred),
         "Credential decrypt failed: vault decrypt error: unknown key version 9 for domain \
-         'mcp_credentials'"
+         'credentials'"
     );
     assert_eq!(
         discover(&seal),
-        "Credential refused: the vault cannot open the secret with this asset's key \
-         (forged or damaged secret, refused): enter the secret again"
+        "Credential refused: the vault cannot open the secret (forged, damaged, or saved before the upgrade; refused): \
+         run `vauban-supervisor migrate-mcp-secrets`, or enter the secret again"
     );
     assert_eq!(
         discover(&late),
@@ -1973,8 +1978,9 @@ fn the_vault_refusal_sentences_are_frozen() {
     );
     assert_eq!(
         crate::identity_refusal(crate::IDENTITY_NOT_SIGNED, &seal),
-        "Identity cannot be signed: the vault cannot open the secret with this asset's key \
-         (forged or damaged secret, refused): enter the secret again"
+        "Identity cannot be signed: the vault cannot open the secret (forged, damaged, or saved \
+         before the upgrade; refused): run `vauban-supervisor migrate-mcp-secrets`, or enter \
+         the secret again"
     );
     // Every way the vault fails to answer, as the open reads it after the
     // prefix (the pipe tests in vault.rs produce each).

@@ -957,7 +957,7 @@ pub(crate) fn fake_vault() -> Arc<VaultCryptoClient> {
 }
 
 /// What web asked the vault to seal: (verb, domain, asset id).
-type SealRequests = Arc<Mutex<Vec<(&'static str, String, String)>>>;
+type SealRequests = Arc<Mutex<Vec<(String, String)>>>;
 
 /// [`fake_vault`], recording each request.
 fn recording_fake_vault() -> (Arc<VaultCryptoClient>, SealRequests) {
@@ -970,30 +970,17 @@ fn recording_fake_vault() -> (Arc<VaultCryptoClient>, SealRequests) {
     tokio::spawn(async move { pump.process_incoming().await });
     std::thread::spawn(move || {
         while let Ok(msg) = peer.recv() {
-            let (request_id, plaintext) = match msg {
-                Message::VaultEncrypt {
-                    request_id,
-                    plaintext,
-                    domain,
-                } => {
-                    log.lock()
-                        .unwrap()
-                        .push(("VaultEncrypt", domain, String::new()));
-                    (request_id, plaintext)
-                }
-                Message::VaultEncryptBound {
-                    request_id,
-                    plaintext,
-                    domain,
-                    asset_id,
-                } => {
-                    log.lock()
-                        .unwrap()
-                        .push(("VaultEncryptBound", domain, asset_id));
-                    (request_id, plaintext)
-                }
-                _ => continue,
+            let Message::VaultEncrypt {
+                request_id,
+                plaintext,
+                domain,
+            } = msg
+            else {
+                continue;
             };
+            log.lock()
+                .unwrap()
+                .push((domain, plaintext.as_str().to_string()));
             {
                 let ct = format!(
                     "v1:{}",
@@ -1198,10 +1185,8 @@ fn refusing_vault() -> Arc<VaultCryptoClient> {
     tokio::spawn(async move { pump.process_incoming().await });
     std::thread::spawn(move || {
         while let Ok(msg) = peer.recv() {
-            let request_id = match msg {
-                Message::VaultEncrypt { request_id, .. }
-                | Message::VaultEncryptBound { request_id, .. } => request_id,
-                _ => continue,
+            let Message::VaultEncrypt { request_id, .. } = msg else {
+                continue;
             };
             let reply = Message::VaultEncryptResponse {
                 request_id,
@@ -1347,10 +1332,9 @@ async fn a_forwarding_asset_saved_with_a_vault_stores_a_sealed_key() {
     test_db::cleanup(&mut conn).await;
 }
 
-/// SECURITY: an MCP asset's identity seed and upstream bearer are sealed
-/// for that asset, in their own domains, when the admin forms save it;
-/// nothing of an MCP asset goes to the shared credentials domain (the one
-/// SSH and RDP secrets use, which the MCP proxy can no longer open).
+/// SECURITY: an MCP asset's identity seed and upstream bearer are encrypted
+/// with the label of that asset and of what each is for, when the admin
+/// forms save it: without it the MCP proxy refuses them.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn an_mcp_assets_secrets_are_sealed_for_the_asset() {
@@ -1389,14 +1373,18 @@ async fn an_mcp_assets_secrets_are_sealed_for_the_asset() {
         .first(&mut conn)
         .await
         .unwrap();
-    assert_eq!(
-        seen.lock().unwrap().clone(),
-        vec![(
-            "VaultEncryptBound",
-            "mcp_identity".to_string(),
-            uuid.to_string()
-        )]
-    );
+    {
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 1, "the identity key alone");
+        let (domain, text) = &seen[0];
+        assert_eq!(domain, "credentials");
+        let seed = shared::mcp_secret::unlabel(
+            text,
+            shared::mcp_secret::McpSecretKind::IdentityKey,
+            &uuid.to_string(),
+        );
+        assert_eq!(seed.expect("labelled for this asset").len(), 44);
+    }
 
     // A bearer provisioned in clear (lab, API) is sealed for the asset on
     // the next save.
@@ -1428,11 +1416,7 @@ async fn an_mcp_assets_secrets_are_sealed_for_the_asset() {
     );
     assert_eq!(
         seen.lock().unwrap().clone(),
-        vec![(
-            "VaultEncryptBound",
-            "mcp_credentials".to_string(),
-            uuid.to_string()
-        )]
+        vec![bearer_encryption(uuid, "sk-live-upstream")]
     );
     let cfg = stored_config(&mut conn, id).await;
     assert!(cfg["password"].as_str().unwrap().starts_with("v1:"));
@@ -2711,8 +2695,8 @@ async fn discover_without_proxy_shows_the_constant_message() {
 //
 // An MCP server that refuses any call without a shared secret in
 // `Authorization` is given that secret on the asset forms ("Upstream
-// secret"). It is stored as `connection_config.password`, sealed for the
-// asset in `mcp_credentials`, never shown again, and shipped to the proxy
+// secret"). It is stored as `connection_config.password`, encrypted with a
+// label naming the asset, never shown again, and shipped to the proxy
 // only as that ciphertext (`credential_blob`) on every open and discovery.
 
 /// The envelope [`fake_vault`] answers for `plaintext`.
@@ -2720,12 +2704,27 @@ fn fake_envelope(plaintext: &str) -> String {
     format!("v1:{}", blake3::hash(plaintext.as_bytes()).to_hex())
 }
 
-/// The `(verb, domain, asset)` seals asked for `mcp_credentials`.
-fn credential_seals(seen: &SealRequests) -> Vec<(&'static str, String, String)> {
+/// The text web encrypts for the upstream secret of `asset`.
+fn labelled_bearer(asset: Uuid, secret: &str) -> String {
+    format!("vauban-mcp-secret:v1:bearer:{asset}:{secret}")
+}
+
+/// What [`fake_vault`] makes of it: the `password` the row keeps.
+fn stored_secret(asset: Uuid, secret: &str) -> String {
+    fake_envelope(&labelled_bearer(asset, secret))
+}
+
+/// The one encryption a new upstream secret asks for.
+fn bearer_encryption(asset: Uuid, secret: &str) -> (String, String) {
+    ("credentials".to_string(), labelled_bearer(asset, secret))
+}
+
+/// The upstream secrets the vault was asked to encrypt.
+fn credential_seals(seen: &SealRequests) -> Vec<(String, String)> {
     seen.lock()
         .unwrap()
         .iter()
-        .filter(|(_, domain, _)| domain == "mcp_credentials")
+        .filter(|(_, text)| text.contains(":bearer:"))
         .cloned()
         .collect()
 }
@@ -2801,8 +2800,8 @@ async fn post_mcp_edit(
 }
 
 /// Given an admin and a vault, when an MCP asset is created with an
-/// upstream secret, then its `password` is the envelope sealed for that
-/// asset in `mcp_credentials` (the generic Secret field is ignored), and
+/// upstream secret, then its `password` is the ciphertext of the secret
+/// labelled for that asset (the generic Secret field is ignored), and
 /// neither the secret nor its ciphertext reaches a page or the API.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
@@ -2834,15 +2833,11 @@ async fn an_upstream_secret_set_on_create_is_sealed_for_the_asset_and_never_show
     let (id, uuid, _) = created(&mut conn, &hostname).await;
     assert_eq!(
         credential_seals(&seen),
-        vec![(
-            "VaultEncryptBound",
-            "mcp_credentials".to_string(),
-            uuid.to_string()
-        )],
-        "one seal, bound to this asset"
+        vec![bearer_encryption(uuid, "sk-crm-create")],
+        "one encryption, labelled for this asset"
     );
     let cfg = stored_config(&mut conn, id).await;
-    let sealed = fake_envelope("sk-crm-create");
+    let sealed = stored_secret(uuid, "sk-crm-create");
     assert_eq!(cfg["password"].as_str(), Some(sealed.as_str()));
     assert!(shared::vault_envelope::is_vault_envelope(&sealed));
     let raw = cfg.to_string();
@@ -3022,7 +3017,7 @@ async fn an_upstream_secret_edit_blank_keeps_new_replaces_remove_drops() {
         assert!(matches!(resp.status_code().as_u16(), 302 | 303));
         assert_eq!(
             password(&stored_config(&mut conn, id).await),
-            Some(fake_envelope("sk-first")),
+            Some(stored_secret(uuid, "sk-first")),
             "{extra:?}"
         );
     }
@@ -3046,15 +3041,11 @@ async fn an_upstream_secret_edit_blank_keeps_new_replaces_remove_drops() {
     .await;
     assert_eq!(
         password(&stored_config(&mut conn, id).await),
-        Some(fake_envelope("sk-rotated"))
+        Some(stored_secret(uuid, "sk-rotated"))
     );
     assert_eq!(
         credential_seals(&seen),
-        vec![(
-            "VaultEncryptBound",
-            "mcp_credentials".to_string(),
-            uuid.to_string()
-        )]
+        vec![bearer_encryption(uuid, "sk-rotated")]
     );
 
     // Remove ticked with a new value: refused, nothing changes.
@@ -3080,7 +3071,7 @@ async fn an_upstream_secret_edit_blank_keeps_new_replaces_remove_drops() {
     );
     assert_eq!(
         password(&stored_config(&mut conn, id).await),
-        Some(fake_envelope("sk-rotated"))
+        Some(stored_secret(uuid, "sk-rotated"))
     );
 
     // Remove alone: gone, the rest of the row kept.
@@ -3249,7 +3240,7 @@ async fn discovery_and_a_visit_open_send_the_sealed_upstream_secret() {
     )
     .await;
     let (id, uuid, _) = created(&mut conn, &hostname).await;
-    let sealed = fake_envelope("sk-crm-ship");
+    let sealed = stored_secret(uuid, "sk-crm-ship");
     let csrf = app.generate_csrf_token();
     let resp = admin_server
         .post(&format!("/assets/manage/{uuid}/discover-mcp-tools"))
@@ -3373,7 +3364,7 @@ async fn a_non_admin_or_csrf_less_post_cannot_set_the_upstream_secret() {
         .await;
         assert_eq!(
             stored_config(&mut conn, id).await["password"].as_str(),
-            Some(fake_envelope("sk-admin").as_str())
+            Some(stored_secret(uuid, "sk-admin").as_str())
         );
     }
     assert!(credential_seals(&seen).is_empty(), "nothing was sealed");
@@ -3405,7 +3396,7 @@ async fn a_non_admin_or_csrf_less_post_cannot_set_the_upstream_secret() {
     assert_eq!(n, 0);
     assert_eq!(
         stored_config(&mut conn, id).await["password"].as_str(),
-        Some(fake_envelope("sk-admin").as_str())
+        Some(stored_secret(uuid, "sk-admin").as_str())
     );
     test_db::cleanup(&mut conn).await;
 }

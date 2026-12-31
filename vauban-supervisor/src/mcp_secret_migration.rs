@@ -1,31 +1,36 @@
-//! Re-seal the secrets of MCP assets for their asset (`migrate-mcp-secrets`).
+//! Label the secrets of MCP assets for their asset (`migrate-mcp-secrets`).
 //!
 //! An MCP asset's upstream bearer (`password`) and identity signing seed
-//! (`identity_signing_key`) used to be vault ciphertext of the shared
-//! `credentials` domain, the one SSH and RDP secrets use, bound to nothing.
-//! They now live in `mcp_credentials` / `mcp_identity`, each sealed for the
-//! asset UUID; the MCP proxy can only open those. This offline operator
-//! step (run once at upgrade, like `migrate-secrets`, with the vault master
-//! key) re-seals the old rows. Plaintext only exists inside this process,
-//! which already holds the master key, and is wiped after each field.
+//! (`identity_signing_key`) are ciphertext of the vault's `credentials`
+//! domain whose text starts with a label: the asset, and what the secret
+//! is for (`shared::mcp_secret`). The MCP proxy refuses any other. Two
+//! older forms may be stored: a ciphertext of `credentials` without a
+//! label, and one of the former `mcp_credentials` / `mcp_identity` domains,
+//! sealed for the asset (`vauban_vault::legacy_mcp_seal`). This offline
+//! operator step (run once at upgrade, like `migrate-secrets`, with the
+//! vault master key) rewrites both. Plaintext only exists inside this
+//! process, which already holds the master key, and is wiped after each
+//! field.
 //!
-//! Why offline and not a vault verb web calls: an online "re-wrap from
-//! `credentials`" verb would let a compromised web re-seal an SSH password
-//! for its MCP asset, the very swap the binding closes. Nothing in a shared
+//! Why offline and not a vault verb web calls: an online "add the label"
+//! verb would let a compromised web label an SSH password for its MCP
+//! asset, the very swap the label stops. Nothing in an unlabelled
 //! ciphertext says which asset it belongs to, so only the operator, holding
 //! the master key, may decide.
 //!
-//! A shared ciphertext found verbatim in another asset's row (or in the
-//! other secret of the same row) was copied there and is refused: the
-//! operator enters that secret again. A shared ciphertext found nowhere
-//! else is not re-sealed either unless the operator names its asset
+//! A former seal proves whose secret it is: one of this asset is labelled
+//! without asking. An unlabelled ciphertext found verbatim in another
+//! asset's row (or in the other secret of the same row) was copied there
+//! and is refused: the operator enters that secret again. One found nowhere
+//! else is not labelled either unless the operator names its asset
 //! (`--accept-shared <asset uuid>`): the SSH asset it was copied from may
-//! have been rotated or deleted since, and re-sealing it would hand an old
+//! have been rotated or deleted since, and labelling it would hand an old
 //! SSH password to the MCP upstream. The refusal line names the asset and
 //! its upstream so the operator can check it. Plaintext in an MCP row was
-//! typed for that asset and is sealed. A deleted asset holds no secret
+//! typed for that asset and is encrypted with its label. A refused secret
+//! is left as it was. A deleted asset holds no secret
 //! (`assets_tombstone_no_secrets`); its row is read all the same.
-//! Idempotent: a field already sealed for its asset is left as is. Each
+//! Idempotent: a field already labelled for its asset is left as is. Each
 //! write lands only over the document that was read, and stamps
 //! `updated_at` so an admin save started before it is refused instead of
 //! putting the old ciphertext back.
@@ -41,15 +46,17 @@ use std::collections::HashSet;
 
 use diesel::pg::PgConnection;
 use diesel::prelude::*;
-use shared::vault_envelope::{DOMAIN_MCP_CREDENTIALS, DOMAIN_MCP_IDENTITY, is_vault_envelope};
+use shared::mcp_secret::{LabelError, McpSecretKind, label, unlabel};
+use shared::vault_envelope::is_vault_envelope;
 use vauban_db::schema::assets;
 use vauban_vault::keyring::Keyring;
-use zeroize::Zeroize;
+use vauban_vault::legacy_mcp_seal::{self as former, Seal};
+use zeroize::{Zeroize, Zeroizing};
 
-/// The secret fields of an MCP asset and the domain each is sealed in.
-pub const MCP_SECRET_FIELDS: [(&str, &str); 2] = [
-    ("password", DOMAIN_MCP_CREDENTIALS),
-    ("identity_signing_key", DOMAIN_MCP_IDENTITY),
+/// The secret fields of an MCP asset and what each is for.
+pub const MCP_SECRET_FIELDS: [(&str, McpSecretKind); 2] = [
+    ("password", McpSecretKind::Bearer),
+    ("identity_signing_key", McpSecretKind::IdentityKey),
 ];
 
 /// Every `connection_config` field that may hold a secret, on any asset:
@@ -61,27 +68,20 @@ const ANY_SECRET_FIELDS: [&str; 4] = [
     "identity_signing_key",
 ];
 
-/// The keyrings the migration reads from and seals into.
+/// The keyrings of the migration: it reads and writes `shared`, and only
+/// reads the two former ones.
 pub struct MigrationKeys {
     pub shared: Keyring,
-    pub bearer: Keyring,
-    pub identity: Keyring,
+    former_bearer: Keyring,
+    former_identity: Keyring,
 }
 
 impl MigrationKeys {
     pub fn new(master: &[u8; 32], version: u32) -> Self {
         Self {
             shared: Keyring::new(master, "credentials", version),
-            bearer: Keyring::new(master, DOMAIN_MCP_CREDENTIALS, version),
-            identity: Keyring::new(master, DOMAIN_MCP_IDENTITY, version),
-        }
-    }
-
-    fn sealed_in(&self, domain: &str) -> &Keyring {
-        if domain == DOMAIN_MCP_IDENTITY {
-            &self.identity
-        } else {
-            &self.bearer
+            former_bearer: Keyring::new(master, former::DOMAIN_BEARER, version),
+            former_identity: Keyring::new(master, former::DOMAIN_IDENTITY, version),
         }
     }
 }
@@ -89,25 +89,30 @@ impl MigrationKeys {
 /// What happened to one field.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FieldOutcome {
-    /// Already sealed for this asset: left as is.
+    /// Already labelled for this asset: left as is.
     AlreadySealed,
-    /// Was plaintext: sealed for the asset.
+    /// Was plaintext: encrypted with its label.
     SealedPlaintext,
-    /// Was a shared-domain ciphertext: re-sealed for the asset.
+    /// Was an unlabelled ciphertext or one of the former format: encrypted
+    /// again with its label.
     Resealed,
     /// Left as is (the proxy keeps refusing it); the sentence says why.
     Refused(&'static str),
 }
 
-/// Why a shared ciphertext copied from elsewhere is not re-sealed.
+/// Why a ciphertext copied from elsewhere is not labelled.
 pub const COPIED_SECRET: &str =
     "the same ciphertext is stored for another secret or asset: enter this secret again";
-/// Why a ciphertext sealed for another asset is not touched.
+/// Why a secret labelled or formerly sealed for another asset is not
+/// touched.
 pub const SEALED_FOR_ANOTHER_ASSET: &str = "sealed for another asset: enter this secret again";
 /// Why a ciphertext that opens in no domain is not touched.
 pub const UNREADABLE: &str = "not readable in the credentials domain: enter this secret again";
-/// Why a shared ciphertext the operator did not name is not re-sealed.
-pub const SHARED_NEEDS_CONSENT: &str = "a shared credentials ciphertext, maybe another asset's \
+/// Why a ciphertext whose label cannot be read is not touched.
+pub const UNREADABLE_LABEL: &str =
+    "its label cannot be read by this version: enter this secret again";
+/// Why an unlabelled ciphertext the operator did not name is not labelled.
+pub const SHARED_NEEDS_CONSENT: &str = "a ciphertext without a label, maybe another asset's \
      secret: check the upstream, then run again with --accept-shared <asset uuid>, \
      or enter this secret again";
 /// Why a secret field holding anything but a string is not touched.
@@ -160,71 +165,104 @@ fn is_seed(pt: &[u8]) -> bool {
 
 /// The new value of one field of the asset `asset_uuid`, or `None` when it
 /// stays. `copied` holds every secret string stored elsewhere;
-/// `accept_shared`, the operator named this asset: its shared ciphertext
-/// is its own secret.
+/// `accept_shared`, the operator named this asset: its unlabelled
+/// ciphertext is its own secret.
 pub fn reseal_field(
     keys: &MigrationKeys,
-    domain: &str,
+    kind: McpSecretKind,
     value: &str,
     asset_uuid: &str,
     copied: &HashSet<String>,
     accept_shared: bool,
 ) -> (Option<String>, FieldOutcome) {
-    let target = keys.sealed_in(domain);
-    let seed_ok = |pt: &[u8]| domain != DOMAIN_MCP_IDENTITY || is_seed(pt);
-    if !is_vault_envelope(value) {
-        if !seed_ok(value.as_bytes()) {
-            return (None, FieldOutcome::Refused(NOT_A_SEED));
-        }
-        return match target.encrypt_bound(value.as_bytes(), asset_uuid) {
-            Ok(ct) => (Some(ct), FieldOutcome::SealedPlaintext),
-            Err(_) => (None, FieldOutcome::Refused(UNREADABLE)),
-        };
-    }
-    if let Ok(mut pt) = target.decrypt_bound(value, asset_uuid) {
-        pt.zeroize();
-        return (None, FieldOutcome::AlreadySealed);
-    }
-    if keys.bearer.decrypt_bound(value, asset_uuid).is_ok()
-        || keys.identity.decrypt_bound(value, asset_uuid).is_ok()
-    {
-        // Sealed for this asset, in the other MCP domain: a secret moved
-        // from one field to the other.
-        return (None, FieldOutcome::Refused(COPIED_SECRET));
-    }
-    if let Some(b) = value.split_once(':').map(|(_, p)| p)
-        && bound_magic(b)
-    {
-        return (None, FieldOutcome::Refused(SEALED_FOR_ANOTHER_ASSET));
-    }
-    if copied.contains(value) {
-        return (None, FieldOutcome::Refused(COPIED_SECRET));
-    }
-    let Ok(mut pt) = keys.shared.decrypt(value) else {
-        return (None, FieldOutcome::Refused(UNREADABLE));
+    let (opened, outcome) = match own_secret(keys, kind, value, asset_uuid, copied, accept_shared) {
+        Ok(own) => own,
+        Err(left) => return (None, left),
     };
-    if !accept_shared {
-        pt.zeroize();
-        return (None, FieldOutcome::Refused(SHARED_NEEDS_CONSENT));
-    }
-    if !seed_ok(&pt) {
-        pt.zeroize();
+    if kind == McpSecretKind::IdentityKey && !is_seed(&opened) {
         return (None, FieldOutcome::Refused(NOT_A_SEED));
     }
-    let sealed = target.encrypt_bound(&pt, asset_uuid);
-    pt.zeroize();
+    let sealed = std::str::from_utf8(&opened)
+        .ok()
+        .and_then(|secret| label(kind, asset_uuid, secret))
+        .and_then(|text| keys.shared.encrypt(text.as_bytes()).ok());
     match sealed {
-        Ok(ct) => (Some(ct), FieldOutcome::Resealed),
-        Err(_) => (None, FieldOutcome::Refused(UNREADABLE)),
+        Some(ct) => (Some(ct), outcome),
+        None => (None, FieldOutcome::Refused(UNREADABLE)),
     }
 }
 
-/// Whether a base64 payload starts with the bound magic.
-fn bound_magic(b64: &str) -> bool {
-    use base64::Engine as _;
-    base64::engine::general_purpose::STANDARD
-        .decode(b64)
-        .is_ok_and(|raw| raw.starts_with(&shared::vault_envelope::BOUND_MAGIC))
+/// The secret of a field that must be labelled, once it is known to be this
+/// asset's own, and how it was stored. `Err` when the field stays as it is.
+fn own_secret(
+    keys: &MigrationKeys,
+    kind: McpSecretKind,
+    value: &str,
+    asset_uuid: &str,
+    copied: &HashSet<String>,
+    accept_shared: bool,
+) -> Result<(Zeroizing<Vec<u8>>, FieldOutcome), FieldOutcome> {
+    let refused = |why| Err(FieldOutcome::Refused(why));
+    if !is_vault_envelope(value) {
+        let typed = Zeroizing::new(value.as_bytes().to_vec());
+        return Ok((typed, FieldOutcome::SealedPlaintext));
+    }
+    let Ok(opened) = keys.shared.decrypt(value).map(Zeroizing::new) else {
+        return formerly_sealed(keys, kind, value, asset_uuid);
+    };
+    // A text that is not UTF-8 holds no label.
+    let labelled = std::str::from_utf8(&opened).map_or(Err(LabelError::Unlabelled), |t| {
+        unlabel(t, kind, asset_uuid)
+    });
+    match labelled {
+        Ok(_) => Err(FieldOutcome::AlreadySealed),
+        Err(LabelError::OtherAsset) => refused(SEALED_FOR_ANOTHER_ASSET),
+        Err(LabelError::WrongKind) => refused(COPIED_SECRET),
+        Err(LabelError::Unreadable) => refused(UNREADABLE_LABEL),
+        Err(LabelError::Unlabelled) if is_copied(value, copied) => refused(COPIED_SECRET),
+        Err(LabelError::Unlabelled) if !accept_shared => refused(SHARED_NEEDS_CONSENT),
+        Err(LabelError::Unlabelled) => Ok((opened, FieldOutcome::Resealed)),
+    }
+}
+
+/// Whether the ciphertext `value` is one of those stored elsewhere. The
+/// vault reads `v01:` as `v1:`, so the zeros in front of a key version do not
+/// count; its base64 has one spelling only.
+fn is_copied(value: &str, elsewhere: &HashSet<String>) -> bool {
+    let plain = |v: &str| {
+        let version = v.strip_prefix('v')?;
+        Some(version.trim_start_matches('0').to_string())
+    };
+    let wanted = plain(value);
+    elsewhere.iter().any(|other| plain(other) == wanted)
+}
+
+/// [`own_secret`] for a ciphertext the `credentials` domain does not open:
+/// the former format says, with the key, whose secret it is.
+fn formerly_sealed(
+    keys: &MigrationKeys,
+    kind: McpSecretKind,
+    value: &str,
+    asset_uuid: &str,
+) -> Result<(Zeroizing<Vec<u8>>, FieldOutcome), FieldOutcome> {
+    let (own, other) = match kind {
+        McpSecretKind::Bearer => (&keys.former_bearer, &keys.former_identity),
+        McpSecretKind::IdentityKey => (&keys.former_identity, &keys.former_bearer),
+    };
+    if former::seal_of(value, asset_uuid) == Seal::OtherAsset {
+        return Err(FieldOutcome::Refused(SEALED_FOR_ANOTHER_ASSET));
+    }
+    if let Ok(opened) = former::open(own, value, asset_uuid) {
+        return Ok((opened, FieldOutcome::Resealed));
+    }
+    // Sealed for this asset, as its other secret: moved from one field to
+    // the other.
+    let moved = former::open(other, value, asset_uuid).is_ok();
+    Err(FieldOutcome::Refused(if moved {
+        COPIED_SECRET
+    } else {
+        UNREADABLE
+    }))
 }
 
 /// The new `connection_config` of one MCP asset (or `None` when nothing
@@ -244,7 +282,7 @@ pub fn reseal_config(
     let Some(obj) = out.as_object_mut() else {
         return (None, outcomes);
     };
-    for (field, domain) in MCP_SECRET_FIELDS {
+    for (field, kind) in MCP_SECRET_FIELDS {
         let value = match obj.get(field) {
             None | Some(serde_json::Value::Null) => continue,
             Some(serde_json::Value::String(v)) if v.is_empty() => continue,
@@ -261,7 +299,7 @@ pub fn reseal_config(
                 copied.insert(v.to_string());
             }
         }
-        let (new, outcome) = reseal_field(keys, domain, &value, asset_uuid, &copied, accept_shared);
+        let (new, outcome) = reseal_field(keys, kind, &value, asset_uuid, &copied, accept_shared);
         if let Some(ct) = new {
             obj.insert(field.to_string(), serde_json::Value::String(ct));
             changed = true;
@@ -319,9 +357,9 @@ pub struct MigrationReport {
     pub accept_shared_unknown: Vec<uuid::Uuid>,
 }
 
-/// Re-seal every MCP asset. Prints one line per field touched or
-/// refused (the operator's trail). `dry_run` writes nothing; `accepted`
-/// are the assets whose shared ciphertext the operator vouched for.
+/// Label the secrets of every MCP asset. Prints one line per field touched
+/// or refused (the operator's trail). `dry_run` writes nothing; `accepted`
+/// are the assets whose unlabelled ciphertext the operator vouched for.
 pub fn migrate_mcp_secrets(
     conn: &mut PgConnection,
     keys: &MigrationKeys,
@@ -528,6 +566,136 @@ mod tests {
     /// A 32-byte Ed25519 seed in standard base64, as web makes one.
     const SEED_A: &str = "BQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQU=";
 
+    /// Really written by the release that sealed MCP secrets for their
+    /// asset (commit 8a497129), with [`MASTER`] and for [`ASSET_A`]: the
+    /// bearer `bearer-a` with key versions 1 and 2, and [`SEED_A`].
+    const FORMER_BEARER: &str =
+        "v1:VkJPVU5EMDEPbCqOGy1MPp9KW2x9jp8Bwx3MgLbK3wWaNv2/xJGovx7LXwZyFi+XfLOIOWaBzOtGDC8o";
+    const FORMER_BEARER_V2: &str =
+        "v2:VkJPVU5EMDEPbCqOGy1MPp9KW2x9jp8B7VyyKJACmeRPhefj5azJe2K63Mk682e8IvppOVgp4PtOkxum";
+    const FORMER_SEED: &str = "v1:VkJPVU5EMDEPbCqOGy1MPp9KW2x9jp8BmJrGPKRXtcAJj+AE8g8H+qH1esRHVF8r3C7nvi7/bcpyNJ3qE1NpbP7exSdrIIr0tvSWFmCOKX1z3kwZ2xYAv303r747UgQB";
+
+    /// The secret the MCP proxy reads in a stored value.
+    fn proxy_reads(
+        k: &MigrationKeys,
+        stored: &str,
+        kind: McpSecretKind,
+        asset: &str,
+    ) -> Result<String, LabelError> {
+        let text = String::from_utf8(k.shared.decrypt(stored).unwrap()).unwrap();
+        unlabel(&text, kind, asset).map(str::to_string)
+    }
+
+    fn stored(k: &MigrationKeys, kind: McpSecretKind, asset: &str, secret: &str) -> String {
+        let text = label(kind, asset, secret).unwrap();
+        k.shared.encrypt(text.as_bytes()).unwrap()
+    }
+
+    /// What the former release sealed for this asset is labelled without
+    /// asking (its seal proves whose it is), an old key version included.
+    #[test]
+    fn a_secret_of_the_former_domains_is_labelled_for_its_asset() {
+        let k = MigrationKeys::new(&MASTER, 2);
+        for (kind, old, want) in [
+            (McpSecretKind::Bearer, FORMER_BEARER, "bearer-a"),
+            (McpSecretKind::Bearer, FORMER_BEARER_V2, "bearer-a"),
+            (McpSecretKind::IdentityKey, FORMER_SEED, SEED_A),
+        ] {
+            let (new, outcome) = reseal_field(&k, kind, old, ASSET_A, &none(), false);
+            assert_eq!(outcome, FieldOutcome::Resealed);
+            let new = new.unwrap();
+            assert!(new.starts_with("v2:"), "the current key: {new}");
+            assert_eq!(proxy_reads(&k, &new, kind, ASSET_A), Ok(want.to_string()));
+            assert_eq!(
+                reseal_field(&k, kind, &new, ASSET_A, &none(), false),
+                (None, FieldOutcome::AlreadySealed)
+            );
+        }
+    }
+
+    /// SECURITY: a former ciphertext copied from another MCP asset, moved to
+    /// the other field, or damaged is never labelled, consent or not.
+    #[test]
+    fn attack_a_former_secret_of_another_asset_or_kind_is_not_labelled() {
+        let k = keys();
+        let damaged = FORMER_BEARER.replace("GDC8o", "GDC8p");
+        assert_ne!(damaged, FORMER_BEARER);
+        for (kind, value, asset, why) in [
+            (
+                McpSecretKind::Bearer,
+                FORMER_BEARER,
+                ASSET_B,
+                SEALED_FOR_ANOTHER_ASSET,
+            ),
+            (
+                McpSecretKind::IdentityKey,
+                FORMER_SEED,
+                ASSET_B,
+                SEALED_FOR_ANOTHER_ASSET,
+            ),
+            (
+                McpSecretKind::IdentityKey,
+                FORMER_BEARER,
+                ASSET_A,
+                COPIED_SECRET,
+            ),
+            (McpSecretKind::Bearer, FORMER_SEED, ASSET_A, COPIED_SECRET),
+            (McpSecretKind::Bearer, &damaged, ASSET_A, UNREADABLE),
+            // Sealed with a key version this appliance does not have.
+            (McpSecretKind::Bearer, FORMER_BEARER_V2, ASSET_A, UNREADABLE),
+        ] {
+            for consent in [false, true] {
+                assert_eq!(
+                    reseal_field(&k, kind, value, asset, &none(), consent),
+                    (None, FieldOutcome::Refused(why)),
+                    "{kind:?} {value}"
+                );
+            }
+        }
+    }
+
+    /// SECURITY: the copy of a ciphertext is found however its key version
+    /// is written (`v01:` opens as `v1:` does), on either side.
+    #[test]
+    fn attack_a_copy_with_its_key_version_written_otherwise_is_not_labelled() {
+        let k = keys();
+        let ssh = k.shared.encrypt(b"root-password").unwrap();
+        let respelled = ssh.replacen("v1:", "v001:", 1);
+        assert!(
+            k.shared.decrypt(&respelled).is_ok(),
+            "it opens all the same"
+        );
+        for (stored, elsewhere) in [(&respelled, &ssh), (&ssh, &respelled)] {
+            let copied: HashSet<String> = [elsewhere.clone()].into();
+            assert_eq!(
+                reseal_field(&k, McpSecretKind::Bearer, stored, ASSET_A, &copied, true),
+                (None, FieldOutcome::Refused(COPIED_SECRET))
+            );
+        }
+    }
+
+    /// SECURITY: a labelled secret of another asset, of the other kind, or
+    /// whose label cannot be read keeps its label, consent or not.
+    #[test]
+    fn attack_a_labelled_secret_of_another_asset_or_kind_is_not_relabelled() {
+        let k = keys();
+        let of_b = stored(&k, McpSecretKind::Bearer, ASSET_B, "bearer-b");
+        let seed = stored(&k, McpSecretKind::IdentityKey, ASSET_A, SEED_A);
+        let later = k.shared.encrypt(b"vauban-mcp-secret:v2:bearer:x").unwrap();
+        for (value, why) in [
+            (&of_b, SEALED_FOR_ANOTHER_ASSET),
+            (&seed, COPIED_SECRET),
+            (&later, UNREADABLE_LABEL),
+        ] {
+            for consent in [false, true] {
+                assert_eq!(
+                    reseal_field(&k, McpSecretKind::Bearer, value, ASSET_A, &none(), consent),
+                    (None, FieldOutcome::Refused(why))
+                );
+            }
+        }
+    }
+
     fn outs(v: &[(&str, FieldOutcome)]) -> Vec<(String, FieldOutcome)> {
         v.iter().map(|(f, o)| (f.to_string(), o.clone())).collect()
     }
@@ -539,8 +707,8 @@ mod tests {
         assert_eq!(
             MCP_SECRET_FIELDS,
             [
-                ("password", "mcp_credentials"),
-                ("identity_signing_key", "mcp_identity")
+                ("password", McpSecretKind::Bearer),
+                ("identity_signing_key", McpSecretKind::IdentityKey)
             ]
         );
         assert_eq!(
@@ -557,13 +725,17 @@ mod tests {
         );
         assert_eq!(
             SHARED_NEEDS_CONSENT,
-            "a shared credentials ciphertext, maybe another asset's secret: check the \
+            "a ciphertext without a label, maybe another asset's secret: check the \
              upstream, then run again with --accept-shared <asset uuid>, or enter this \
              secret again"
         );
         assert_eq!(
             NOT_ALL_RESEALED,
             "some MCP secrets were not re-sealed: their assets stay refused until fixed"
+        );
+        assert_eq!(
+            UNREADABLE_LABEL,
+            "its label cannot be read by this version: enter this secret again"
         );
         assert_eq!(NOT_A_STRING, "not a string: enter this secret again");
         assert_eq!(
@@ -610,7 +782,7 @@ mod tests {
         let k = keys();
         let legacy = k.shared.encrypt(b"old-root-password").unwrap();
         assert_eq!(
-            reseal_field(&k, DOMAIN_MCP_CREDENTIALS, &legacy, ASSET_A, &none(), false),
+            reseal_field(&k, McpSecretKind::Bearer, &legacy, ASSET_A, &none(), false),
             (None, FieldOutcome::Refused(SHARED_NEEDS_CONSENT))
         );
         let cfg = serde_json::json!({"password": legacy, "identity_signing_key": SEED_A});
@@ -627,7 +799,7 @@ mod tests {
         // Consent does not launder a ciphertext found elsewhere.
         let copied: HashSet<String> = [legacy.clone()].into();
         assert_eq!(
-            reseal_field(&k, DOMAIN_MCP_CREDENTIALS, &legacy, ASSET_A, &copied, true),
+            reseal_field(&k, McpSecretKind::Bearer, &legacy, ASSET_A, &copied, true),
             (None, FieldOutcome::Refused(COPIED_SECRET))
         );
     }
@@ -728,40 +900,53 @@ mod tests {
     }
 
     #[test]
-    fn a_shared_domain_secret_is_resealed_for_its_asset() {
+    fn an_unlabelled_secret_is_labelled_for_its_asset() {
         let k = keys();
         let legacy = k.shared.encrypt(b"upstream-bearer").unwrap();
         let (new, outcome) =
-            reseal_field(&k, DOMAIN_MCP_CREDENTIALS, &legacy, ASSET_A, &none(), true);
+            reseal_field(&k, McpSecretKind::Bearer, &legacy, ASSET_A, &none(), true);
         assert_eq!(outcome, FieldOutcome::Resealed);
         let new = new.unwrap();
         assert_eq!(
-            k.bearer.decrypt_bound(&new, ASSET_A).unwrap(),
-            b"upstream-bearer"
+            proxy_reads(&k, &new, McpSecretKind::Bearer, ASSET_A),
+            Ok("upstream-bearer".to_string())
         );
-        assert!(k.bearer.decrypt_bound(&new, ASSET_B).is_err());
+        assert_eq!(
+            proxy_reads(&k, &new, McpSecretKind::Bearer, ASSET_B),
+            Err(LabelError::OtherAsset)
+        );
         // Idempotent: the second run leaves it.
         assert_eq!(
-            reseal_field(&k, DOMAIN_MCP_CREDENTIALS, &new, ASSET_A, &none(), true),
+            reseal_field(&k, McpSecretKind::Bearer, &new, ASSET_A, &none(), true),
             (None, FieldOutcome::AlreadySealed)
         );
     }
 
     #[test]
-    fn a_plaintext_secret_is_sealed_and_a_seed_goes_to_its_own_domain() {
+    fn a_plaintext_secret_is_encrypted_with_its_label() {
         let k = keys();
-        let (new, outcome) = reseal_field(&k, DOMAIN_MCP_IDENTITY, SEED_A, ASSET_A, &none(), true);
+        let (new, outcome) = reseal_field(
+            &k,
+            McpSecretKind::IdentityKey,
+            SEED_A,
+            ASSET_A,
+            &none(),
+            true,
+        );
         assert_eq!(outcome, FieldOutcome::SealedPlaintext);
         let new = new.unwrap();
         assert_eq!(
-            k.identity.decrypt_bound(&new, ASSET_A).unwrap(),
-            SEED_A.as_bytes()
+            proxy_reads(&k, &new, McpSecretKind::IdentityKey, ASSET_A),
+            Ok(SEED_A.to_string())
         );
-        assert!(k.bearer.decrypt_bound(&new, ASSET_A).is_err());
+        assert_eq!(
+            proxy_reads(&k, &new, McpSecretKind::Bearer, ASSET_A),
+            Err(LabelError::WrongKind)
+        );
     }
 
     /// SECURITY: a ciphertext copied from another asset (an SSH password
-    /// pasted into an MCP row) is not laundered into the MCP domain.
+    /// pasted into an MCP row) never gets the label of the MCP asset.
     #[test]
     fn attack_a_copied_ciphertext_is_not_resealed() {
         let k = keys();
@@ -770,7 +955,7 @@ mod tests {
         assert_eq!(
             reseal_field(
                 &k,
-                DOMAIN_MCP_CREDENTIALS,
+                McpSecretKind::Bearer,
                 &ssh_password,
                 ASSET_A,
                 &copied,
@@ -795,32 +980,22 @@ mod tests {
     }
 
     #[test]
-    fn foreign_and_unreadable_ciphertexts_are_left_as_is() {
+    fn ciphertexts_that_open_nowhere_are_left_as_is() {
         let k = keys();
-        let of_b = k.identity.encrypt_bound(b"seed-b", ASSET_B).unwrap();
-        assert_eq!(
-            reseal_field(&k, DOMAIN_MCP_IDENTITY, &of_b, ASSET_A, &none(), true),
-            (None, FieldOutcome::Refused(SEALED_FOR_ANOTHER_ASSET))
-        );
-        let bearer_a = k.bearer.encrypt_bound(b"bearer-a", ASSET_A).unwrap();
-        assert_eq!(
-            reseal_field(&k, DOMAIN_MCP_IDENTITY, &bearer_a, ASSET_A, &none(), true),
-            (None, FieldOutcome::Refused(COPIED_SECRET))
-        );
         let mfa = Keyring::new(&MASTER, "mfa", 1).encrypt(b"JBSW").unwrap();
         assert_eq!(
-            reseal_field(&k, DOMAIN_MCP_CREDENTIALS, &mfa, ASSET_A, &none(), true),
+            reseal_field(&k, McpSecretKind::Bearer, &mfa, ASSET_A, &none(), true),
             (None, FieldOutcome::Refused(UNREADABLE))
         );
         assert_eq!(
-            reseal_field(&k, DOMAIN_MCP_CREDENTIALS, "x", "not-a-uuid", &none(), true),
+            reseal_field(&k, McpSecretKind::Bearer, "x", "not-a-uuid", &none(), true),
             (None, FieldOutcome::Refused(UNREADABLE))
         );
         let legacy = k.shared.encrypt(b"x").unwrap();
         assert_eq!(
             reseal_field(
                 &k,
-                DOMAIN_MCP_CREDENTIALS,
+                McpSecretKind::Bearer,
                 &legacy,
                 "not-a-uuid",
                 &none(),
@@ -900,7 +1075,7 @@ mod tests {
     /// SECURITY (audit): an identity key re-sealed under the operator's
     /// consent was not checked: any shared secret (an SSH password) became
     /// the asset's signing key. Only a 32-byte Ed25519 seed in standard
-    /// base64, as the proxy reads it, is sealed; the bearer takes anything.
+    /// base64, as the proxy reads it, is labelled; the bearer takes any text.
     #[test]
     fn attack_an_identity_key_that_is_no_seed_is_not_resealed_even_with_consent() {
         use base64::Engine as _;
@@ -914,27 +1089,46 @@ mod tests {
         ] {
             let legacy = k.shared.encrypt(pt).unwrap();
             assert_eq!(
-                reseal_field(&k, DOMAIN_MCP_IDENTITY, &legacy, ASSET_A, &none(), true),
+                reseal_field(
+                    &k,
+                    McpSecretKind::IdentityKey,
+                    &legacy,
+                    ASSET_A,
+                    &none(),
+                    true
+                ),
                 (None, FieldOutcome::Refused(NOT_A_SEED)),
                 "{pt:?}"
             );
             if let Ok(text) = std::str::from_utf8(pt) {
                 assert_eq!(
-                    reseal_field(&k, DOMAIN_MCP_IDENTITY, text, ASSET_A, &none(), true),
+                    reseal_field(&k, McpSecretKind::IdentityKey, text, ASSET_A, &none(), true),
                     (None, FieldOutcome::Refused(NOT_A_SEED)),
                     "{text}"
                 );
             }
-            // Not a seed, but a bearer may be anything.
+            // Not a seed, but a bearer may be any text the vault opens.
+            let bearer = match std::str::from_utf8(pt) {
+                Ok(_) => FieldOutcome::Resealed,
+                Err(_) => FieldOutcome::Refused(UNREADABLE),
+            };
             assert_eq!(
-                reseal_field(&k, DOMAIN_MCP_CREDENTIALS, &legacy, ASSET_A, &none(), true).1,
-                FieldOutcome::Resealed
+                reseal_field(&k, McpSecretKind::Bearer, &legacy, ASSET_A, &none(), true).1,
+                bearer
             );
         }
         let padded = format!(" {SEED_A}\n");
         let legacy = k.shared.encrypt(padded.as_bytes()).unwrap();
         assert_eq!(
-            reseal_field(&k, DOMAIN_MCP_IDENTITY, &legacy, ASSET_A, &none(), true).1,
+            reseal_field(
+                &k,
+                McpSecretKind::IdentityKey,
+                &legacy,
+                ASSET_A,
+                &none(),
+                true
+            )
+            .1,
             FieldOutcome::Resealed,
             "the proxy trims the seed"
         );
@@ -1005,10 +1199,13 @@ mod tests {
         assert_eq!(new["mcp_upstream_tls_spki"], "SHA256:x");
         let pw = new["password"].as_str().unwrap();
         let seed = new["identity_signing_key"].as_str().unwrap();
-        assert_eq!(k.bearer.decrypt_bound(pw, ASSET_A).unwrap(), b"bearer");
         assert_eq!(
-            k.identity.decrypt_bound(seed, ASSET_A).unwrap(),
-            SEED_A.as_bytes()
+            proxy_reads(&k, pw, McpSecretKind::Bearer, ASSET_A),
+            Ok("bearer".to_string())
+        );
+        assert_eq!(
+            proxy_reads(&k, seed, McpSecretKind::IdentityKey, ASSET_A),
+            Ok(SEED_A.to_string())
         );
         let (again, outcomes) = reseal_config(&k, ASSET_A, &new, &none(), true);
         assert!(again.is_none());
@@ -1197,16 +1394,22 @@ mod tests {
         );
         let a = config_of(&mut conn, a_id);
         assert_eq!(
-            k.bearer
-                .decrypt_bound(a["password"].as_str().unwrap(), &a_uuid)
-                .unwrap(),
-            b"bearer-a"
+            proxy_reads(
+                &k,
+                a["password"].as_str().unwrap(),
+                McpSecretKind::Bearer,
+                &a_uuid
+            ),
+            Ok("bearer-a".to_string())
         );
         assert_eq!(
-            k.identity
-                .decrypt_bound(a["identity_signing_key"].as_str().unwrap(), &a_uuid)
-                .unwrap(),
-            SEED_A.as_bytes()
+            proxy_reads(
+                &k,
+                a["identity_signing_key"].as_str().unwrap(),
+                McpSecretKind::IdentityKey,
+                &a_uuid
+            ),
+            Ok(SEED_A.to_string())
         );
         assert_eq!(a["identity_public_key"], "PUB-A");
         assert_eq!(
@@ -1255,13 +1458,14 @@ mod tests {
         assert_eq!(report.accepted_shared, vec![a]);
         assert_eq!(report.accept_shared_unknown, vain);
         assert_eq!(report.fields_resealed, 1);
-        assert!(
-            k.bearer
-                .decrypt_bound(
-                    config_of(&mut conn, a_id)["password"].as_str().unwrap(),
-                    &a_uuid
-                )
-                .is_ok()
+        assert_eq!(
+            proxy_reads(
+                &k,
+                config_of(&mut conn, a_id)["password"].as_str().unwrap(),
+                McpSecretKind::Bearer,
+                &a_uuid
+            ),
+            Ok("bearer-a".to_string())
         );
         let line = summary_line(&report, false);
         assert!(
@@ -1339,7 +1543,10 @@ mod tests {
             .as_str()
             .unwrap()
             .to_string();
-        assert_eq!(k.bearer.decrypt_bound(&pw, &uuid).unwrap(), b"bearer");
+        assert_eq!(
+            proxy_reads(&k, &pw, McpSecretKind::Bearer, &uuid),
+            Ok("bearer".to_string())
+        );
         let report = run(&mut conn, key_path, 1, true, &p, &none).unwrap();
         assert_eq!(report.fields_already_sealed, 1);
         seed(

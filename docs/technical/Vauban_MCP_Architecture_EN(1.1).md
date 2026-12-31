@@ -9,7 +9,7 @@
 > It describes the MCP asset type for crates **0.9.68**. It covers the
 > MCP security model (hop 3 always HTTPS with an SPKI pin, approved
 > tool cards and live drift, two-phase `tools/call` recording, MCP
-> secrets sealed for their asset), the MCP test pyramid (§13) and the
+> secrets labelled for their asset), the MCP test pyramid (§13) and the
 > upgrade steps (§14).
 
 **Changes since 1.0:**
@@ -19,7 +19,7 @@
   sign it in `X-Vauban-Identity` (EdDSA, 60 s) with an Ed25519 key pair
   per asset. See §3.5.
 - **Upstream secret.** An MCP asset can hold the secret its upstream
-  wants in `Authorization: Bearer`, sealed for the asset.
+  wants in `Authorization: Bearer`, usable for that asset only.
 - **Catalogue.** **Approve all** and **Disapprove**; a disapproved tool
   ends the visits that were granted it.
 - **Arguments.** Every `tools/call` is checked against the approved
@@ -2563,9 +2563,9 @@ The hop-1 session token is kept the same way and wiped at the end.
 not carry a shared secret, so that they can only be reached through
 Vauban. The administrator sets it on the asset form, in the MCP block
 ("Upstream secret", optional, create and edit). Web stores it as the
-asset's `connection_config.password`, sealed for the asset in
-`mcp_credentials` before the row is written (the create mints the asset
-UUID first). Only that field feeds it: the generic Secret field of SSH
+asset's `connection_config.password`, encrypted with the label of the
+asset before the row is written (the create mints the asset UUID
+first). Only that field feeds it: the generic Secret field of SSH
 and RDP is ignored for MCP, and the upstream secret field is ignored for
 every other type (`form_password`). Without a vault, or with a control
 character (it could not travel in a header), the form refuses it. On
@@ -2601,69 +2601,81 @@ with `applied: null`; a write the database never got is a 503, never a 400.
 The pages do the same, for an edit that moves nothing too (its secret may
 have changed).
 
-**Secrets sealed for their asset.** An MCP asset's upstream bearer
+**Secrets labelled for their asset.** An MCP asset's upstream bearer
 (`password`) and identity signing seed (`identity_signing_key`) are
-vault ciphertext of their own key domains, `mcp_credentials` and
-`mcp_identity`, never of the shared `credentials` domain SSH and RDP
-secrets use (`shared::vault_envelope`). Each ciphertext is bound to the
-asset UUID: its payload starts with a clear header, `VBOUND01` followed
-by the 16 bytes of the UUID (canonical lowercase form only), and the
-associated data authenticated with it is `vauban:bound:v1\0` + domain +
-`\0` + header, so a ciphertext moved to another asset or another domain
-fails its tag. The vault's plain `VaultEncrypt` / `VaultDecrypt` refuse
-these two domains, and the bound verbs refuse a plain ciphertext. Who
-may do what (`vauban-vault/src/authz.rs`): `vauban-web` only
-`VaultEncryptBound` (`Message` 152) on the two MCP domains, so it seals
-and never opens; `vauban-proxy-mcp` only `VaultDecryptBound` (`Message`
-153) on them, and no longer anything on `credentials`
-(`vauban-vault/scripts/check_vault_authz.sh`, check 1b, which reads the
-`is_authorized` match arm by arm, string literals kept, and also refuses
-a wildcard-peer arm naming the unbound verb). At the open,
-after the session-token gate and before access or the vault is asked,
-the proxy reads the header of each secret without a key
-(`vault::check_open_secrets`) and refuses one that is plaintext, not
-bound (saved before the upgrade, or an SSH password swapped in) or bound
-to another asset. That refusal is a WORM
-`McpPrivilegeEscalationAttempt` event (`event` `mcp_secret_refused`,
-`reason_code` `mcp_secret_not_sealed_for_asset`, `asset_id`,
-`secret_kind` `bearer` or `identity_key`, `reason` `missing`,
-`plaintext`, `not_sealed_for_asset` or `sealed_for_another_asset`;
-never the ciphertext). The header is plaintext and not authenticated: it
-only sorts out what cannot be this asset's secret. The seal itself
-(AES-GCM, bound to the asset) is checked by the vault when the proxy
-has it open the bearer and the identity key (`VaultDecryptBound`),
-after the RBAC re-check and before the brokered upstream connection is
-claimed. A forged secret (this asset's header over another ciphertext)
-fails the AES-GCM tag: the open is refused with "Credential refused: the
-vault cannot open the secret with this asset's key (forged or damaged
-secret, refused): enter the secret again" ("Identity cannot be signed:
-…" for the seed) and the same critical WORM line with `reason`
-`vault_refused_seal`; only the vault's words for a seal that does not
-open (`crypto error: decryption failed`, `binding refused: ciphertext is
-…`) count as one. Any other vault error (a capability denied, an unknown
-key version) fails the open with "Credential decrypt failed: vault
-decrypt error: …" and an `AccessDenied` line `mcp_secret_unopened`,
-`reason` `vault_error`, never a forgery. A vault that does not answer
-(its pipe closed, or no answer within 10 s per secret, the write itself
-on a dedicated thread behind a 64-request queue so a stalled pipe never
-holds a runtime thread) fails the open promptly with "Credential decrypt
-failed: the vault is unavailable, try again: …" and an
-`mcp_secret_unopened` line with `reason` `vault_unavailable`; a late
-answer reaches no later open. Web reads
-"Credential refused: the secret is not sealed for this MCP asset (saved
-before the upgrade, or taken from another asset): run
-`vauban-supervisor migrate-mcp-secrets`, or enter the secret again"
-(for the seed the sentence starts with "Identity cannot be signed:";
-for another asset's secret it ends with "the secret is sealed for
-another asset (refused)"). An administrator's discovery (`McpDiscover`)
-runs the same header check on the bearer right after its session token;
-its refusal is the same WORM line with `"discovery": true` (its
-`session_id` is the discovery id `mcp-discover-…`); the vault then opens
-the bearer before the upstream connection is claimed, with the same
-lines and `"discovery": true` (a vault error or outage reads
-"credential decrypt: …"). A refusal the audit
-cannot record still refuses. Upgrading re-seals the existing rows
-offline (§14).
+vault ciphertext of the `credentials` domain, the one SSH, RDP and SQL
+secrets use. The vault opens any of them without knowing whose it is, so
+the text itself says it. Before it encrypts, `vauban-web` puts a label in
+front of the secret (`shared::mcp_secret`, version 1, frozen):
+
+```text
+vauban-mcp-secret:v1:<bearer|identity_key>:<asset uuid>:<secret>
+```
+
+The UUID is in its canonical lowercase form, no field before the secret
+can hold a `:`, and the secret is all that follows, so a label reads in
+one way only. `vauban-proxy-mcp` has the vault open the secret
+(`VaultDecrypt`), then compares the asset and the kind of the label with
+the asset the session token names and with what the secret is asked for
+(`vault::labelled`, called by the one function that opens secrets), before
+the upstream connection is claimed and before anything is signed. The
+secret comes out without its label; a refused text is wiped and never
+leaves `vault.rs`.
+
+The label is inside the ciphertext on purpose. A compromised web can write
+any ciphertext in the database and encrypt any text it knows, but it can
+open none: it cannot put an MCP asset's label on an SSH password. A hash
+of the ciphertext in the session token would not stop it, because web says
+which ciphertext the visit uses.
+
+At the open, after the session-token gate, a secret that is missing or in
+clear is refused before access or the vault is asked
+(`vault::check_open_secrets`). The label is read after the RBAC re-check.
+Each refusal is a critical WORM `McpPrivilegeEscalationAttempt` event
+(`event` `mcp_secret_refused`, `reason_code`
+`mcp_secret_not_sealed_for_asset`, `asset_id`, `secret_kind` `bearer` or
+`identity_key`, `reason`), never with the ciphertext nor any of the opened
+text, which no sentence and no log line holds either:
+
+| `reason` | The secret is |
+|---|---|
+| `missing`, `plaintext` | not there, or not vault ciphertext |
+| `not_sealed_for_asset` | without a label: an SSH, RDP or SQL secret, or an MCP one saved before labels |
+| `sealed_for_another_asset` | another MCP asset's |
+| `wrong_secret_kind` | the asset's other secret: its key sent as a bearer, or its bearer used to sign |
+| `unreadable_label` | labelled in a way this version cannot read |
+| `vault_refused_seal` | not opened by the vault's key: forged, damaged, or of the former `mcp_credentials` / `mcp_identity` domains |
+
+Web reads "Credential refused: …" for the bearer and "Identity cannot be
+signed: …" for the seed. For a secret without a label the sentence goes on
+with "the secret is not sealed for this MCP asset (saved before the
+upgrade, or taken from another asset): run `vauban-supervisor
+migrate-mcp-secrets`, or enter the secret again"; for one the vault's key
+does not open, with "the vault cannot open the secret (forged, damaged, or
+saved before the upgrade; refused): run `vauban-supervisor
+migrate-mcp-secrets`, or enter the secret again" (only the vault's words
+`crypto error: decryption failed` count as that). Any other vault error (a
+capability denied, an unknown key version) fails the open with "Credential
+decrypt failed: vault decrypt error: …" and an `AccessDenied` line
+`mcp_secret_unopened`, `reason` `vault_error`, never a forgery. A vault
+that does not answer (its pipe closed, or no answer within 10 s per
+secret, the write itself on a dedicated thread behind a 64-request queue
+so a stalled pipe never holds a runtime thread) fails the open promptly
+with "Credential decrypt failed: the vault is unavailable, try again: …"
+and an `mcp_secret_unopened` line with `reason` `vault_unavailable`; a
+late answer reaches no later open. An administrator's discovery
+(`McpDiscover`) runs the same checks; its lines carry `"discovery": true`
+(its `session_id` is the discovery id `mcp-discover-…`) and a vault error
+or outage reads "credential decrypt: …". A refusal the audit cannot record
+still refuses. Upgrading labels the existing rows offline (§14).
+
+**Accepted limits.** The MCP proxy checks, not the vault. A compromised
+`vauban-proxy-mcp` can therefore decrypt any SSH, RDP, SQL or MCP secret
+whose ciphertext it holds. The other way round, the SSH, RDP and SQL
+proxies do not read labels: a compromised web can attach an MCP asset's
+ciphertext to an SSH, RDP or SQL session towards a machine it controls,
+whose proxy opens it and sends it there, label included. The label
+protects what the MCP proxy sends, not MCP secrets from the other proxies.
 
 A visit also ends, like any other end (mission cleared, recording
 sealed, web told), when a request finds it past its end
@@ -3121,8 +3133,8 @@ removed entirely by tunnel mode.
   seal it (no private key ever rests in clear; without a vault no pair
   is made and the open is refused until one is sealed) (`vauban-web/src/services/mcp_identity_key.rs`).
   The 32-byte seed is a credential field (`identity_signing_key`),
-  stored as vault ciphertext of the `mcp_identity` domain, sealed for
-  the asset (§8, "Secrets sealed for their asset"); the public key
+  stored as vault ciphertext whose label names the asset and the kind
+  `identity_key` (§8, "Secrets labelled for their asset"); the public key
   (`identity_public_key`, base64url, the JWK `x`) is shown on the asset
   edit page. The pair is kept while forwarding is off, so turning it back
   on keeps the key the server trusts; there is no rotation yet (delete
@@ -3140,9 +3152,9 @@ removed entirely by tunnel mode.
   Web refuses a forwarding asset whose seed is
   still not sealed ("save the asset again") before any FD, and sends
   the ciphertext first in `McpSessionSigningKey` (`Message` 151). The
-  proxy holds it for that open only (at most 64 visits, 120 s), checks
-  that it is sealed for the visit's asset, opens it with
-  `VaultDecryptBound`, and refuses the visit if it cannot sign
+  proxy holds it for that open only (at most 64 visits, 120 s), has the
+  vault open it, checks that its label names the visit's asset and an
+  identity key, and refuses the visit if it cannot sign
   ("Identity cannot be signed: ..."). Every upstream request then
   carries `X-Vauban-Identity`: a compact JWT, header
   `{"alg":"EdDSA","typ":"JWT"}`, claims `iss` = `vauban`, `sub` (user
@@ -3256,15 +3268,15 @@ that test pass. `shared/scripts/check_just_lint_wired.sh` fails if
 | Overturns give back only the removal's groups: a cut keeps only the groups of the removal it runs for, and a cut inside a removal's scope keeps them (`a_cut_keeps_only_the_groups_of_the_removal_it_runs_for`, `inside_a_removal_scope_its_cuts_keep_the_groups`); a stamp is read from the array, else the single column (`stamped_group_ids_read_the_array_else_the_single_column`); the overturn message says what it gave back (`an_overturn_says_what_it_gave_back`) | `vauban-web/src/services/access_decision.rs`, `handlers/web/access_contestation.rs` |
 | Mission state in access only moves forward: versions only grow, and an older snapshot written last keeps the newer one (`versions_only_grow`, `an_older_snapshot_written_last_keeps_the_newer_one`) | `vauban-access/src/mcp_pdp.rs` |
 | Relay recheck and visit life: the HITL gate follows the seal and the card (`the_hitl_gate_follows_the_seal_and_the_card`); the recheck names what changed (`the_recheck_names_what_changed`); a recheck on an ended visit reads the end (`a_regate_on_an_ended_visit_reads_the_end`); the sweep ends an expired visit at once and an ended visit keeps no secret (`the_sweep_ends_an_expired_visit_at_once`, `an_ended_visit_keeps_no_secret`); a resume the audit refuses leaves the visit paused (`a_resume_the_audit_refuses_leaves_the_visit_paused`); a plan that cannot be sealed is recorded as overridden (`an_unsealable_plan_is_recorded_as_overridden`); HITL constraints merge on an update (`gwt_hitl_merge_on_update`) | `vauban-proxy-mcp/src/mcp_relay_tests.rs`, `mcp_visit_tests.rs`, `main.rs` |
-| MCP secrets sealed for their asset: the binding header is read without a key and only the canonical UUID binds (`check_bound_reads_the_asset_without_a_key`, `only_the_canonical_uuid_form_binds`); a bound secret opens for its asset only, not in another domain, still after a key rotation, and a rewritten header fails the tag (`a_bound_secret_opens_for_its_asset_only`, `a_bound_secret_does_not_open_in_another_domain`, `a_bound_secret_opens_after_key_rotation`, `a_rewritten_header_fails_the_tag`, `aad_round_trip_opens_only_with_the_same_aad`); bound domains refuse the plain verbs and plain ciphertexts are refused before any decryption (`a_bound_domain_refuses_the_unbound_primitives`, `a_shared_domain_ciphertext_is_refused_before_any_decryption`, `a_non_canonical_asset_id_is_refused`); web only seals, proxy-mcp only opens bound MCP secrets (`web_seals_mcp_secrets_and_cannot_open_them`, `proxy_mcp_decrypts_only_mcp_secrets_bound_to_an_asset`, `bound_verbs_get_typed_denials_and_log_names`, `bound_handlers_refuse_unknown_domains_and_asset_ids`, `proxy_mcp_opens_a_secret_sealed_for_its_asset`, `the_service_has_a_keyring_for_every_domain`); the bound verbs carry their request id (`bound_vault_verbs_carry_their_request_id`); web saves MCP secrets in the domain of their asset type (`mcp_secrets_go_to_domains_bound_to_the_asset`, `saved_secrets_are_sealed_in_the_domain_of_their_asset_type`, `encrypt_bound_sends_the_bound_verb_and_maps_every_answer`); the proxy refuses a secret not sealed for the asset before any decryption and names it (`a_secret_not_sealed_for_the_asset_is_refused_before_any_decrypt`, `check_open_secrets_names_the_refused_secret`, `decrypt_round_trip_names_the_mcp_domain_and_the_asset`); the migration seals plaintext, re-seals shared-domain secrets for their asset, leaves foreign or unreadable ciphertexts, keeps every other field, and `migrate-secrets` leaves MCP secrets to their own step (`a_plaintext_secret_is_sealed_and_a_seed_goes_to_its_own_domain`, `a_shared_domain_secret_is_resealed_for_its_asset`, `foreign_and_unreadable_ciphertexts_are_left_as_is`, `reseal_config_keeps_every_other_field`, `the_shared_domain_migration_leaves_mcp_secrets_to_their_own_step`) | `shared/src/vault_envelope.rs`, `shared/src/messages.rs`, `vauban-vault/src/keyring.rs`, `crypto.rs`, `authz.rs`, `main.rs`, `vauban-web/src/handlers/web/tests.rs`, `ipc/vault.rs`, `vauban-proxy-mcp/src/vault.rs`, `vauban-supervisor/src/mcp_secret_migration.rs`, `admin.rs` |
+| MCP secrets labelled for their asset: the label opens for its asset and kind only, a text without one is never a secret, one that cannot be read is refused, what could never be accepted is not labelled (`a_labelled_secret_opens_for_its_asset_and_kind_only`, `attack_a_text_without_a_label_is_never_a_secret`, `a_label_that_cannot_be_read_is_refused`, `what_could_never_be_accepted_is_not_labelled`); web labels the two MCP secrets and nothing else, before it encrypts them (`only_the_two_mcp_secrets_are_labelled`, `an_mcp_secret_is_labelled_before_it_is_encrypted`); the proxy gives a secret back for its asset and kind only, and its log holds none of the text (`attack_an_opened_secret_comes_out_for_its_asset_and_kind_only`, `check_open_secrets_names_the_refused_secret`, `the_proxy_asks_the_vault_in_the_credentials_domain`); the vault shuts the former MCP domains to every peer (`attack_the_former_mcp_doors_are_shut_for_every_peer`) | `shared/src/mcp_secret.rs`, `vauban-web/src/handlers/web/tests.rs`, `vauban-proxy-mcp/src/vault.rs`, `vauban-vault/src/main.rs` |
 | Removal stamps: a removal takes only the visits its groups granted (`a_removal_takes_only_the_visits_its_groups_granted`, property `prop_a_removal_stamps_exactly_what_its_groups_granted`) | `vauban-web/src/services/access_decision.rs` |
-| MCP secret migration: a shared ciphertext is not re-sealed without the operator's consent, a report with a secret left fails every caller, a deleted MCP asset cannot keep a secret, the upstream of an asset is shown as its URL (`attack_a_shared_ciphertext_is_not_resealed_without_the_operators_consent`, `a_report_with_a_secret_left_fails_every_caller`, `a_deleted_mcp_asset_cannot_keep_a_secret`, `the_upstream_of_an_asset_is_shown_as_its_url`); a secret field that is not a string, another secret field on an MCP row and an identity key that is no seed are refused, the last even with consent (`attack_a_secret_field_that_is_not_a_string_is_refused`, `attack_another_secret_field_on_an_mcp_row_is_refused`, `attack_an_identity_key_that_is_no_seed_is_not_resealed_even_with_consent`) | `vauban-supervisor/src/mcp_secret_migration.rs` |
+| MCP secret migration: secrets the former release really wrote open, an old key version included (`secrets_written_by_the_former_release_open`, `attack_what_was_never_sealed_does_not_open`), and are labelled for their asset without asking (`a_secret_of_the_former_domains_is_labelled_for_its_asset`); of another asset or kind they are not, nor is a labelled one (`attack_a_former_secret_of_another_asset_or_kind_is_not_labelled`, `attack_a_labelled_secret_of_another_asset_or_kind_is_not_relabelled`), nor is a copy whose key version is written otherwise (`attack_a_copy_with_its_key_version_written_otherwise_is_not_labelled`); plaintext and unlabelled secrets get their label, what opens nowhere and every other field stay as they are, and `migrate-secrets` leaves MCP secrets to their own step (`a_plaintext_secret_is_encrypted_with_its_label`, `an_unlabelled_secret_is_labelled_for_its_asset`, `ciphertexts_that_open_nowhere_are_left_as_is`, `reseal_config_keeps_every_other_field`, `the_credentials_migration_leaves_mcp_secrets_to_their_own_step`); an unlabelled ciphertext is not labelled without the operator's consent, a report with a secret left fails every caller, a deleted MCP asset cannot keep a secret, the upstream of an asset is shown as its URL (`attack_a_shared_ciphertext_is_not_resealed_without_the_operators_consent`, `a_report_with_a_secret_left_fails_every_caller`, `a_deleted_mcp_asset_cannot_keep_a_secret`, `the_upstream_of_an_asset_is_shown_as_its_url`); a secret field that is not a string, another secret field on an MCP row and an identity key that is no seed are refused, the last even with consent (`attack_a_secret_field_that_is_not_a_string_is_refused`, `attack_another_secret_field_on_an_mcp_row_is_refused`, `attack_an_identity_key_that_is_no_seed_is_not_resealed_even_with_consent`) | `vauban-supervisor/src/mcp_secret_migration.rs`, `admin.rs`, `vauban-vault/src/legacy_mcp_seal.rs` |
 | Upstream secret: the MCP arms of both builders keep a non-empty secret as `password`, blank keeps the stored one, no SSH or RDP field is added (`build_connection_config_mcp_keeps_the_upstream_secret_only`, `compute_updated_connection_config_mcp_blank_keeps_new_replaces`); MCP takes only its own field, a control character is refused (`form_password_takes_the_field_of_the_asset_type`); the remove box (`apply_mcp_upstream_secret_removal_rules`); the refusal sentences (`mcp_upstream_secret_sentences`); the forms render the field, never a value, and hide the generic Secret for MCP (`create_form_offers_the_mcp_upstream_secret`, `edit_form_offers_the_mcp_upstream_secret`, `edit_form_hides_the_generic_secret_for_mcp`) | `vauban-web/src/handlers/web/tests.rs`, `vauban-web/src/templates/assets/asset_create.rs`, `asset_edit.rs` |
 | No account for MCP: Vauban never signs in to an MCP server with an account, so the edit form has no Account Name for MCP and keeps it for SSH, RDP and SQL (`edit_form_has_no_account_name_for_mcp`); a deleted MCP asset is listed by its address alone (`a_deleted_mcp_asset_shows_no_account`); an account posted for MCP is dropped, and kept as typed for every other type (`an_mcp_asset_takes_no_submitted_account`) | `vauban-web/src/templates/assets/asset_edit.rs`, `asset_deleted_list.rs`, `vauban-web/src/handlers/web/manage_assets.rs` |
 | HITL gate records: every refusal and answer of the HITL gate is recorded before it is sent (`gwt_hitl_answers_the_record_refuses_are_recording_sync_failed`) | `vauban-proxy-mcp/src/main.rs` |
 | Ticket never cached: the `Cache-Control` value is `no-store` (`the_ticket_page_is_sent_no_store`) | `vauban-web/src/handlers/web/mcp.rs` |
 | Review mails to supervisors: an account is a reviewer when the role it acts as (`role:superuser`, `role:staff`, `role:user`) holds `sessions:supervise` (`supervisors_are_read_from_the_role_the_account_acts_as`) | `vauban-web/src/services/mcp_mail.rs` |
-| Vault answers sorted: only the vault's seal words make a forgery (`vault_refused_seal`, the vault's words kept out of the sentence), any other error is `vault_error`; a closed, broken, silent or wedged pipe, a full or stopped send queue each fail the decrypt as `vault_unavailable` within the deadline (`only_a_seal_the_vault_cannot_open_is_a_refused_seal`, `a_closed_vault_pipe_fails_every_decrypt_instead_of_hanging`, `every_broken_vault_pipe_fails_the_decrypt`, `a_vault_that_never_answers_fails_the_decrypt_past_the_deadline`, `a_full_or_stopped_send_queue_fails_the_decrypt_at_once`, `decrypt_round_trip_names_the_mcp_domain_and_the_asset`) | `vauban-proxy-mcp/src/vault.rs` |
+| Vault answers sorted: only the vault's words for a ciphertext its key does not open make a forgery (`vault_refused_seal`, the vault's words kept out of the sentence), any other error is `vault_error`; a closed, broken, silent or wedged pipe, a full or stopped send queue each fail the decrypt as `vault_unavailable` within the deadline (`only_a_seal_the_vault_cannot_open_is_a_refused_seal`, `a_closed_vault_pipe_fails_every_decrypt_instead_of_hanging`, `every_broken_vault_pipe_fails_the_decrypt`, `a_vault_that_never_answers_fails_the_decrypt_past_the_deadline`, `a_full_or_stopped_send_queue_fails_the_decrypt_at_once`) | `vauban-proxy-mcp/src/vault.rs` |
 | Named runs of a step: a settle delivered twice never frees the next run, a late answer never touches the next mission, a call after the last step is no drift, a mission stored before runs had a name loads (`a_settle_delivered_twice_never_frees_the_next_run`, `a_late_answer_never_touches_the_next_mission`, `a_call_after_the_last_step_is_no_drift`, `a_mission_stored_before_runs_were_named_loads`) ; the reason of a refused step reaches the proxy (`the_reason_of_a_refused_step_reaches_the_proxy`) | `shared/src/mcp_mandate.rs`, `shared/src/access_guard.rs` |
 | What a mission leaves behind: a running step barred until a new plan holds it, a known answer frees it, 512 calls remembered, one drift claimed (`a_running_step_is_barred_when_its_mission_leaves_and_a_new_plan_frees_it`, `a_known_answer_frees_the_call_and_an_unknown_one_bars_it`, `limit_the_oldest_known_call_is_forgotten_first`, `the_first_drift_is_claimed_once_and_survives_the_end`) | `vauban-proxy-mcp/src/mission_memory.rs` |
 | A step off the contract is refused by access itself (`attack_checkstep_drift_is_rejected`). Access's database down: a mission that cannot be read is not a missing one, a step allowed but not stored is given back, a settle erases no row it could not read; expired missions go when nobody uses Vauban (`attack_a_mission_that_cannot_be_read_is_not_a_missing_one`, `a_step_allowed_but_not_stored_is_given_back`, `a_settle_never_erases_a_row_it_could_not_read`, `expired_missions_are_erased_when_nobody_uses_vauban`; an idle sweep holds the other protocols a quarter of a second at most, `limit_an_idle_sweep_never_holds_the_other_protocols`); a mission ended or refused without the database stays ended (`attack_a_mission_ended_without_the_database_stays_ended`, `attack_a_refused_seal_does_not_bring_the_former_mission_back`, `a_left_mission_is_forgotten_after_its_life`), a row from a clock ahead is replaced and erased (`attack_a_row_from_a_clock_ahead_is_replaced_and_erased`); the end of a mission never erases the next (`attack_the_end_of_a_mission_sends_no_late_clear`) | `vauban-access/src/mcp_pdp.rs` |
@@ -3316,7 +3328,7 @@ that test pass. `shared/scripts/check_just_lint_wired.sh` fails if
 | Coverage ratchet | `just cov-mcp` (`vauban-proxy-mcp/scripts/mcp_cov.sh`): every MCP module (`check_mcp_cov_lists_every_module.sh` fails when one is not listed or has no floor), including the cutting-event seams (`session_termination.rs`, `policy_recheck.rs`, `access_decision.rs`) and the hop-2 relay, stays at or above `vauban-proxy-mcp/scripts/mcp_cov_baseline.txt` (raised in the commit that adds the tests, never lowered; a file may miss its floor by one line); fix modules stay at 100 % and every changed line is covered (`just cov-mcp-fixes`, `vauban-proxy-mcp/scripts/mcp_fix_cov.sh`, which measures `shared`, `vauban-vault`, `vauban-access`, `vauban-proxy-mcp`, `vauban-supervisor`, `vauban-mcp`, `vauban-audit`, `vauban-web-evidence` and `vauban-web`, and also runs the API key revocation and group member tests that call the cutting seams; exceptions with their reason in `mcp_fix_cov_exceptions.txt`); a stale exception fails the gate: a numbered line that is covered or not instrumented, or a substring matching no uncovered line, except a numbered line only a race reaches, written `path:line  # [race:<text>] reason`, which a run may cover but which must still hold `<text>`; a bare `[race]` is refused |
 | Drift and identity pins: every drift report call site holds or withholds the tool first (`drift_report.rs`: `a_drift_is_held_first_and_never_dropped_on_an_audit_refusal`); every visit request carries `X-Vauban-Identity` when the asset forwards it (`mcp_fix_e2e_tests.rs`: `every_visit_request_carries_the_signed_identity`); the stale-exception rule of `mcp_fix_cov.sh`, and the refusal by both gates of a file the coverage report does not name, are self-tested (`vauban-proxy-mcp/scripts/check_mcp_fix_cov_selftest.sh`) | as named |
 | Steps have one owner: no `.await` between the HITL check and its guard (`every_step_in_flight_has_an_owner`) | `vauban-proxy-mcp/src/sealed_step.rs` |
-| MCP secrets stay out of the shared domain: the proxy never names the `credentials` domain nor the unbound decrypt (`the_proxy_never_asks_the_shared_credentials_domain`); `vauban-vault/scripts/check_vault_authz.sh` check 1b fails if `authz.rs` grants proxy_mcp the `credentials` domain or the plain `VaultDecrypt`, arm by arm: wrapped over several lines, after a string holding `//`, or through a wildcard peer (`check_1b_refuses_a_credentials_grant_to_proxy_mcp_however_it_is_wrapped`, `check_1b_reads_a_string_literal_holding_a_double_slash_as_code`, `check_1b_refuses_a_wildcard_peer_grant_of_the_unbound_verb`) | `vauban-proxy-mcp/src/vault.rs`, `vauban-vault/scripts/check_vault_authz.sh` |
+| Nothing the vault opens comes out without the label check (`nothing_the_vault_opens_comes_out_without_the_label_check`); every place that opens an MCP secret first checks that it is ciphertext, opens it before the upstream is claimed and audits both refusals (`every_mcp_secret_is_opened_and_checked_before_the_upstream_is_claimed`); `vauban-vault/scripts/check_vault_authz.sh` fails if `authz.rs` grants proxy_mcp anything but `Decrypt{credentials}`, however it is wrapped, or if the vault service reads the former MCP format (`check_1b_refuses_any_wider_grant_to_proxy_mcp_however_it_is_wrapped`, `check_1b_reads_a_string_literal_holding_a_double_slash_as_code`, `check_1b_refuses_a_wildcard_peer_grant`, `check_2b_refuses_a_service_that_reads_the_former_mcp_format`) | `vauban-proxy-mcp/src/vault.rs`, `mcp_secret_binding_tests.rs`, `vauban-vault/tests/authz_lint_test.rs` |
 | An overturn restores only the groups the cut kept, never a guessed group, and only the removal's own cut keeps its group (`gwt_r1_contestation_sod_and_overturn_restores_group`) | `vauban-web/tests/web/mcp_gwt_pins_test.rs` |
 | Every access test that touches rule tool names takes the crate-wide catalogue lock, so the boot prune never runs under it, held in a named guard, every source file scanned (`every_test_touching_rule_tool_names_takes_the_catalogue_lock`, `the_catalogue_lock_scan_refuses_the_regressed_forms`) | `vauban-access/src/lib.rs` |
 | Every decrypt site of an MCP secret runs the audited header check first (`every_mcp_secret_decrypt_is_preceded_by_the_audited_header_check`) | `vauban-proxy-mcp/src/mcp_secret_binding_tests.rs` |
@@ -3378,8 +3390,8 @@ that test pass. `shared/scripts/check_just_lint_wired.sh` fails if
 | Comparisons: an owed comparison is taken once and one that read nothing costs nothing (`prop_an_owed_comparison_is_taken_once_and_one_that_read_nothing_costs_nothing`) | `vauban-proxy-mcp/src/mcp_watch_tests.rs` |
 | The validator agrees with a reference: classes agree with an ECMA reference and never widen their ECMA meaning, fractional multiples agree with exact decimals, number equality is exact (`classes_agree_with_an_ecma_reference`, `classes_never_widen_their_ecma_meaning`, `fractional_multiples_agree_with_exact_decimals`, `number_equality_is_exact`) | `shared/tests/json_schema_proptest.rs`, `shared/src/json_schema.rs` |
 | Overturn groups: whatever the stamp, the removal and the cut, the groups a cut keeps are stamped groups of that removal, for its own user and reasons only (`kept_groups_are_never_more_than_the_removal_took`) | `vauban-web/src/services/access_decision.rs` |
-| Bound secrets: a secret of asset A never opens for asset B, a shared-domain secret never opens as an MCP secret (`prop_a_secret_of_asset_a_never_opens_for_asset_b`, `prop_a_shared_domain_secret_never_opens_as_an_mcp_secret`) | `vauban-vault/tests/vault_bound_proptest.rs` |
-| Bound secrets: any rewritten header byte fails (`prop_any_rewritten_header_byte_fails`) | `vauban-vault/tests/vault_bound_proptest.rs` |
+| MCP labels: any secret comes back whole for its asset and kind only, and an accepted text is exactly a label (`prop_a_secret_comes_back_whole_for_its_owner_only`, `prop_an_accepted_text_is_exactly_a_label`) | `shared/tests/mcp_secret_proptest.rs` |
+| Former MCP seals: any secret opens for the asset and domain it was sealed for only, a rewritten header fails (`prop_a_former_seal_opens_for_its_asset_and_domain_only`) | `vauban-vault/src/legacy_mcp_seal.rs` |
 | Ticket never cached: not applicable, the header is a constant that depends on no input | — |
 | Review mails to supervisors: for any policy and account flags, an account is a reviewer exactly when its own role holds `sessions:supervise`; a grant to another role never lets it in (`prop_a_reviewer_is_exactly_a_holder_of_its_own_role`) | `vauban-web/src/services/mcp_mail.rs` |
 | MCP secret migration: a non-string secret is never written, other secret keys are told by name (`proptest_a_non_string_secret_is_never_written`, `proptest_other_secret_keys_are_told_by_name`) | `vauban-supervisor/src/mcp_secret_migration.rs` |
@@ -3509,7 +3521,7 @@ that test pass. `shared/scripts/check_just_lint_wired.sh` fails if
 | A visit's recording is bounded: an agent that floods its recording is ended with `recording_limit` (this request and every later one), the server ran only recorded calls, web is told once, the seal says partial and counts the refused event (`attack_a_visit_that_fills_its_recording_is_terminated`); a large answer past the cap is still recorded, then the visit ends (`attack_a_large_answer_past_the_cap_is_still_recorded`) | `vauban-proxy-mcp/src/mcp_attack_e2e_tests.rs` |
 | A visit whose disk is slow holds no other visit, once open or while its recording opens (`a_visit_held_by_its_disk_holds_no_other`, `attack_a_recording_being_opened_holds_no_other`) | `vauban-proxy-mcp/src/mcp_recording.rs` |
 | A visit that keeps its disk busy blocks neither another visit's requests nor its own termination (`attack_a_visit_waiting_on_its_disk_blocks_neither_another_nor_the_kill_switch`); a large recording is sealed away from the workers (`sealing_a_large_recording_leaves_the_worker_to_the_others`, `a_recording_is_read_again_off_the_workers_only`); lines kept for a visit that ends before its first one are counted as missing (`lines_kept_for_a_visit_that_ends_first_are_counted`) | `vauban-proxy-mcp/src/mcp_gap_tests.rs`, `vauban-proxy-mcp/src/mcp_recording.rs` |
-| The audit line of a changed recording waits neither for a silent database nor for the reader (`attack_a_silent_database_or_a_closed_page_does_not_hold_the_audit_line`) | `vauban-web/tests/web/mcp_recording_evidence_e2e_test.rs` |
+| The audit line of a changed recording waits neither for a silent database nor for the reader, and a second reader adds none while the first is still marking (`attack_a_silent_database_or_a_closed_page_does_not_hold_the_audit_line`) | `vauban-web/tests/web/mcp_recording_evidence_e2e_test.rs` |
 | In the approval queue, a click on a row that moved less than a second ago decides nothing, and new rows stop no decision (`attack_a_click_on_a_row_that_just_moved_approves_nothing`, run with Node.js; `the_approval_queue_is_watched_by_the_script`) | `vauban-web/tests/web/mcp_settled_rows_runtime_test.rs` |
 | A NUL in a changed card, or in the instructions, does not stop the quarantine (`attack_a_nul_in_a_changed_card_still_quarantines_it`), nor the review of the other tools (`attack_a_nul_in_one_card_does_not_stop_the_review_of_the_others`); a number the database spells otherwise is no drift (`a_number_the_database_rewrites_is_no_change_of_the_card`) | `vauban-web/tests/web/mcp_storable_e2e_test.rs` |
 | No answer of a sealed step rests in the database, and none interrupts the mission (`attack_no_answer_of_a_step_rests_in_the_database_or_interrupts_it`) | `vauban-access/src/mcp_pdp.rs` |
@@ -3569,8 +3581,8 @@ that test pass. `shared/scripts/check_just_lint_wired.sh` fails if
 | Calls queued behind a slow one that outlive their grant are all refused, none sent (`attack_queued_calls_outliving_their_grant_are_all_refused`) | `vauban-proxy-mcp/src/mcp_relay_tests.rs` |
 | What the server receives is bounded and recorded, every refusal too: an unbounded `id` (`e2e_an_unbounded_id_is_refused_and_recorded`), a call or `initialize` without an `id` (`attack_a_call_or_initialize_without_an_id_is_refused_and_recorded`), a `progressToken` (`e2e_a_progress_token_is_bounded_and_recorded`), `initialize` parameters and the negotiated version in its line (`e2e_initialize_params_are_bounded_and_recorded`), an `initialize` whose line fails is not sent (`e2e_an_initialize_whose_line_fails_is_not_sent`); the `initialize` line before the send is an intent, `allow` is written only once the answer passed, never next to a refusal (`e2e_an_initialize_line_claims_allow_only_once_the_answer_passed`), and a result line that fails is never answered (`e2e_an_initialize_whose_result_line_fails_is_not_answered`); a credential in `clientInfo` or a `progressToken` never reaches the JSONL or the WORM log (`e2e_a_token_in_client_info_or_progress_token_is_recorded_redacted`); recorded in the JSONL and the WORM log: a wrong `initialize` answer (`e2e_an_initialize_the_server_answers_wrong_is_recorded`), a tunnel visit reached directly (`e2e_a_tunnel_visit_reached_directly_is_recorded`), refused before its bounds and slots, a hundred and one bad `id`s ending nothing (`attack_the_direct_door_of_a_tunnel_visit_is_refused_before_bounds_and_slots`), unknown methods and requests before `initialize` (`e2e_unknown_methods_and_requests_before_initialize_are_recorded`), an unknown key and a paused visit (`e2e_refused_requests_other_than_calls_reach_the_worm`), an `initialize` that ends the visit (`e2e_an_initialize_that_ends_the_visit_is_recorded`); a refusal that cannot be recorded fails closed (`e2e_a_refusal_that_cannot_be_recorded_fails_closed`) | `vauban-proxy-mcp/src/mcp_relay_tests.rs` |
 | A plan is not approved over an active mission (`e2e_a_plan_is_not_approved_over_an_active_mission`) | `vauban-proxy-mcp/src/mcp_visit_tests.rs` |
-| A secret not sealed for the asset never reaches a decryption: an SSH password or another asset's secret in an MCP open is refused before any decrypt, audited (`attack_an_ssh_password_in_an_mcp_open_is_refused_before_any_decrypt`, `attack_another_assets_secret_is_refused_before_any_decrypt`); a refusal the audit cannot record still refuses (`a_refusal_the_audit_cannot_record_still_refuses`); a discovery carrying such a secret is refused before any decrypt and audited with `"discovery": true`, and still refused when the audit is down (`attack_a_secret_not_sealed_for_the_asset_in_a_discovery_is_refused_and_audited`, `a_discovery_refusal_the_audit_cannot_record_still_refuses`, `e2e_a_discovery_with_a_bearer_sealed_for_the_asset_lists_the_tools`); every decrypt site runs the audited header check first (`every_mcp_secret_decrypt_is_preceded_by_the_audited_header_check`); the refusal lines are frozen (`the_secret_refused_worm_lines_are_frozen`); secrets sealed for the asset open and reach the upstream (`e2e_secrets_sealed_for_the_asset_open_and_reach_the_upstream`); the vault refuses proxy-mcp an SSH password and another asset's secret (`attack_proxy_mcp_cannot_open_an_ssh_password`, `attack_proxy_mcp_cannot_open_another_assets_secret`); web seals an MCP asset's secrets for that asset (`an_mcp_assets_secrets_are_sealed_for_the_asset`); the migration re-seals MCP rows, refuses a copied SSH password and a copied ciphertext, and the operator step fails while a secret is left (`e2e_migration_reseals_mcp_rows_and_refuses_a_copied_ssh_password`, `attack_a_copied_ciphertext_is_not_resealed`, `e2e_the_operator_step_reseals_and_fails_while_a_secret_is_left`) | `vauban-proxy-mcp/src/mcp_secret_binding_tests.rs`, `vauban-vault/src/main.rs`, `vauban-web/tests/web/mcp_gaps_e2e_test.rs`, `vauban-supervisor/src/mcp_secret_migration.rs` |
-| Upstream secret end to end: set on create it is sealed for the asset in `mcp_credentials` and never shown on a page or the API (`an_upstream_secret_set_on_create_is_sealed_for_the_asset_and_never_shown`); on edit blank keeps, a new value replaces, remove drops it, remove with a new value is refused (`an_upstream_secret_edit_blank_keeps_new_replaces_remove_drops`); Discover and a visit open ship the stored ciphertext as `credential_blob` (`discovery_and_a_visit_open_send_the_sealed_upstream_secret`); a non-admin, a CSRF-less post or a line break cannot set it (`a_non_admin_or_csrf_less_post_cannot_set_the_upstream_secret`); a plaintext secret is never shipped on IPC (`a_plaintext_upstream_secret_is_never_shipped_on_ipc`); the upstream gets `Authorization: Bearer <secret>` on `initialize`, `tools/call` and the comparison's `tools/list` (`e2e_upstream_secret_reaches_every_request_of_a_visit`) and on the Discover's `tools/list` (`e2e_a_discovery_with_a_bearer_sealed_for_the_asset_lists_the_tools`) | `vauban-web/tests/web/mcp_gaps_e2e_test.rs`, `vauban-proxy-mcp/src/mcp_fix_e2e_tests.rs`, `vauban-proxy-mcp/src/mcp_secret_binding_tests.rs` |
+| A secret is used for its own MCP asset only, with the vault's real keys: an SSH password as bearer or as identity key, another MCP server's secret, the bearer and the key swapped are refused once opened, before the upstream is claimed or anything signed, audited without the secret (`attack_an_ssh_password_in_an_mcp_open_is_refused_once_opened`, `attack_an_ssh_password_as_identity_key_signs_nothing`, `attack_another_mcp_servers_secret_is_refused_once_opened`, `attack_the_bearer_and_the_identity_key_swapped_are_refused`); the same on a discovery (`attack_a_secret_not_of_the_asset_in_a_discovery_is_refused_and_audited`, `attack_a_discovery_never_signs_with_the_key_of_another_asset`); a refusal the audit cannot record still refuses (`a_refusal_the_audit_cannot_record_still_refuses`, `a_discovery_refusal_the_audit_cannot_record_still_refuses`); the asset's own secrets open and reach the upstream without their label (`e2e_secrets_sealed_for_the_asset_open_and_reach_the_upstream`, `e2e_a_discovery_with_a_bearer_sealed_for_the_asset_lists_the_tools`); opens racing the migration, and opens with a secret the vault cannot open, each get their own verdict (`gwt_an_asset_refused_before_the_migration_opens_with_the_same_secret_after_it`, `battle_opens_racing_the_migration_fail_closed_until_it_lands`, `battle_forged_and_genuine_opens_on_one_vault_pipe_each_get_their_own_verdict`); web encrypts an MCP asset's secrets with its label (`an_mcp_assets_secrets_are_sealed_for_the_asset`); the operator's command labels plaintext, unlabelled and former secrets and leaves copied ones (`e2e_the_command_dry_runs_and_writes_only_when_asked`, `e2e_migration_reseals_mcp_rows_and_refuses_a_copied_ssh_password`, `attack_a_copied_ciphertext_is_not_resealed`, `e2e_the_operator_step_reseals_and_fails_while_a_secret_is_left`) | `vauban-proxy-mcp/src/mcp_secret_binding_tests.rs`, `mcp_discover_e2e_tests.rs`, `vauban-web/tests/web/mcp_gaps_e2e_test.rs`, `vauban-supervisor/src/mcp_secret_migration.rs`, `vauban-supervisor/tests/mcp_migrate_command_test.rs` |
+| Upstream secret end to end: set on create it is encrypted with the label of the asset and never shown on a page or the API (`an_upstream_secret_set_on_create_is_sealed_for_the_asset_and_never_shown`); on edit blank keeps, a new value replaces, remove drops it, remove with a new value is refused (`an_upstream_secret_edit_blank_keeps_new_replaces_remove_drops`); Discover and a visit open ship the stored ciphertext as `credential_blob` (`discovery_and_a_visit_open_send_the_sealed_upstream_secret`); a non-admin, a CSRF-less post or a line break cannot set it (`a_non_admin_or_csrf_less_post_cannot_set_the_upstream_secret`); a plaintext secret is never shipped on IPC (`a_plaintext_upstream_secret_is_never_shipped_on_ipc`); the upstream gets `Authorization: Bearer <secret>` on `initialize`, `tools/call` and the comparison's `tools/list` (`e2e_upstream_secret_reaches_every_request_of_a_visit`) and on the Discover's `tools/list` (`e2e_a_discovery_with_a_bearer_sealed_for_the_asset_lists_the_tools`) | `vauban-web/tests/web/mcp_gaps_e2e_test.rs`, `vauban-proxy-mcp/src/mcp_fix_e2e_tests.rs`, `vauban-proxy-mcp/src/mcp_secret_binding_tests.rs` |
 | The validator answers any argument up to 1 MiB within 100 ms in release: recursive `oneOf` trees with long keys, doubling `anyOf`, long strings under `maxLength`, heavy schema objects over many items, long `$ref`, many failing branches on a long path, many short pattern passes, tiny fractional multiples, wide objects and long keys (`a_recursive_one_of_tree_with_long_keys_is_answered_fast`, `a_doubling_any_of_with_long_keys_is_answered_fast`, `a_long_string_under_max_length_is_counted_fast`, `heavy_schema_objects_over_many_items_are_answered_fast`, `long_refs_are_answered_fast`, `many_failing_branches_on_a_long_path_are_answered_fast`, `many_short_pattern_passes_are_answered_fast`, `tiny_fractional_multiples_are_answered_fast`, `wide_objects_and_long_keys_are_answered_fast`) | `shared/tests/json_schema_cpu_attack_test.rs` |
 | Overturns and removal stamps: overturning a removal cut gives the group back, audited (`gwt_overturning_a_removal_cut_gives_the_group_back_audited`); overturning a tool cut does not give back a group removed earlier (`gwt_overturning_a_tool_cut_does_not_give_back_a_group_removed_earlier`); a restore that fails is marked on the page (`an_overturn_whose_group_restore_fails_is_marked`) and named in the form's flash (`an_overturn_whose_restore_fails_names_the_group_in_its_flash`); a contestation whose visit is gone offers no group back (`a_contestation_whose_visit_is_gone_offers_no_group_back`); a member removal whose stamp fails, whose kept grants and author both fail, or that has no database connection writes no group (`a_member_removal_whose_stamp_fails_writes_neither_group_nor_author`, `a_member_removal_whose_kept_grants_and_author_both_fail_writes_nothing`, `a_member_removal_without_a_database_connection_stamps_nothing`); a removal stamps no visit its group never granted (`gwt_a_removal_stamps_no_visit_its_group_never_granted`); a removal and a tool cut racing on one visit: the first cut is the decision (`battle_mcp_a_removal_and_a_tool_cut_race_on_one_visit`); a lost answer is not taken for a failure (`an_overturn_whose_answer_is_lost_says_what_was_done`) | `vauban-web/tests/web/mcp_overturn_restore_e2e_test.rs`, `mcp_cut_authors_e2e_test.rs` |
 | Mission-drift notices are checked against the visit: a drift whose stamps fail once still removes and cuts (`a_drift_whose_stamps_fail_once_still_removes_and_cuts`), one whose cut the database refuses once still ends the visit and mails (`a_drift_whose_cut_the_database_refuses_once_still_ends_the_visit_and_mails`), and its mail keeps the real name of the account it deletes (`the_drift_mail_keeps_the_real_name_of_the_account_it_deletes`); a notice for an ended or already cut visit does nothing more (`a_drift_notify_for_an_ended_or_already_cut_visit_does_nothing_more`); a forged notice sanctions nobody (`attack_a_forged_drift_notify_sanctions_nobody`); a tool-drift report naming a visit of another asset is refused (`attack_a_drift_report_naming_a_visit_of_another_asset_is_refused`) | `vauban-web/tests/web/mcp_drift_iam_e2e_test.rs`, `mcp_security_fixes_e2e_test.rs` |
@@ -3597,7 +3609,7 @@ that test pass. `shared/scripts/check_just_lint_wired.sh` fails if
 | The end of a visit, whatever happens around it: the browser leaves (`e2e_a_rule_deletion_whose_browser_leaves_still_ends_every_visit`, `e2e_an_account_disabled_whose_browser_leaves_ends_the_mcp_visit_alone`, `attack_a_cut_left_by_its_caller_still_closes_the_visit_in_the_proxy`), and only for MCP (`e2e_only_an_action_on_mcp_outlives_its_browser`), the audit is slow (`attack_a_slow_audit_keeps_no_visit_open`), the database refuses once (`e2e_an_end_told_while_the_database_refuses_is_written_later`), the asset was given another server (`attack_a_visit_never_outlives_the_server_it_was_opened_for`), the visit ends before its drift is sanctioned (`attack_a_visit_ending_during_an_outage_does_not_escape_its_drift`), the proxy just started (`e2e_a_start_spares_the_visit_it_just_opened`), the periodic check cut first (`attack_who_disables_an_account_never_judges_the_cut_the_check_made`); an open the proxy refuses leaves no active row (`attack_a_refused_open_never_stays_active`) and an open holds no connection while access answers (`attack_an_open_holds_no_connection_while_access_answers`) | `vauban-web/tests/web/mcp_visits_end_e2e_test.rs` |
 | Rules and groups: a group that cut a visit is deleted and the pages say so (`e2e_a_group_that_cut_a_visit_is_deleted_and_the_pages_say_so`); no forgotten right for a server that joins (`attack_a_server_joining_a_group_receives_no_forgotten_right`), no tool lost to a refused deletion (`attack_a_refused_group_deletion_takes_no_tool_away`); unreadable tools are said unreadable (`e2e_tools_that_cannot_be_read_are_not_shown_as_none`); an old page gives nothing back (`attack_an_old_rule_page_gives_no_tool_back`); the API audits a rule whole and refuses zero seconds (`e2e_a_rule_changed_over_the_api_is_audited_whole`, `limit_the_api_refuses_an_mcp_rule_of_zero_seconds`, `attack_an_old_zero_duration_neither_cuts_nor_hides_a_limit`); without MCP nothing changes (`e2e_a_group_without_an_mcp_server_is_deleted_as_before`, `e2e_a_rule_without_mcp_is_changed_over_the_api_as_before`; the asset page: `e2e_the_edit_page_of_an_ssh_asset_is_as_before`, `mcp_catalogue_e2e_test.rs`) | `vauban-web/tests/web/mcp_groups_rules_e2e_test.rs` |
 | The catalogue: a discovery is saved on the server it asked only (`attack_a_discovery_is_never_saved_onto_another_server`), and so is an approval (`attack_an_approval_is_never_saved_onto_another_server`), an old asset page overwrites nothing (`attack_an_old_asset_page_overwrites_nothing`), a change seen in a visit follows the rules of a discovery (`e2e_a_change_seen_in_a_visit_follows_the_rules_of_a_discovery`) and never undoes a newer approval (`attack_an_old_signal_never_undoes_a_newer_approval`); a failed discovery says only Vauban's sentences (`attack_a_failed_discovery_says_only_vaubans_own_sentences`), one nobody answers says it took too long (`limit_a_discovery_nobody_answers_says_so_before_the_page_gives_up`), one of a forwarding asset names its administrator (`e2e_a_discovery_of_a_forwarding_asset_names_its_administrator`) | `vauban-web/tests/web/mcp_catalogue_e2e_test.rs` |
-| A discovery through the real handler: every page read (`e2e_a_discovery_reads_every_page_of_the_list`), an endless list refused whole (`attack_an_endless_list_is_refused_whole`), signed for its administrator (`e2e_a_discovery_is_signed_for_its_administrator`) and never with the key of another asset (`attack_a_discovery_never_signs_with_the_key_of_another_asset`), not made when it cannot be signed (`attack_a_discovery_that_cannot_be_signed_is_not_made`), the waiting identities bounded (`limit_identities_waiting_for_a_discovery_are_bounded_and_expire`), one dropped refused rather than asked unsigned (`attack_a_discovery_whose_identity_was_dropped_is_not_made_unsigned`), answered before the page gives up (`limit_a_discovery_answers_before_the_page_gives_up`), an unknown version said (`e2e_a_discovery_of_an_unknown_version_says_so`); instructions too long with the list are said so (`limit_a_discovery_with_huge_instructions_says_so`), a huge error text is cut (`attack_a_huge_error_of_the_server_is_cut`) | `vauban-proxy-mcp/src/mcp_discover_e2e_tests.rs` |
+| A discovery through the real handler: every page read (`e2e_a_discovery_reads_every_page_of_the_list`), an endless list refused whole (`attack_an_endless_list_is_refused_whole`), signed for its administrator (`e2e_a_discovery_is_signed_for_its_administrator`) and never with the key of another asset (`attack_a_discovery_never_signs_with_the_key_of_another_asset`) nor with a missing or clear one (`attack_a_discovery_with_a_missing_or_clear_signing_key_is_not_made`), not made when it cannot be signed (`attack_a_discovery_that_cannot_be_signed_is_not_made`), the waiting identities bounded (`limit_identities_waiting_for_a_discovery_are_bounded_and_expire`), one dropped refused rather than asked unsigned (`attack_a_discovery_whose_identity_was_dropped_is_not_made_unsigned`), answered before the page gives up (`limit_a_discovery_answers_before_the_page_gives_up`), an unknown version said (`e2e_a_discovery_of_an_unknown_version_says_so`); instructions too long with the list are said so (`limit_a_discovery_with_huge_instructions_says_so`), a huge error text is cut (`attack_a_huge_error_of_the_server_is_cut`) | `vauban-proxy-mcp/src/mcp_discover_e2e_tests.rs` |
 | Limits of an open: 25 s and no active visit left (`limit_an_open_too_slow_answers_and_leaves_no_active_visit`), one that cannot be confirmed keeps its row and reason (`attack_an_open_confirmed_too_late_keeps_its_row_and_its_reason`); the granted duration holds (`e2e_the_duration_an_approver_granted_is_not_cut_back`); a rule that ends or shortens during the open (`attack_a_rule_ending_during_an_open_keeps_its_approval`, `limit_a_duration_shortened_during_an_open_is_respected`, `limit_a_duration_lengthened_during_an_open_gives_no_more_time`); a server changed during the open (`attack_a_visit_never_opens_on_a_server_the_asset_no_longer_names`) | `vauban-web/tests/web/mcp_open_limits_e2e_test.rs` |
 | An MCP rule is not saved without its audit line (`attack_no_mcp_rule_is_saved_without_its_audit_line`) nor deleted without it (`attack_no_mcp_rule_is_deleted_without_its_audit_line`, `attack_a_rule_that_cannot_be_read_is_not_deleted`), an edit overtaken by another writes nothing (`battle_an_edit_overtaken_by_another_writes_nothing`, and in access `battle_two_edits_of_one_version_keep_one`), a change that fails is corrected (`e2e_an_mcp_rule_change_that_fails_is_corrected_in_the_audit`), a rule changed once its deletion is announced is not deleted, nor is its group (`attack_an_mcp_rule_changed_once_announced_is_not_deleted`, `vauban-web/tests/web/mcp_drift_hold_e2e_test.rs`; in access `only_an_mcp_rule_announced_in_its_version_may_go`), one whose answer is lost is never called not applied (`e2e_a_change_whose_answer_is_lost_is_never_called_not_applied`), no group takes its MCP rules away and no MCP server changes group without a line (`attack_no_group_takes_its_mcp_rules_away_without_an_audit_line`, `attack_no_mcp_server_changes_group_without_an_audit_line`, `attack_no_mcp_server_is_made_in_a_group_without_an_audit_line`), a browser that leaves makes no announced change false (`attack_a_browser_that_leaves_never_makes_an_announced_change_false`), the general form takes no MCP away (`battle_the_general_form_never_takes_mcp_from_a_rule_just_given_it`); a change announced and then refused by the database or by the next audit line is not made and is corrected (`attack_a_server_the_database_keeps_out_is_corrected_in_the_audit`, `attack_a_database_lost_after_the_announcement_changes_no_group`, `attack_a_second_line_refused_takes_the_first_one_back`), an unknown error is checked before the log says so (`e2e_an_unknown_error_is_checked_before_the_log_says_not_applied`), and the visits of a deleted rule end even when the answer is lost (`attack_a_deletion_whose_answer_is_lost_leaves_no_visit_open`); the note of a decision has a length and a failed step names no cause (`limit_the_note_of_a_decision_is_bounded_and_a_failure_names_no_cause`) | `vauban-web/tests/web/mcp_rule_audit_e2e_test.rs` |
 | One step refused after the others were done: a visit the database refuses to end holds back no other and is ended by itself (`battle_a_visit_the_database_refuses_to_end_holds_back_no_other`, `battle_a_visit_refused_twice_is_still_ended_after_a_withdrawal`); what a check cannot read ends the visit or gives it nothing (`attack_a_visit_whose_key_or_server_cannot_be_read_is_ended`, `attack_a_visit_whose_approval_rules_cannot_be_read_gets_no_update`); a cut is decided and announced once (`battle_a_cut_decided_since_the_list_is_not_decided_again`, `battle_a_visit_gone_while_it_is_judged_is_not_announced`, `attack_a_cut_whose_decision_is_confirmed_too_late_stays_undecided`); an account closed, a contestation step, a page action or an asset delete during an outage (`attack_an_account_closed_during_an_outage_keeps_no_visit`, `attack_a_contestation_step_that_is_not_confirmed_is_not_made`, `attack_an_action_the_database_leaves_midway_does_nothing_more`, `e2e_an_asset_deleted_during_an_outage_stays_deleted`); the bound of a body (`limit_the_layer_that_carries_an_action_bounds_its_body`) and of the tries of a correction (`limit_a_correction_refused_every_time_is_given_up_in_the_log`) | `vauban-web/tests/web/mcp_refused_steps_e2e_test.rs` |
@@ -3710,7 +3722,7 @@ feature, by file. Each name is the sentence it proves:
 | The direct door of a tunnel visit, whole: HTTP 401, `-32003` `tunnel_required`, no `data`, the `id` echoed when bounded, else `null` (`the_tunnel_required_answer_is_frozen`) | `vauban-proxy-mcp/src/mcp_wire_tests.rs` |
 | Versions spoken, the offered `2025-03-26`, `-32600` `unsupported_protocol_version`, `-32010` `upstream_protocol_error` *upstream answered a protocol version Vauban does not speak* | `vauban-proxy-mcp/src/mcp_wire_tests.rs` (`protocol_version_negotiation_is_frozen`) |
 | Signed identity: the public key and the signature of the RFC 8037 example, byte for byte, so a change of signing library moves neither (`the_rfc_8037_example_gives_the_same_key_and_signature`) | `vauban-proxy-mcp/src/identity_jwt.rs` |
-| `Message` / `AccessRequest` / `AccessResponse` MCP indices and golden bytes (relay and tunnel 111..119, `McpProxyReady` 120, `McpToolDefinitionDrift` 121, `McpSessionCards` 148, `McpToolDefinitionDriftAck` 149, `McpServerUnverifiable` 150, `McpSessionSigningKey` 151, `VaultEncryptBound` 152, `VaultDecryptBound` 153, `AccessRequest::SettleMcpMandateStep`, `PruneMcpRuleTools` 57, `McpRuleToolsPruned` 42), `AuditEventType` MCP indices, `ServiceStats` layout, `Service::ProxyMcp` = 10 | `shared/tests/mcp_wire_frozen_test.rs` |
+| `Message` / `AccessRequest` / `AccessResponse` MCP indices and golden bytes (relay and tunnel 111..119, `McpProxyReady` 120, `McpToolDefinitionDrift` 121, `McpSessionCards` 148, `McpToolDefinitionDriftAck` 149, `McpServerUnverifiable` 150, `McpSessionSigningKey` 151, 152 and 153 retired, `AccessRequest::SettleMcpMandateStep`, `PruneMcpRuleTools` 57, `McpRuleToolsPruned` 42), `AuditEventType` MCP indices, `ServiceStats` layout, `Service::ProxyMcp` = 10 | `shared/tests/mcp_wire_frozen_test.rs` |
 | JSON-RPC codes, `arguments.vauban` schema on Require plan tools only, JSONL and `meta.json` field names; the asset-deleted and asset-reconfigured reasons reach the recording's session end line unchanged; the closing sentences and `data.reason` (access rule changed, tool disapproved) of `-32004`; the catalogue statuses `pending`, `tombstone`, `disapproved` with the code, token and `data.message` each one gets; the percent-encoding of `X-Vauban-User-Name`; the signed identity (header `x-vauban-identity`, JOSE header, claim names, 60 s, issuer `vauban`, 64-byte signature); the initialize-required refusal, `Invalid expires_at` and the cut reasons (session terminated, session suspended); `-32600 unknown_key` with `data.key` and both sentences | `vauban-proxy-mcp/src/mcp_wire_tests.rs` |
 | `-32602` for an unsupported schema with its `data.message`, and for invalid params with the place and rule in `data.reason` | `vauban-proxy-mcp/src/mcp_wire_tests.rs` (`schema_refusals_are_frozen`) |
 | The `tools/list` Vauban serves (exact object with an approved extra), `notifications/tools/list_changed`, `live_fp = "absent"`, the one-minute and ten-signal caps, the fields and signal names of the server signal, compared and noisy lines; `McpSessionCards` index 148, `McpToolDefinitionDriftAck` 149 and `McpServerUnverifiable` 150 with golden bytes; the `unverifiable` refusal (status, sentence, reason), the server unverifiable line, the 64 KiB cap; the 5-minute period and the visit opened / periodic signal names; the `__vauban_server_unverifiable` acknowledgement key | `vauban-proxy-mcp/src/mcp_wire_tests.rs` (`served_tools_list_shape_is_frozen`, `comparison_signals_and_events_are_frozen`, `open_and_periodic_signals_are_frozen`), `shared/tests/mcp_wire_frozen_test.rs` |
@@ -3721,7 +3733,7 @@ feature, by file. Each name is the sentence it proves:
 | Bounds on what the server receives, literally: `invalid_id`, `missing_id`, `param_too_large` with `id: null` where the `id` is refused or missing, `data.key` and their sentences, the bounds 128, 1024 and 4096, the `-32601` answer, the `initialize` intent line (`phase` `intent`, no `decision`, `rpc_id`, `progress`, `protocol_version`, `client_info`, `params_digest` `{bytes, blake3}`) and its result line (`phase` `result`, `decision` `allow`, `outcome`, `rpc_id`), `progress` recorded `***`, the `unknown_method` line and its 64-byte bound, the `tools/call` intent's `rpc_id`, the `_meta` refusal sentence (`forwarded_bounds_and_their_records_are_frozen`, `session_jsonl_and_meta_fields_are_frozen`) | `vauban-proxy-mcp/src/mcp_wire_tests.rs` |
 | A call refused while it waited: the refused-while-waiting reason, `outcome` `refused`, the retry sentence (`a_call_refused_while_it_waited_is_frozen`); a visit's life: a plan refused over an active mission or an unsealable one, and the 15-second sweep (`visit_life_records_are_frozen`) | `vauban-proxy-mcp/src/mcp_wire_tests.rs` |
 | Every sentence the validator writes for a refused schema, pattern, pattern budget or argument, `- next to \w inside a character class`, `\a` and `\U` included (`schema_refusals_are_frozen`, `pattern_refusals_are_frozen`, `pattern_budget_refusals_are_frozen`, `argument_refusals_are_frozen`) | `shared/tests/json_schema_wire_frozen_test.rs` |
-| MCP secrets sealed for their asset: the domain names, `VBOUND01`, the header length and the associated-data prefix (`bound_literals_are_frozen`); the proxy's refusal sentences and secret kinds (`refusal_sentences_are_frozen`); the migration's literals (`migration_literals_are_frozen`); `VaultEncryptBound` 152 and `VaultDecryptBound` 153 golden bytes | `shared/src/vault_envelope.rs`, `vauban-proxy-mcp/src/vault.rs`, `vauban-supervisor/src/mcp_secret_migration.rs`, `shared/tests/mcp_wire_frozen_test.rs` |
+| MCP secrets labelled for their asset: the label, byte for byte (`the_label_is_frozen`); the refusal line of another asset's secret (`the_secret_refused_worm_lines_are_frozen`); the proxy's refusal sentences and secret kinds (`refusal_sentences_are_frozen`); the migration's literals (`migration_literals_are_frozen`); the retired `Message` 152 and 153 keep their index | `shared/src/mcp_secret.rs`, `vauban-proxy-mcp/src/vault.rs`, `mcp_wire_tests.rs`, `vauban-supervisor/src/mcp_secret_migration.rs`, `shared/tests/mcp_wire_frozen_test.rs` |
 | What an operator reads when reviewers were not mailed: the error prefix `supervisor lookup: ` (`an_unanswered_policy_is_an_error_not_an_empty_reviewer_list`) and the log sentence "HITL reviewers NOT mailed: failed to queue mcp.hitl_pending emails" at error level (`pending_notify_broadcasts_sidebar_badge`, `a_hitl_pending_whose_reviewers_cannot_be_read_is_logged_as_an_error`) | `vauban-web/tests/web/mcp_supervisor_mail_e2e_test.rs`, `vauban-web/src/ipc/proxy_mcp.rs` |
 | What a browser or proxy reads on a ticket response: `Cache-Control` `no-store`, literally, on Connect (full page and HTMX) and hop 1 (`connect_mcp_ticket_page_is_never_stored`, `hop1_ticket_response_is_never_stored`, `the_ticket_page_is_sent_no_store`) | `vauban-web/tests/web/mcp_gaps_e2e_test.rs`, `vauban-web/src/handlers/web/mcp.rs` |
 | `--accept-shared` takes asset UUIDs (`accept_shared_takes_asset_uuids`); the refusal sentences (a secret left, not a string, not a secret of an MCP asset, not a 32-byte seed, an `--accept-shared` UUID naming no MCP asset) and the closing JSON line (`migration_literals_are_frozen`) | `vauban-supervisor/src/mcp_secret_migration.rs` |
@@ -3889,20 +3901,34 @@ what an auditor looks for afterwards.
      `access_rules.mcp_allowed_tools`; no data)
    - `20261228090000_mcp_recording_dispute` (keeps that two seals of an MCP
      recording disagreed, §8)
-2. **Re-seal the MCP secrets** (§8, "Secrets sealed for their asset"):
+2. **Stop Vauban, then label the MCP secrets** (§8, "Secrets labelled for
+   their asset"). A web of the former version still running would save
+   secrets the old way, and the former proxy cannot use a labelled one.
    `vauban-supervisor migrate-mcp-secrets --dry-run` shows what would
    change; then run it without the flag (`migrate-secrets` runs it too).
    It needs the vault master key and runs offline. It is idempotent (a
-   field already sealed for its asset is left as is), seals plaintext MCP
-   secrets as well, and refuses a ciphertext found copied into another
-   asset's row (or in the other secret of the same row): that secret
-   must be entered again. A shared-domain ciphertext found in no other
-   row is not re-sealed either unless the operator names its asset: the
-   SSH asset it was copied from may have been rotated or deleted since,
-   and re-sealing it would hand an old SSH password to the MCP upstream.
+   field already labelled for its asset is left as is) and leaves a
+   refused secret as it was. What it does depends on what is stored:
+
+   | Stored | The step |
+   |---|---|
+   | in clear | encrypts it with its label |
+   | sealed for this asset in the former `mcp_credentials` / `mcp_identity` domains | labels it: the former seal proves whose it is |
+   | `credentials` ciphertext without a label | labels it only when the operator names the asset |
+   | the same, also found in another asset's row or in the other secret of the row | refuses it, even named |
+   | labelled or formerly sealed for another asset, or as the other secret | refuses it |
+
+   A refused bearer must be entered again. The edit page has no field for
+   an identity key: when one is refused, remove `identity_signing_key` and
+   `identity_public_key` from the asset's row (backup first); its next
+   visit makes a new pair, whose public key the server must then be given.
+   An unlabelled ciphertext found
+   in no other row waits for the operator because the SSH asset it was
+   copied from may have been rotated or deleted since: labelling it would
+   hand an old SSH password to the MCP upstream.
    Its line names the asset and the upstream its secrets are sent to
    (`WARNING: '<name>' (<uuid>, upstream https://<host>:<port>/mcp):
-   password not re-sealed: a shared credentials ciphertext, maybe
+   password not re-sealed: a ciphertext without a label, maybe
    another asset's secret: check the upstream, then run again with
    --accept-shared <asset uuid>, or enter this secret again`). After
    checking that upstream, the operator runs `vauban-supervisor
@@ -3930,13 +3956,13 @@ what an auditor looks for afterwards.
    `assets_changed_meanwhile`, `accepted_shared`,
    `accept_shared_unknown`; no secret, no ciphertext). Known limit: the step runs offline, without the audit
    service, so its trail is its own output and it writes no WORM event.
-   An MCP asset not re-sealed is refused at open ("Credential refused:
+   An MCP asset whose secret has no label is refused at open ("Credential refused:
    …").
 3. **Deploy vauban-web, vauban-proxy-mcp, vauban-access, vauban-vault,
    vauban-audit and vauban-supervisor together.** They share new IPC messages
    (`McpSessionCards` 148 to `McpDiscoverIdentity` 156, after the SQL
    messages of 0.9.65 and the live monitoring messages of 0.9.67, among them
-   `McpSessionSigningKey` and `VaultEncryptBound` / `VaultDecryptBound`)
+   `McpSessionSigningKey`; 152 and 153 are retired)
    and `McpSessionOpen` now carries the user name. `CheckStepAuthorized` and
    `SettleMcpMandateStep` name the mission and the run. A mixed set refuses
    these messages. The audit event type `McpContestationClaimChanged` is
@@ -3967,6 +3993,11 @@ MCP ones dated `20261217` or earlier, two others go down first:
 `20261226120000_asset_api_key_provenance`, then `20261218120000_db_mandates`,
 which deletes every SQL asset, session and mandate. Prefer to keep the new
 schema, or to restore a backup taken before the upgrade.
+
+The former versions do not know the label of an MCP secret: one would send
+it to the MCP server in front of the secret, or fail to open it. No command
+takes it off. After a rollback, restore the backup taken before the upgrade,
+or enter the upstream secrets again.
 
 Every down migration of this release loses something or refuses, but
 `20261227090000_mcp_rule_tools_comment`, which only puts a text back:
@@ -4005,7 +4036,7 @@ Every down migration of this release loses something or refuses, but
 
 | WORM event type | `event` or `action` in the details | Meaning |
 |---|---|---|
-| `McpPrivilegeEscalationAttempt` | `mcp_secret_refused` | An MCP open or discovery (`"discovery": true`) carried a secret whose header is not sealed for its asset, or whose seal the vault refused (`reason` `vault_refused_seal`, a forgery) (§8) |
+| `McpPrivilegeEscalationAttempt` | `mcp_secret_refused` | An MCP open or discovery (`"discovery": true`) carried a secret that is not its asset's: missing, in clear, not labelled for this asset and kind, or not opened by the vault's key (`reason` `vault_refused_seal`) (§8) |
 | `AccessDenied` | `mcp_secret_unopened` | The vault did not open an MCP secret: `reason` `vault_error` (it erred) or `vault_unavailable` (it did not answer); the open or discovery failed closed, no forgery (§8) |
 | `McpContestationClaimChanged` | `change` `claimed`, `expired` or `taken_over` | A reviewer took a contestation, a claim went back to the queue after 24 hours, or an administrator took it over (§5.3) |
 | `McpContestationClaimChanged` | `change` `claimed_not_applied`, `expired_not_applied` or `take_over_not_applied` | A claim change was audited but did not land (§5.3) |
@@ -4069,5 +4100,5 @@ Every down migration of this release loses something or refuses, but
 | Change signals and comparisons | `vauban-proxy-mcp/src/server_watch.rs`, `server_compare.rs` |
 | Drift mails | `vauban-web/src/services/mcp_drift_mail.rs` |
 | Signed identity | `vauban-proxy-mcp/src/identity_jwt.rs`, `vauban-web/src/services/mcp_identity_key.rs` |
-| MCP secrets sealed for their asset | `shared/src/vault_envelope.rs`, `vauban-proxy-mcp/src/vault.rs`, `vauban-supervisor/src/mcp_secret_migration.rs` |
+| MCP secrets labelled for their asset | `shared/src/mcp_secret.rs`, `vauban-web/src/services/asset_credentials.rs`, `vauban-proxy-mcp/src/vault.rs`, `vauban-supervisor/src/mcp_secret_migration.rs`, `vauban-vault/src/legacy_mcp_seal.rs` (former format) |
 | Contestations, decision authors, overturns | `vauban-web/src/services/access_contestation.rs`, `access_decision.rs` |

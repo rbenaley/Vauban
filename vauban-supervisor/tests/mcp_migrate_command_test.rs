@@ -13,6 +13,14 @@ use vauban_vault::keyring::Keyring;
 
 const MASTER: [u8; 32] = [7; 32];
 
+/// Really written by the release that sealed MCP secrets for their asset
+/// (commit 8a497129), with [`MASTER`] and for this asset: the bearer
+/// `bearer-a`, and an identity seed.
+const FORMER_ASSET: &str = "0f6c2a8e-1b2d-4c3e-9f4a-5b6c7d8e9f01";
+const FORMER_BEARER: &str =
+    "v1:VkJPVU5EMDEPbCqOGy1MPp9KW2x9jp8Bwx3MgLbK3wWaNv2/xJGovx7LXwZyFi+XfLOIOWaBzOtGDC8o";
+const FORMER_SEED: &str = "v1:VkJPVU5EMDEPbCqOGy1MPp9KW2x9jp8BmJrGPKRXtcAJj+AE8g8H+qH1esRHVF8r3C7nvi7/bcpyNJ3qE1NpbP7exSdrIIr0tvSWFmCOKX1z3kwZ2xYAv303r747UgQB";
+
 fn maintenance_url() -> String {
     std::env::var("VAUBAN_TEST_MAINTENANCE_URL")
         .unwrap_or_else(|_| "postgresql://localhost/postgres".to_string())
@@ -56,8 +64,8 @@ fn config_of(conn: &mut PgConnection, id: i32) -> serde_json::Value {
         .expect("asset")
 }
 
-/// The dry run says what it would do and writes nothing; the real run seals
-/// the secret for its asset; a secret whose owner is not sure is left and the
+/// The dry run says what it would do and writes nothing; the real run labels
+/// the secret for its asset, those of the former MCP domains included; a secret whose owner is not sure is left and the
 /// command fails, until the operator names the asset.
 #[test]
 fn e2e_the_command_dry_runs_and_writes_only_when_asked() {
@@ -90,21 +98,24 @@ fn e2e_the_command_dry_runs_and_writes_only_when_asked() {
         String::from_utf8_lossy(&text).into_owned()
     };
 
-    let seed = |conn: &mut PgConnection, name: &str, password: &str| -> (i32, uuid::Uuid) {
-        let uuid = uuid::Uuid::new_v4();
-        let id = diesel::insert_into(assets::table)
+    let seed_as = |conn: &mut PgConnection, uuid: uuid::Uuid, name: &str, config| -> i32 {
+        diesel::insert_into(assets::table)
             .values((
                 assets::uuid.eq(uuid),
                 assets::name.eq(name),
                 assets::hostname.eq(format!("{name}.example")),
                 assets::asset_type.eq("mcp"),
                 assets::connection_username.eq("agent"),
-                assets::connection_config.eq(serde_json::json!({ "password": password })),
+                assets::connection_config.eq::<serde_json::Value>(config),
             ))
             .returning(assets::id)
             .get_result(conn)
-            .expect("seed");
-        (id, uuid)
+            .expect("seed")
+    };
+    let seed = |conn: &mut PgConnection, name: &str, password: &str| -> (i32, uuid::Uuid) {
+        let uuid = uuid::Uuid::new_v4();
+        let config = serde_json::json!({ "password": password });
+        (seed_as(conn, uuid, name, config), uuid)
     };
     let (clear, _) = seed(&mut conn, "mcp-clear", "bearer-in-clear");
 
@@ -125,8 +136,11 @@ fn e2e_the_command_dry_runs_and_writes_only_when_asked() {
     assert!(again.status.success(), "{}", said(&again));
     assert_eq!(config_of(&mut conn, clear)["password"], sealed, "once");
 
-    // A secret of the shared domain: perhaps another asset's.
+    // A ciphertext without a label: perhaps another asset's.
     let shared = Keyring::new(&MASTER, "credentials", 1);
+    let opened = |stored: &serde_json::Value| -> String {
+        String::from_utf8(shared.decrypt(stored.as_str().unwrap()).unwrap()).unwrap()
+    };
     let old = shared.encrypt(b"old-bearer").unwrap();
     let (doubtful, uuid) = seed(&mut conn, "mcp-shared", &old);
     let left = run(&[]);
@@ -134,5 +148,39 @@ fn e2e_the_command_dry_runs_and_writes_only_when_asked() {
     assert_eq!(config_of(&mut conn, doubtful)["password"], old);
     let named = run(&["--accept-shared", &uuid.to_string()]);
     assert!(named.status.success(), "{}", said(&named));
-    assert_ne!(config_of(&mut conn, doubtful)["password"], old);
+    let now = config_of(&mut conn, doubtful)["password"].clone();
+    assert_eq!(
+        opened(&now),
+        format!("vauban-mcp-secret:v1:bearer:{uuid}:old-bearer")
+    );
+
+    // Secrets of the former MCP domains: their asset's are labelled without
+    // asking; the bearer copied into another asset stays, and the command
+    // says so.
+    let a: uuid::Uuid = FORMER_ASSET.parse().unwrap();
+    let config = serde_json::json!({
+        "password": FORMER_BEARER,
+        "identity_signing_key": FORMER_SEED,
+    });
+    let former = seed_as(&mut conn, a, "mcp-former", config);
+    let (thief, _) = seed(&mut conn, "mcp-thief", FORMER_BEARER);
+    let out = run(&[]);
+    assert!(!out.status.success(), "{}", said(&out));
+    assert!(
+        said(&out).contains("sealed for another asset"),
+        "{}",
+        said(&out)
+    );
+    let now = config_of(&mut conn, former);
+    assert_eq!(
+        opened(&now["password"]),
+        format!("vauban-mcp-secret:v1:bearer:{a}:bearer-a")
+    );
+    assert_eq!(
+        opened(&now["identity_signing_key"]),
+        format!(
+            "vauban-mcp-secret:v1:identity_key:{a}:BQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQU="
+        )
+    );
+    assert_eq!(config_of(&mut conn, thief)["password"], FORMER_BEARER);
 }

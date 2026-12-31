@@ -88,15 +88,15 @@ enum AdminSubcommand {
         #[arg(long)]
         dry_run: bool,
     },
-    /// Re-seal the secrets of MCP assets (upstream bearer, identity signing
-    /// seed) for their asset, out of the shared credentials domain. Run once
-    /// after the upgrade: until then the MCP proxy refuses those assets.
+    /// Encrypt again the secrets of MCP assets (upstream bearer, identity
+    /// signing seed) with the label of their asset. Run once after the
+    /// upgrade: until then the MCP proxy refuses those assets.
     MigrateMcpSecrets {
-        /// Show what would be re-sealed without making changes.
+        /// Show what would be labelled without making changes.
         #[arg(long)]
         dry_run: bool,
-        /// An MCP asset (UUID) whose shared-domain ciphertext is its own
-        /// secret, checked by the operator: re-sealed for it. Without it
+        /// An MCP asset (UUID) whose unlabelled ciphertext is its own
+        /// secret, checked by the operator: labelled for it. Without it
         /// such a secret is left and the step fails. Repeatable.
         #[arg(long = "accept-shared", value_name = "ASSET_UUID")]
         accept_shared: Vec<uuid::Uuid>,

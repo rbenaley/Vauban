@@ -60,6 +60,7 @@ shared/src/ed25519_seed.rs 100.00
 shared/src/ip_bucket.rs 100.00
 shared/src/mcp_args_view.rs 100.00
 shared/src/mcp_hitl_outcome.rs 100.00
+shared/src/mcp_secret.rs 100.00
 shared/src/vault_envelope.rs 100.00
 vauban-access/src/mcp_rule_delete.rs 100.00
 vauban-mcp/src/cli.rs 93.33

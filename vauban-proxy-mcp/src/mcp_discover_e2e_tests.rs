@@ -95,7 +95,7 @@ async fn e2e_a_discovery_is_signed_for_its_administrator() {
     let up = FakeUpstream::start(Mode::default()).await;
     let who = DiscoverIdentity {
         user_name: "alice".into(),
-        key_blob: crate::vault::test_sealed_for(DISCOVER_ASSET),
+        key_blob: crate::mcp_fix_e2e_tests::sealed_seed(DISCOVER_ASSET),
     };
     discovered(&discover_state(), &up, Some(who)).await.unwrap();
     let signed = up.received();
@@ -123,21 +123,21 @@ async fn e2e_a_discovery_is_signed_for_its_administrator() {
     }
 }
 
-/// A signing key sealed for another asset signs nothing: the server is not
-/// asked.
+/// Another asset's signing key signs nothing, though the vault opens it: the
+/// server is not asked.
 #[tokio::test]
 async fn attack_a_discovery_never_signs_with_the_key_of_another_asset() {
     let up = FakeUpstream::start(Mode::default()).await;
     let who = DiscoverIdentity {
         user_name: "alice".into(),
-        key_blob: crate::vault::test_sealed_for(crate::mcp_fix_e2e_tests::OPEN_ASSET),
+        key_blob: crate::mcp_fix_e2e_tests::sealed_seed(crate::mcp_fix_e2e_tests::OPEN_ASSET),
     };
     let refused = discovered(&discover_state(), &up, Some(who)).await;
     assert!(refused.unwrap_err().starts_with(DISCOVER_NOT_SIGNED));
     assert!(up.received().is_empty());
 }
 
-/// The vault gives back a key that signs nothing: the server is not asked
+/// The asset's own key opens to something that signs nothing: the server is not asked
 /// without the administrator's name.
 #[tokio::test]
 async fn attack_a_discovery_that_cannot_be_signed_is_not_made() {
@@ -145,9 +145,13 @@ async fn attack_a_discovery_that_cannot_be_signed_is_not_made() {
     let state = discover_state();
     let who = DiscoverIdentity {
         user_name: "alice".into(),
-        key_blob: crate::vault::test_sealed_for(DISCOVER_ASSET),
+        key_blob: crate::test_support::sealed(
+            crate::vault::SecretKind::IdentityKey,
+            DISCOVER_ASSET,
+            "not a signing key",
+        ),
     };
-    let vault = crate::mcp_fix_e2e_tests::vault_answering("not a signing key");
+    let vault = crate::test_support::credentials_vault();
     let refused = crate::mcp_fix_e2e_tests::discover_with_vault(&state, &up, who, vault).await;
     let Message::McpDiscovered {
         success: false,
@@ -158,6 +162,30 @@ async fn attack_a_discovery_that_cannot_be_signed_is_not_made() {
         panic!("not refused: {refused:?}");
     };
     assert!(why.starts_with(DISCOVER_NOT_SIGNED), "{why}");
+    assert!(up.received().is_empty());
+}
+
+/// A signing key that is missing or in clear is refused before the vault is
+/// asked: nothing is signed, the server is not asked, and the sentence never
+/// holds the key.
+#[tokio::test]
+async fn attack_a_discovery_with_a_missing_or_clear_signing_key_is_not_made() {
+    let up = FakeUpstream::start(Mode::default()).await;
+    let state = discover_state();
+    for (key_blob, why) in [
+        (Vec::new(), "no signing key arrived for this visit"),
+        (
+            b"seed-in-clear".to_vec(),
+            "the signing key is not vault ciphertext (refused)",
+        ),
+    ] {
+        let who = DiscoverIdentity {
+            user_name: "alice".into(),
+            key_blob,
+        };
+        let refused = discovered(&state, &up, Some(who)).await.unwrap_err();
+        assert_eq!(refused, format!("{DISCOVER_NOT_SIGNED}: {why}"));
+    }
     assert!(up.received().is_empty());
 }
 

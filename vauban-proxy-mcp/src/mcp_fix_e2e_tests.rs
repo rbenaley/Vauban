@@ -477,7 +477,7 @@ pub(crate) async fn discover_as(
     pin: Option<String>,
     who: Option<crate::discover_list::DiscoverIdentity>,
 ) -> Message {
-    let vault = who.is_some().then(|| vault_answering(TEST_IDENTITY_SEED));
+    let vault = who.is_some().then(crate::test_support::credentials_vault);
     discover_sent(state, pending, up, pin, who, vault).await
 }
 
@@ -1009,7 +1009,7 @@ pub(crate) async fn deliver_open_with_vault(
         .unwrap()
 }
 
-/// The identity signing seed the test vault holds (32 bytes, base64).
+/// The identity signing seed of the test assets (32 bytes, base64).
 pub(crate) const TEST_IDENTITY_SEED: &str = "CQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQk=";
 
 /// The public key of [`TEST_IDENTITY_SEED`], as the asset page shows it.
@@ -1019,22 +1019,13 @@ pub(crate) fn test_identity_public_key() -> String {
         .public_key()
 }
 
-/// A vault that answers every decrypt with `plaintext`.
-pub(crate) fn vault_answering(plaintext: &str) -> Arc<VaultDecryptClient> {
-    let (client_ch, vault_ch) = shared::ipc::IpcChannel::pair().unwrap();
-    let client = VaultDecryptClient::new(client_ch).unwrap();
-    tokio::spawn(Arc::clone(&client).process_incoming());
-    let plaintext = plaintext.to_string();
-    std::thread::spawn(move || {
-        while let Ok(Message::VaultDecryptBound { request_id, .. }) = vault_ch.recv() {
-            let _ = vault_ch.send(&Message::VaultDecryptResponse {
-                request_id,
-                plaintext: Some(shared::messages::SensitiveString::new(plaintext.clone())),
-                error: None,
-            });
-        }
-    });
-    client
+/// The identity key web stores for `asset`: [`TEST_IDENTITY_SEED`].
+pub(crate) fn sealed_seed(asset: &str) -> Vec<u8> {
+    crate::test_support::sealed(
+        crate::vault::SecretKind::IdentityKey,
+        asset,
+        TEST_IDENTITY_SEED,
+    )
 }
 
 /// The identity headers one upstream request carried: user id, user name,
@@ -1212,13 +1203,9 @@ async fn open_forwarding(
         return deliver_open(state, up.tcp().await, granting_access_guard(), msg).await;
     }
     // The asset's key arrives first, as vault ciphertext.
-    state.keep_signing_key(
-        sid.into(),
-        crate::vault::test_sealed_for(OPEN_ASSET),
-        unix_now(),
-    );
+    state.keep_signing_key(sid.into(), sealed_seed(OPEN_ASSET), unix_now());
     let fd = std::os::fd::OwnedFd::from(up.tcp().await.into_std().unwrap());
-    let vault = vault_answering(TEST_IDENTITY_SEED);
+    let vault = crate::test_support::credentials_vault();
     deliver_open_with_vault(state, fd, granting_access_guard(), msg, Some(vault)).await
 }
 
@@ -1484,7 +1471,7 @@ async fn attack_a_visit_whose_identity_cannot_be_signed_is_refused() {
         ),
         (
             "s-sign-novault",
-            Some(crate::vault::test_sealed_for(OPEN_ASSET)),
+            Some(sealed_seed(OPEN_ASSET)),
             false,
             "vault client not available",
         ),
@@ -1512,7 +1499,7 @@ async fn attack_a_visit_whose_identity_cannot_be_signed_is_refused() {
             state.keep_signing_key(sid.into(), key, unix_now());
         }
         let fd = std::os::fd::OwnedFd::from(up.tcp().await.into_std().unwrap());
-        let vault = vault.then(|| vault_answering(TEST_IDENTITY_SEED));
+        let vault = vault.then(crate::test_support::credentials_vault);
         let Message::McpSessionOpened { success, error, .. } =
             deliver_open_with_vault(&state, fd, granting_access_guard(), msg, vault).await
         else {

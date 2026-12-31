@@ -549,9 +549,9 @@ fn cmd_migrate_secrets(dry_run: bool) -> Result<()> {
     // Migrate MFA secrets
     let mfa_count = migrate_mfa_secrets(&mut conn, &mfa_keyring, dry_run)?;
     let cred_count = migrate_credential_secrets(&mut conn, &cred_keyring, dry_run, "")?;
-    // MCP secrets are sealed for their asset, never in the shared domain.
+    // MCP secrets are encrypted with the label of their asset.
     println!("\nScanning MCP asset secrets...");
-    // No asset is vouched for here: a shared ciphertext waits for
+    // No asset is vouched for here: an unlabelled ciphertext waits for
     // `migrate-mcp-secrets --accept-shared`.
     let unvouched = std::collections::HashSet::new();
     let mcp = mcp_secret_migration::migrate_mcp_secrets(&mut conn, &mcp_keys, dry_run, &unvouched)?;
@@ -574,7 +574,7 @@ fn cmd_migrate_secrets(dry_run: bool) -> Result<()> {
     Ok(())
 }
 
-/// `migrate-mcp-secrets`: re-seal MCP asset secrets for their asset (see
+/// `migrate-mcp-secrets`: label MCP asset secrets for their asset (see
 /// `mcp_secret_migration`). Offline, with the vault master key.
 fn cmd_migrate_mcp_secrets(dry_run: bool, accept_shared: &[uuid::Uuid]) -> Result<()> {
     use crate::mcp_secret_migration;
@@ -901,10 +901,9 @@ fn migrate_credential_secrets(
         .context("Failed to query assets")?;
 
     let mut migrated = 0;
-    // MCP secrets are sealed for their asset by `migrate_mcp_secrets`.
-    let shared_domain =
-        |r: &&AssetCredRow| r.asset_type != "mcp" && r.name.starts_with(name_prefix);
-    for row in rows.iter().filter(shared_domain) {
+    // MCP secrets need their label: `migrate_mcp_secrets` writes it.
+    let unlabelled = |r: &&AssetCredRow| r.asset_type != "mcp" && r.name.starts_with(name_prefix);
+    for row in rows.iter().filter(unlabelled) {
         let mut config = row.connection_config.clone();
         let mut changed = false;
 
@@ -1492,12 +1491,11 @@ mod tests {
             .expect("cleanup");
     }
 
-    /// The shared-domain migration seals an SSH asset's plaintext password
-    /// in `credentials` and leaves an MCP asset's alone: its secrets are
-    /// sealed for the asset by `migrate-mcp-secrets`, never in the domain
-    /// the MCP proxy cannot open.
+    /// The credentials migration encrypts an SSH asset's plaintext password
+    /// and leaves an MCP asset's alone: `migrate-mcp-secrets` encrypts it
+    /// with its label, without which the MCP proxy refuses it.
     #[test]
-    fn the_shared_domain_migration_leaves_mcp_secrets_to_their_own_step() {
+    fn the_credentials_migration_leaves_mcp_secrets_to_their_own_step() {
         use diesel::prelude::*;
         let mut conn = test_db_connection();
         let ts = std::time::SystemTime::now()
