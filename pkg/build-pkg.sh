@@ -1,8 +1,11 @@
 #!/bin/sh
 # Build the Vauban FreeBSD package from release binaries.
 #
-# Package version is taken from [workspace.package] version in Cargo.toml
-# (e.g. 0.5.0). It is substituted into +MANIFEST and +POST_INSTALL at build time.
+# The version is taken from [workspace.package] in Cargo.toml. The package
+# carries it in the form pkg(8) orders (pkg-version.sh: 1.0.0-rc.1 becomes
+# 1.0.0.r1); +POST_INSTALL shows the Cargo one. Both are written into copies
+# of the metadata: the files under Git keep their placeholder, so a second
+# build from the same tree gets its own version.
 #
 # Usage:  ./build-pkg.sh
 #
@@ -19,9 +22,10 @@ if [ -z "$VERSION" ]; then
     echo "ERROR: could not extract version from Cargo.toml"
     exit 1
 fi
+PKG_VERSION=$(sh "${SCRIPT_DIR}/pkg-version.sh" "${VERSION}")
 RELEASE_DIR="${PROJECT_ROOT}/target/release"
 
-echo "==> Building Vauban ${VERSION} package..."
+echo "==> Building Vauban ${VERSION} package (package version ${PKG_VERSION})..."
 
 # ---- Verify release binaries exist ----------------------------------------
 _missing=""
@@ -133,22 +137,25 @@ done
 echo "@dir share/vauban/migrations" >> "${PLIST}"
 echo "@dir share/vauban" >> "${PLIST}"
 
-# ---- Replace version placeholders ------------------------------------------
-for _tmpl in +MANIFEST +POST_INSTALL; do
-    sed "s/%%VERSION%%/${VERSION}/g" "${SCRIPT_DIR}/${_tmpl}" > "${SCRIPT_DIR}/${_tmpl}.tmp"
-    mv "${SCRIPT_DIR}/${_tmpl}.tmp" "${SCRIPT_DIR}/${_tmpl}"
+# ---- Package metadata, with its version ------------------------------------
+METADATA=$(mktemp -d "${TMPDIR:-/tmp}/vauban-pkg.XXXXXX")
+trap 'rm -rf "${METADATA}"' EXIT
+for _script in +PRE_INSTALL +PRE_DEINSTALL +POST_DEINSTALL; do
+    cp "${SCRIPT_DIR}/${_script}" "${METADATA}/${_script}"
 done
+sed "s/%%VERSION%%/${PKG_VERSION}/g" "${SCRIPT_DIR}/+MANIFEST" > "${METADATA}/+MANIFEST"
+sed "s/%%VERSION%%/${VERSION}/g" "${SCRIPT_DIR}/+POST_INSTALL" > "${METADATA}/+POST_INSTALL"
 
 # ---- Create package --------------------------------------------------------
 echo "==> Creating package..."
 pkg create \
-    -m "${SCRIPT_DIR}" \
+    -m "${METADATA}" \
     -r "${STAGING}" \
     -p "${PLIST}" \
     -o "${SCRIPT_DIR}/"
 
-echo "==> Package created: ${SCRIPT_DIR}/vauban-${VERSION}.pkg"
-echo "==> Install with: pkg add ./vauban-${VERSION}.pkg"
+echo "==> Package created: ${SCRIPT_DIR}/vauban-${PKG_VERSION}.pkg"
+echo "==> Install with: pkg add ./vauban-${PKG_VERSION}.pkg"
 
 rm -rf "${STAGING}"
 rm -f "${PLIST}"
