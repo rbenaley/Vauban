@@ -896,3 +896,48 @@ fn mcp_actions_are_audited_before_they_are_written() {
         "sess.suspended = false",
     );
 }
+
+/// ADR 015: the identity a server verifies is the composite signature of
+/// RFC 10073 and nothing else. No path signs it with Ed25519 alone, with the
+/// private construction of the session token, or takes a former seed over;
+/// and a token that cannot be signed stops the request.
+#[test]
+fn the_forwarded_identity_is_signed_by_composite_sig_only() {
+    let code = |src: &str| -> String {
+        let lines = src.lines().filter(|l| !l.trim_start().starts_with("//"));
+        lines.collect::<Vec<_>>().join("\n")
+    };
+    let signer = code(prod(include_str!(
+        "../../vauban-proxy-mcp/src/identity_jwt.rs"
+    )));
+    let keys = code(prod(WEB_IDENTITY_KEY));
+    for (name, src) in [("proxy", &signer), ("web", &keys)] {
+        assert!(src.contains("composite_sig::"), "{name}");
+        for other in ["ed25519_dalek", "ml_dsa", "hybrid_sig", "EdDSA", "[u8; 32]"] {
+            assert!(!src.contains(other), "{name}: `{other}`");
+        }
+    }
+    assert!(signer.contains(r#"{"alg":"VAUBAN-ML-DSA-65-Ed25519","typ":"JWT"}"#));
+    assert_eq!(signer.matches(".sign(").count(), 1, "one place signs");
+    assert!(
+        !signer.contains("unwrap_or_default"),
+        "never an empty token"
+    );
+    assert!(
+        !signer.contains("info!") && !signer.contains("debug!"),
+        "nothing logged"
+    );
+
+    let sent = prod(include_str!("../../vauban-proxy-mcp/src/upstream_http.rs"));
+    let request = body(sent, "\n    fn request(", "\n    }\n");
+    comes_before(
+        "request",
+        request,
+        "signer.token(unix_now()).map_err(",
+        "VAUBAN_IDENTITY, v",
+    );
+
+    // The session token keeps its own construction.
+    let token = code(prod(include_str!("../src/session_token/mod.rs")));
+    assert!(!token.contains("composite_sig"));
+}

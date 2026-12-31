@@ -289,11 +289,40 @@
                     </select>
                     <p class="mt-1 text-sm text-gray-500 dark:text-gray-400">On tells the upstream server who is behind each visit, on every request: X-Vauban-Identity, a JWT signed with this asset's own key and valid 60 seconds, plus X-Vauban-User-Id, X-Vauban-User-Name and X-Vauban-Session-Id for logs. The server must verify X-Vauban-Identity before trusting who calls; the clear headers never serve an authorization decision. Changing this ends the open visits on this asset.</p>
                     {% if asset.mcp_forward_identity %}{% if let Some(key) = asset.mcp_identity_public_key %}
-                    <div class="mt-2 max-w-2xl">
-                        <p class="text-sm font-medium text-gray-700 dark:text-gray-300">Identity public key (Ed25519, base64url)</p>
-                        <code id="mcp-identity-public-key" class="mt-1 block break-all rounded bg-gray-100 px-2 py-1 font-mono text-xs text-gray-800 dark:bg-gray-900 dark:text-gray-200">{{ key }}</code>
-                        <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">Give it to the server: it checks the signature (EdDSA), aud = this asset's UUID, iss = vauban and exp.</p>
+                    <div class="mt-2 max-w-2xl"
+                         x-data="{
+                             copied: false,
+                             copy() {
+                                 const text = this.$refs.identityKey.textContent.trim();
+                                 const done = () => { this.copied = true; setTimeout(() => this.copied = false, 2000); };
+                                 if (navigator.clipboard && window.isSecureContext) {
+                                     navigator.clipboard.writeText(text).then(done).catch(() => {});
+                                 } else {
+                                     const ta = document.createElement('textarea');
+                                     ta.value = text; document.body.appendChild(ta);
+                                     ta.select(); const ok = document.execCommand('copy');
+                                     document.body.removeChild(ta); if (ok) done();
+                                 }
+                             }
+                         }">
+                        <p class="text-sm font-medium text-gray-700 dark:text-gray-300">Identity public key (ML-DSA-65 and Ed25519, base64url)</p>
+                        {% if let Some(fingerprint) = asset.mcp_identity_fingerprint %}
+                        <p class="mt-1 break-all font-mono text-xs text-gray-800 dark:text-gray-200" data-testid="mcp-identity-fingerprint">{{ fingerprint }}</p>
+                        {% endif %}
+                        <div class="mt-2 flex flex-wrap items-center gap-x-3 gap-y-2">
+                            <button type="button" @click="copy()" data-testid="mcp-identity-key-copy"
+                                    class="rounded-md border border-gray-300 px-3 py-1 text-xs font-medium text-gray-700 hover:bg-gray-50 dark:border-gray-600 dark:text-gray-200 dark:hover:bg-gray-700">
+                                <span x-show="!copied">Copy public key</span><span x-show="copied" x-cloak>Copied</span>
+                            </button>
+                        </div>
+                        <details class="mt-2 text-xs">
+                            <summary class="cursor-pointer text-vauban-600 dark:text-vauban-400">Show the key</summary>
+                            <code id="mcp-identity-public-key" x-ref="identityKey" class="mt-1 block break-all rounded bg-gray-100 px-2 py-1 font-mono text-xs text-gray-800 dark:bg-gray-900 dark:text-gray-200">{{ key }}</code>
+                        </details>
+                        <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">Give it to the server: it checks both signatures (RFC 10073, id-MLDSA65-Ed25519-SHA512), aud = this asset's UUID, iss = vauban and exp. The header is about 5 kB: a server or reverse proxy that accepts less refuses the request.</p>
                     </div>
+                    {% else %}
+                    <p id="mcp-identity-no-key" class="mt-2 max-w-2xl text-xs text-amber-700 dark:text-amber-300">No identity key yet: it is made when you save this asset, or at its next visit, with the vault running. A key made by an earlier build (Ed25519 only) is replaced then: give the new public key to the server.</p>
                     {% endif %}{% endif %}
                 </div>
                 <div x-show="assetType === 'ssh'" x-cloak>

@@ -667,8 +667,13 @@ impl Upstream {
             h.insert(VAUBAN_USER_NAME, who.user_name.clone());
             h.insert(VAUBAN_SESSION_ID, who.session_id.clone());
             if let Some(signer) = &who.signer {
+                // Not signed, not sent: no request leaves without the proof
+                // of who calls.
+                let token = signer.token(unix_now()).map_err(|e| {
+                    UpstreamError::Protocol(format!("the identity cannot be signed: {e}"))
+                })?;
                 // base64url and dots only: always a valid header value.
-                let mut v = HeaderValue::from_str(&signer.token(unix_now())).map_err(|_| {
+                let mut v = HeaderValue::from_str(&token).map_err(|_| {
                     UpstreamError::Protocol("signed identity is not a header value".into())
                 })?;
                 v.set_sensitive(true);
@@ -1591,12 +1596,16 @@ mod tests {
         tokio::spawn(async move {
             let (mut s, _) = listener.accept().await.unwrap();
             for i in 0..2 {
-                let mut buf = vec![0u8; 8192];
-                let n = s.read(&mut buf).await.unwrap();
-                seen_srv
-                    .lock()
-                    .unwrap()
-                    .push(String::from_utf8_lossy(&buf[..n]).to_string());
+                // About 5 kB of headers: they may come in several reads.
+                let mut req = Vec::new();
+                while !req.ends_with(b"}") {
+                    let mut buf = vec![0u8; 8192];
+                    let n = s.read(&mut buf).await.unwrap();
+                    assert_ne!(n, 0, "the request was cut");
+                    req.extend_from_slice(&buf[..n]);
+                }
+                let req = String::from_utf8_lossy(&req).to_string();
+                seen_srv.lock().unwrap().push(req);
                 let body = format!(r#"{{"jsonrpc":"2.0","id":{},"result":{{}}}}"#, i + 1);
                 let resp = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
@@ -1607,7 +1616,7 @@ mod tests {
         });
         let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
         let up = Upstream::handshake(tcp, "h:1").await.unwrap();
-        let seed = base64::engine::general_purpose::STANDARD.encode([9u8; 32]);
+        let seed = base64::engine::general_purpose::STANDARD.encode([9u8; 64]);
         let signer =
             crate::identity_jwt::IdentitySigner::from_seed_b64(&seed, "u-1", "alice", "s-1", "a-1")
                 .unwrap();

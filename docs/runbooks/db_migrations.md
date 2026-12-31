@@ -126,6 +126,42 @@ that release:
 Reverting the migration drops the provenance: after a new `migrate`, no
 `provision` key reaches the assets it had created.
 
+## Upgrading to 1.0.0-rc.1
+
+`20261228090000_mcp_decisions_and_recording_seals` adds columns to
+`proxy_sessions` and `mcp_mandates`, and the table
+`mcp_recording_seals`. It runs in one transaction and locks
+`proxy_sessions`, so Vauban has to be stopped (the package stops it).
+Take a backup of the database **and** of the vault master key first.
+
+An appliance with MCP servers has one more step. With Vauban still
+stopped, after `migrate`:
+
+```sh
+vauban-supervisor migrate-mcp-secrets --dry-run
+vauban-supervisor migrate-mcp-secrets
+```
+
+It labels each stored MCP secret for its asset. The MCP proxy refuses a
+secret without a label, so an asset the command leaves out opens no visit
+until it is fixed. The command names each of them and exits non-zero:
+
+- *a ciphertext without a label*: check the upstream it names, then run
+  the command again with `--accept-shared <asset uuid>`, or enter the
+  secret again on the asset page.
+- *not the 64-byte seed of an identity key*: only an appliance that ran a
+  development build with Forward identity has one. Start Vauban, save the
+  asset, and give its new public key to the server.
+
+Details: [MCP Architecture 1.1, §14](../technical/Vauban_MCP_Architecture_EN(1.1).md#14-upgrade-and-deployment).
+
+The FreeBSD package of this release is named `vauban-1.0.0.r1`: pkg(8)
+would order `1.0.0-rc.1` before 0.9.68 and never offer the upgrade.
+
+Reverting the migration is refused while a session keeps the author of the
+decision that ended it: the separation of duties on contestations rests on
+it. Restore the backup instead.
+
 ## Failure recovery
 
 - **`migrate` failed mid-chain.** The error banner contains the failing

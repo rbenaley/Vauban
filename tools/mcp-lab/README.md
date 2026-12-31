@@ -11,10 +11,12 @@ uses to replay its sections on a local lab. Not packaged, never deployed.
 | `agent/` | Minimal Vauban MCP client (hop 1, direct relay and tunnel) used by the smoke scripts. |
 | `smoke/smoke_refusals.py` | Runbook O.2, Q.1 to Q.8, V.1, W2.1 to W2.3, W3.1 or W3.2 (the asset's transport): what Vauban refuses before the server, proved by its error shape and the server's counters before and after (V.1: the server did get the call whose empty answer Vauban refuses; W2: a hundred and one refusals end the visit with `refusal_flood`; W3: with eight calls of a visit in flight a ninth is answered `relay_busy` at once and never reaches the server; needs `slow_echo` granted). |
 | `smoke/smoke_server_cards.py` | Runbook S.1, P.1, P.4, G.3 and, on request, P.2, P.3, R.1 to R.3: the approved cards the agent reads and the comparisons of the server's own. A tool counts as gone only from a `tools/list` Vauban answered (HTTP 200, a `result` whose `tools` is a list). Waits on the server's counters and the JSONL (one comparison per server per minute), so it takes a few minutes. |
-| `smoke/smoke_recording_identity.py` | Runbook T.2: the signed identity the server verifies. T.3 and the changed signature only run the script's own verifier on inputs it chose: printed as `self`, counted apart from the Vauban checks. |
+| `smoke/smoke_recording_identity.py` | Runbook T.2: the signed identity the server verifies, with `vauban_identity.py`. T.3 and the changed signature only run that verifier on inputs the script chose: printed as `self`, counted apart from the Vauban checks. |
 | `smoke/smoke_hop2_edges.py` | Runbook J.3: `initialize` first, before any other request. |
 | `smoke/smoke_common.py` | Helpers shared by the smoke scripts. Each script prints `ok` or `FAIL` per check and the count, then the self-checks apart. |
 | `run_smoke.sh` | Puts this server on `$MCP_OPS_PORT` (certificates and data from `MCP_LAB_CERT_DIR` / `MCP_OPS_DATA_DIR`, else a local `lab/` tree when one exists so an asset pinned against it keeps its pin, else this folder's `.certs` and `mcp-ops/data`), finds the asset, runs the four smoke scripts. |
+| `vauban_identity.py` | The reference verifier of `X-Vauban-Identity` (ADR 015: RFC 10073, `id-MLDSA65-Ed25519-SHA512`). An MCP server may copy it; it needs `cryptography` 47 or later. `--self-test` runs the vector of the RFC. |
+| `test_vauban_identity.py` | Its tests: the RFC vector, a token signed by Vauban, the forgeries. `run_smoke.sh` runs them first. |
 | `lab_tls.py` | Self-signed certificates and SPKI pins for the lab services. |
 
 ## Prerequisites
@@ -86,7 +88,7 @@ Every variable is optional except `VAUBAN_VBN_KEY`. `run_smoke.sh` finds
 | `MCP_UPSTREAM_URL` | `agent/vauban_client.py` | `https://127.0.0.1:19001` | URL of the other lab MCP server (health check and stats only). |
 | `VAUBAN_MCP_CLIENT_NAME`, `VAUBAN_MCP_CLIENT_VERSION` | `agent/vauban_client.py` | `vauban-ollama-agent`, `1.0.0` | `clientInfo` sent on `initialize`. |
 | `OLLAMA_HOST` | `agent/vauban_client.py` | `http://127.0.0.1:11434` | Only used by the client's `stack_health()`. |
-| `SMOKE_SLOW` | `smoke_recording_identity.py`, `smoke_server_cards.py` | (off) | `1` also replays a T.3 header after 61 s (otherwise the verifier is asked 1 s past `exp`) and runs R.2/R.3 (about 8 minutes). Section T fails, never skips, when Forward identity is off. |
+| `SMOKE_SLOW` | `smoke_recording_identity.py`, `smoke_server_cards.py` | (off) | `1` also replays a T.3 header after 66 s (otherwise the verifier is asked past `exp` and the clock skew) and runs R.2/R.3 (about 8 minutes). Section T fails, never skips, when Forward identity is off. |
 | `SMOKE_DRIFT` | `smoke_server_cards.py` | (off) | `1` also runs P.2: `list_tasks` changes on the server and is quarantined. An administrator must approve it again on the asset page before the next run. |
 | `SMOKE_DRIFT_P3` | `smoke_server_cards.py` | (off) | `1` also runs P.3: `list_tasks` disappears from the server's list and is quarantined (`live_fp` `absent`). Same effect as `SMOKE_DRIFT`. |
 | `SMOKE_DRIFT_R1` | `smoke_server_cards.py` | (off) | `1` also runs R.1: same effect as `SMOKE_DRIFT`. Set at most one of `SMOKE_DRIFT`, `SMOKE_DRIFT_P3`, `SMOKE_DRIFT_R1`: the script refuses two. |

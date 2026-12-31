@@ -254,8 +254,11 @@ pub struct AssetEdit {
     /// form; `None` for any other asset.
     pub version: Option<String>,
     /// The public key the upstream verifies `X-Vauban-Identity` with
-    /// (base64url Ed25519), once the asset has its pair (MCP only).
+    /// (base64url, ML-DSA-65 then Ed25519), once the asset has its pair
+    /// (MCP only).
     pub mcp_identity_public_key: Option<String>,
+    /// Its SHA-256 fingerprint, the one the audit log keeps.
+    pub mcp_identity_fingerprint: Option<String>,
     /// TOFU catalogue rows (MCP only).
     pub mcp_tools: Vec<McpToolRow>,
     /// Pinned upstream instructions (MCP only, when the upstream sends any).
@@ -345,6 +348,7 @@ mod tests {
             mcp_forward_identity: false,
             version: None,
             mcp_identity_public_key: None,
+            mcp_identity_fingerprint: None,
             mcp_tools: Vec::new(),
             mcp_instructions: None,
             mcp_approve_all_digest: String::new(),
@@ -500,6 +504,7 @@ mod tests {
             asset.asset_type = "mcp".to_string();
             asset.mcp_forward_identity = forward;
             asset.mcp_identity_public_key = key.map(str::to_string);
+            asset.mcp_identity_fingerprint = key.map(|_| "SHA256:FINGERPRINT".to_string());
             let html = AssetEditTemplate {
                 title: "Edit Asset".to_string(),
                 user: None,
@@ -518,6 +523,12 @@ mod tests {
             .unwrap();
             assert_eq!(html.contains("PUBKEY-b64url"), shown, "{forward} {key:?}");
             assert_eq!(html.contains(r#"id="mcp-identity-public-key""#), shown);
+            assert_eq!(html.contains("SHA256:FINGERPRINT"), shown);
+            // On without a usable pair: the page says when one is made.
+            assert_eq!(
+                html.contains(r#"id="mcp-identity-no-key""#),
+                forward && !shown
+            );
         }
     }
 

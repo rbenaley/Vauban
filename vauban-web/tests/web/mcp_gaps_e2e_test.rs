@@ -894,6 +894,7 @@ async fn hop1_sends_the_sealed_identity_key_first_or_refuses() {
         let mut cfg = asset.connection_config.clone();
         cfg["forward_identity_headers"] = json!(true);
         cfg["identity_signing_key"] = json!(key);
+        cfg["identity_public_key"] = json!(crate::common::identity_public_key());
         diesel::update(assets::table.filter(assets::id.eq(asset.id)))
             .set(assets::connection_config.eq(&cfg))
             .execute(&mut conn)
@@ -1109,9 +1110,79 @@ async fn hop1_seals_a_key_missing_since_before_keys_existed() {
     test_db::cleanup(&mut conn).await;
 }
 
+/// SECURITY (ADR 015): an asset that holds a sealed Ed25519-only pair of an
+/// earlier build. Without a vault its visit is refused and nothing reaches
+/// the proxy; with one, the pair is replaced whole, audited as such, and the
+/// proxy gets the new seed, never the former one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn attack_a_former_ed25519_pair_opens_no_visit_and_is_replaced() {
+    use vauban_web::services::mcp_identity_key as key;
+    let app = TestApp::spawn().await;
+    let mut conn = app.get_conn().await;
+    let user = create_test_user(&mut conn, &app.auth_service, &unique_name("gap_former")).await;
+    let asset = mcp_asset(&mut conn, &["echo"]).await;
+    grant(&mut conn, user.user.id, &asset, &["echo"], &[], false).await;
+    let former = "v1:Rk9STUVSLVNFRUQtRk9SLVRFU1Q=";
+    let mut cfg = asset.connection_config.clone();
+    cfg["forward_identity_headers"] = json!(true);
+    cfg["identity_signing_key"] = json!(former);
+    cfg["identity_public_key"] = json!("11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo");
+    diesel::update(assets::table.filter(assets::id.eq(asset.id)))
+        .set(assets::connection_config.eq(&cfg))
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    let body = json!({"asset_id": asset.uuid, "justification": GOOD_JUSTIFICATION});
+
+    let proxy = MockProxy::spawn(None, None);
+    let server = TestServer::new(build_test_router(proxy.state(app))).unwrap();
+    let resp = hop1(&server, app, &user, body.clone()).await;
+    assert!(resp.status_code().is_client_error(), "{}", resp.text());
+    assert!(resp.text().contains(key::NO_SEALED_KEY), "{}", resp.text());
+    assert!(
+        !proxy.received().await.iter().any(|m| matches!(
+            m,
+            Message::McpSessionOpen { .. } | Message::McpSessionSigningKey { .. }
+        )),
+        "nothing reaches the proxy"
+    );
+
+    let proxy = MockProxy::spawn(None, None);
+    let mut state = proxy.state(app);
+    state.vault_client = Some(fake_vault());
+    let audit = crate::common::fake_audit(&mut state, true);
+    let server = TestServer::new(build_test_router(state)).unwrap();
+    let resp = hop1(&server, app, &user, body).await;
+    assert_eq!(resp.status_code().as_u16(), 200, "{}", resp.text());
+    let (stored, public) = stored_identity_key(&mut conn, asset.id).await;
+    let (stored, public) = (stored.unwrap(), public.unwrap());
+    assert_ne!(stored, former);
+    let now = json!({"identity_public_key": public});
+    let line = audited(&audit, key::SEAL_ACTION, 1).await.pop().unwrap().1;
+    let line: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(line["former_key_replaced"], true);
+    assert_eq!(
+        line["identity_public_key_sha256"],
+        json!(key::identity_key_fingerprint(&now).expect("a composite key"))
+    );
+    let shipped: Vec<Vec<u8>> = proxy
+        .received()
+        .await
+        .into_iter()
+        .filter_map(|m| match m {
+            Message::McpSessionSigningKey { key_blob, .. } => Some(key_blob),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(shipped, vec![stored.into_bytes()]);
+    test_db::cleanup(&mut conn).await;
+}
+
 /// Sealing a legacy key is audited first: refused by the audit, nothing
 /// is stored and the visit is refused (no key to sign with); confirmed,
-/// the key is stored and its line names the public key, never the seed.
+/// the key is stored and its line carries the fingerprint of the public key,
+/// never the seed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn attack_a_legacy_key_seal_the_audit_refuses_is_not_stored() {
@@ -1171,7 +1242,12 @@ async fn attack_a_legacy_key_seal_the_audit_refuses_is_not_stored() {
         .pop()
         .unwrap();
     let line: Value = serde_json::from_str(&line.1).unwrap();
-    assert_eq!(line["identity_public_key"], json!(public));
+    let now = json!({"identity_public_key": public});
+    assert_eq!(
+        line["identity_public_key_sha256"],
+        json!(vauban_web::services::mcp_identity_key::identity_key_fingerprint(&now).unwrap())
+    );
+    assert_eq!(line["former_key_replaced"], false);
     assert!(!line.to_string().contains(stored.unwrap().as_str()));
     test_db::cleanup(&mut conn).await;
 }
@@ -1383,7 +1459,7 @@ async fn an_mcp_assets_secrets_are_sealed_for_the_asset() {
             shared::mcp_secret::McpSecretKind::IdentityKey,
             &uuid.to_string(),
         );
-        assert_eq!(seed.expect("labelled for this asset").len(), 44);
+        assert_eq!(seed.expect("labelled for this asset").len(), 88);
     }
 
     // A bearer provisioned in clear (lab, API) is sealed for the asset on

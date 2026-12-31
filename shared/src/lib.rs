@@ -88,10 +88,14 @@ pub mod mcp_drift_iam;
 /// Sentence shown when an MCP visit is revoked because its access rule changed.
 pub mod access_rule_revoke;
 
+// Composite signature ML-DSA-65 + Ed25519 of RFC 10073, for what
+// software outside the bastion verifies (the identity an MCP asset
+// forwards). vauban-web draws the pair, vauban-proxy-mcp signs.
+#[cfg(feature = "composite-sig")]
+pub mod composite_sig;
+
 // Hybrid signature (Ed25519 + ML-DSA-65) with domain separation and
 // fixed-length encodings. Pulled in by `session-token`.
-#[cfg(feature = "ed25519-seed")]
-pub mod ed25519_seed;
 #[cfg(feature = "hybrid-sig")]
 pub mod hybrid_sig;
 

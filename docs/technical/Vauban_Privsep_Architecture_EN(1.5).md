@@ -7,7 +7,7 @@
 > Supersedes
 > [Vauban_Privsep_Architecture_EN(1.4).md](Vauban_Privsep_Architecture_EN(1.4).md).
 >
-> **1.5 amended 30 December 2026 (no version bump, crates 0.9.68):**
+> **1.5 amended 30 December 2026 (no version bump, crates 1.0.0-rc.1):**
 > MCP secrets use the `credentials` domain of the vault, as SSH, RDP and
 > SQL ones do. `vauban-web` encrypts them with a label naming their asset
 > and kind; `vauban-proxy-mcp` has the vault open them (`VaultDecrypt`)

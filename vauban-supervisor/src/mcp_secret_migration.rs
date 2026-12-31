@@ -26,8 +26,9 @@
 //! (`--accept-shared <asset uuid>`): the SSH asset it was copied from may
 //! have been rotated or deleted since, and labelling it would hand an old
 //! SSH password to the MCP upstream. The refusal line names the asset and
-//! its upstream so the operator can check it. Plaintext in an MCP row was
-//! typed for that asset and is encrypted with its label. A refused secret
+//! its upstream so the operator can check it. A bearer in clear in an MCP
+//! row was typed for that asset and is encrypted with its label; an identity
+//! key in clear is refused (nobody types one, and Vauban seals its own). A refused secret
 //! is left as it was. A deleted asset holds no secret
 //! (`assets_tombstone_no_secrets`); its row is read all the same.
 //! Idempotent: a field already labelled for its asset is left as is. Each
@@ -119,9 +120,12 @@ pub const SHARED_NEEDS_CONSENT: &str = "a ciphertext without a label, maybe anot
 pub const NOT_A_STRING: &str = "not a string: enter this secret again";
 /// Why a secret field an MCP asset does not use is left (and counted).
 pub const NOT_AN_MCP_SECRET: &str = "not a secret of an MCP asset: remove it from the asset";
-/// Why an identity signing key that is no Ed25519 seed is not sealed.
-pub const NOT_A_SEED: &str =
-    "not a 32-byte Ed25519 seed in standard base64: enter this secret again";
+/// Why an identity signing key that is not the seed of a composite pair is
+/// not sealed, nor passed when it already is: the MCP proxy signs with no
+/// other (ADR 015).
+pub const NOT_A_SEED: &str = "not the 64-byte seed of an identity key (one made by an earlier \
+     build signs with Ed25519 alone and is no longer used): save the asset again to make a new \
+     pair, then give its public key to the server";
 /// Why `--accept-shared` names an asset in vain (one line per UUID).
 pub const ACCEPT_SHARED_NOT_MCP: &str = "no MCP asset has this UUID: nothing is accepted for it";
 /// Why the step fails when `--accept-shared` named an asset in vain.
@@ -139,6 +143,15 @@ const SECRET_KEY_FRAGMENTS: [&str; 6] = [
     "hmac",
 ];
 
+/// Why an identity key stored in clear is not sealed: Vauban never writes
+/// one, so whoever did may hold a copy.
+pub const CLEAR_IDENTITY_KEY: &str = "an identity key in clear, which Vauban never writes: save \
+     the asset again to make a new pair, then give its public key to the server";
+
+/// Length of the seed of an identity key: `shared::composite_sig::SEED_BYTES`,
+/// written here because this step signs nothing and needs no signature crate.
+const IDENTITY_SEED_BYTES: usize = 64;
+
 /// Whether `key` names a secret an MCP asset does not use.
 fn is_other_secret_key(key: &str) -> bool {
     let lower = key.to_ascii_lowercase();
@@ -146,8 +159,8 @@ fn is_other_secret_key(key: &str) -> bool {
         && SECRET_KEY_FRAGMENTS.iter().any(|f| lower.contains(f))
 }
 
-/// Whether `pt` is a 32-byte Ed25519 seed in standard base64, as the MCP
-/// proxy reads it.
+/// Whether `pt` is a composite seed (ML-DSA-65 then Ed25519, 64 bytes) in
+/// standard base64, as the MCP proxy reads it.
 fn is_seed(pt: &[u8]) -> bool {
     use base64::Engine as _;
     let Ok(text) = std::str::from_utf8(pt) else {
@@ -155,7 +168,7 @@ fn is_seed(pt: &[u8]) -> bool {
     };
     match base64::engine::general_purpose::STANDARD.decode(text.trim()) {
         Ok(mut raw) => {
-            let ok = raw.len() == 32;
+            let ok = raw.len() == IDENTITY_SEED_BYTES;
             raw.zeroize();
             ok
         }
@@ -204,6 +217,9 @@ fn own_secret(
 ) -> Result<(Zeroizing<Vec<u8>>, FieldOutcome), FieldOutcome> {
     let refused = |why| Err(FieldOutcome::Refused(why));
     if !is_vault_envelope(value) {
+        if kind == McpSecretKind::IdentityKey {
+            return refused(CLEAR_IDENTITY_KEY);
+        }
         let typed = Zeroizing::new(value.as_bytes().to_vec());
         return Ok((typed, FieldOutcome::SealedPlaintext));
     }
@@ -215,6 +231,10 @@ fn own_secret(
         unlabel(t, kind, asset_uuid)
     });
     match labelled {
+        // Labelled for this asset, and still of no use to the proxy.
+        Ok(secret) if kind == McpSecretKind::IdentityKey && !is_seed(secret.as_bytes()) => {
+            refused(NOT_A_SEED)
+        }
         Ok(_) => Err(FieldOutcome::AlreadySealed),
         Err(LabelError::OtherAsset) => refused(SEALED_FOR_ANOTHER_ASSET),
         Err(LabelError::WrongKind) => refused(COPIED_SECRET),
@@ -563,12 +583,17 @@ mod tests {
         HashSet::new()
     }
 
-    /// A 32-byte Ed25519 seed in standard base64, as web makes one.
-    const SEED_A: &str = "BQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQU=";
+    /// A composite seed in standard base64, as web makes one.
+    const SEED_A: &str =
+        "BQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQ==";
+
+    /// The 32-byte Ed25519 seed an earlier build made.
+    const FORMER_SEED_CLEAR: &str = "BQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQU=";
 
     /// Really written by the release that sealed MCP secrets for their
     /// asset (commit 8a497129), with [`MASTER`] and for [`ASSET_A`]: the
-    /// bearer `bearer-a` with key versions 1 and 2, and [`SEED_A`].
+    /// bearer `bearer-a` with key versions 1 and 2, and
+    /// [`FORMER_SEED_CLEAR`].
     const FORMER_BEARER: &str =
         "v1:VkJPVU5EMDEPbCqOGy1MPp9KW2x9jp8Bwx3MgLbK3wWaNv2/xJGovx7LXwZyFi+XfLOIOWaBzOtGDC8o";
     const FORMER_BEARER_V2: &str =
@@ -599,7 +624,6 @@ mod tests {
         for (kind, old, want) in [
             (McpSecretKind::Bearer, FORMER_BEARER, "bearer-a"),
             (McpSecretKind::Bearer, FORMER_BEARER_V2, "bearer-a"),
-            (McpSecretKind::IdentityKey, FORMER_SEED, SEED_A),
         ] {
             let (new, outcome) = reseal_field(&k, kind, old, ASSET_A, &none(), false);
             assert_eq!(outcome, FieldOutcome::Resealed);
@@ -611,6 +635,41 @@ mod tests {
                 (None, FieldOutcome::AlreadySealed)
             );
         }
+    }
+
+    /// SECURITY (ADR 015): the Ed25519-only seed of an earlier build is
+    /// refused however it is stored, the operator's consent included, and one
+    /// already labelled does not pass for a good one. The row is left as it
+    /// is and the step fails.
+    #[test]
+    fn attack_a_former_ed25519_seed_is_rejected_wherever_it_is_stored() {
+        let k = keys();
+        let labelled = stored(&k, McpSecretKind::IdentityKey, ASSET_A, FORMER_SEED_CLEAR);
+        let unlabelled = k.shared.encrypt(FORMER_SEED_CLEAR.as_bytes()).unwrap();
+        // In clear, a good seed is refused like a former one: sealing it
+        // would make it the asset's key, known to whoever wrote it.
+        for (value, why) in [
+            (labelled.as_str(), NOT_A_SEED),
+            (&unlabelled, NOT_A_SEED),
+            (FORMER_SEED, NOT_A_SEED),
+            (FORMER_SEED_CLEAR, CLEAR_IDENTITY_KEY),
+            (SEED_A, CLEAR_IDENTITY_KEY),
+        ] {
+            let kind = McpSecretKind::IdentityKey;
+            assert_eq!(
+                reseal_field(&k, kind, value, ASSET_A, &none(), true),
+                (None, FieldOutcome::Refused(why)),
+                "{value}"
+            );
+        }
+        let cfg = serde_json::json!({"identity_signing_key": labelled});
+        let (new, outcomes) = reseal_config(&k, ASSET_A, &cfg, &none(), false);
+        assert!(new.is_none());
+        let report = MigrationReport {
+            fields_refused: outcomes.len(),
+            ..Default::default()
+        };
+        assert!(check_report(&report).is_err());
     }
 
     /// SECURITY: a former ciphertext copied from another MCP asset, moved to
@@ -744,7 +803,14 @@ mod tests {
         );
         assert_eq!(
             NOT_A_SEED,
-            "not a 32-byte Ed25519 seed in standard base64: enter this secret again"
+            "not the 64-byte seed of an identity key (one made by an earlier build signs with \
+             Ed25519 alone and is no longer used): save the asset again to make a new pair, then \
+             give its public key to the server"
+        );
+        assert_eq!(
+            CLEAR_IDENTITY_KEY,
+            "an identity key in clear, which Vauban never writes: save the asset again to make a \
+             new pair, then give its public key to the server"
         );
         assert_eq!(
             ACCEPT_SHARED_NOT_MCP,
@@ -791,11 +857,13 @@ mod tests {
             outcomes,
             outs(&[
                 ("password", FieldOutcome::Refused(SHARED_NEEDS_CONSENT)),
-                ("identity_signing_key", FieldOutcome::SealedPlaintext),
+                (
+                    "identity_signing_key",
+                    FieldOutcome::Refused(CLEAR_IDENTITY_KEY)
+                ),
             ])
         );
-        let new = new.unwrap();
-        assert_eq!(new["password"], cfg["password"], "left as it was");
+        assert!(new.is_none(), "both left as they were");
         // Consent does not launder a ciphertext found elsewhere.
         let copied: HashSet<String> = [legacy.clone()].into();
         assert_eq!(
@@ -927,8 +995,8 @@ mod tests {
         let k = keys();
         let (new, outcome) = reseal_field(
             &k,
-            McpSecretKind::IdentityKey,
-            SEED_A,
+            McpSecretKind::Bearer,
+            "typed-by-an-admin",
             ASSET_A,
             &none(),
             true,
@@ -936,11 +1004,11 @@ mod tests {
         assert_eq!(outcome, FieldOutcome::SealedPlaintext);
         let new = new.unwrap();
         assert_eq!(
-            proxy_reads(&k, &new, McpSecretKind::IdentityKey, ASSET_A),
-            Ok(SEED_A.to_string())
+            proxy_reads(&k, &new, McpSecretKind::Bearer, ASSET_A),
+            Ok("typed-by-an-admin".to_string())
         );
         assert_eq!(
-            proxy_reads(&k, &new, McpSecretKind::Bearer, ASSET_A),
+            proxy_reads(&k, &new, McpSecretKind::IdentityKey, ASSET_A),
             Err(LabelError::WrongKind)
         );
     }
@@ -1074,13 +1142,13 @@ mod tests {
 
     /// SECURITY (audit): an identity key re-sealed under the operator's
     /// consent was not checked: any shared secret (an SSH password) became
-    /// the asset's signing key. Only a 32-byte Ed25519 seed in standard
+    /// the asset's signing key. Only a 64-byte composite seed in standard
     /// base64, as the proxy reads it, is labelled; the bearer takes any text.
     #[test]
     fn attack_an_identity_key_that_is_no_seed_is_not_resealed_even_with_consent() {
         use base64::Engine as _;
         let k = keys();
-        let short = base64::engine::general_purpose::STANDARD.encode([5u8; 31]);
+        let short = base64::engine::general_purpose::STANDARD.encode([5u8; 63]);
         for pt in [
             b"root-password".as_slice(),
             short.as_bytes(),
@@ -1103,7 +1171,7 @@ mod tests {
             if let Ok(text) = std::str::from_utf8(pt) {
                 assert_eq!(
                     reseal_field(&k, McpSecretKind::IdentityKey, text, ASSET_A, &none(), true),
-                    (None, FieldOutcome::Refused(NOT_A_SEED)),
+                    (None, FieldOutcome::Refused(CLEAR_IDENTITY_KEY)),
                     "{text}"
                 );
             }

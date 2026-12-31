@@ -546,7 +546,8 @@ pub async fn create_asset_web(
     // credentials are sealed: they are sealed for this asset.
     let new_uuid = ::uuid::Uuid::new_v4();
     // MCP identity forwarding turned on, or a pair made: audited before
-    // the asset is written, with the public key (never the seed).
+    // the asset is written, with the fingerprint of the public key
+    // (never the seed).
     let forwarding = crate::services::mcp_identity_key::forwarding_audit_details(
         &new_uuid.to_string(),
         None,
@@ -1765,6 +1766,9 @@ pub async fn asset_edit(
         mcp_identity_public_key: crate::services::mcp_identity_key::identity_public_key(
             &asset_connection_config,
         ),
+        mcp_identity_fingerprint: crate::services::mcp_identity_key::identity_key_fingerprint(
+            &asset_connection_config,
+        ),
         mcp_tools,
         mcp_instructions,
         mcp_approve_all_digest: crate::services::mcp_discover::approve_all_digest(
@@ -2329,7 +2333,8 @@ pub async fn update_asset_web(
     let minted = state.vault_client.is_some()
         && crate::services::mcp_identity_key::ensure_identity_key(&mut connection_config);
     // MCP identity forwarding turned on or off, or a pair made: audited
-    // before the write, with the public key (never the seed).
+    // before the write, with the fingerprint of the public key (never the
+    // seed).
     let forwarding = crate::services::mcp_identity_key::forwarding_audit_details(
         &asset_uuid.to_string(),
         Some(&existing.connection_config),

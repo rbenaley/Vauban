@@ -23,7 +23,7 @@ Factual repayment for architecture scorecard §9.2 / §10.15 (no 1.3 bump).
 `proxy_db` (the SQL proxy), with `Decrypt{credentials}` only. No
 change of wire format, domain or key.
 
-**Amended:** 30 December 2026 (crates 0.9.68) — §4.8: MCP secrets are
+**Amended:** 30 December 2026 (crates 1.0.0-rc.1) — §4.8: MCP secrets are
 `credentials` ciphertext like SSH, RDP and SQL ones, and the MCP proxy
 checks whose they are; `web` encrypts `credentials` but does not decrypt
 them. No change of wire format, domain or key.

@@ -1009,8 +1009,9 @@ pub(crate) async fn deliver_open_with_vault(
         .unwrap()
 }
 
-/// The identity signing seed of the test assets (32 bytes, base64).
-pub(crate) const TEST_IDENTITY_SEED: &str = "CQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQk=";
+/// The identity signing seed of the test assets (64 bytes, base64).
+pub(crate) const TEST_IDENTITY_SEED: &str =
+    "CQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQ==";
 
 /// The public key of [`TEST_IDENTITY_SEED`], as the asset page shows it.
 pub(crate) fn test_identity_public_key() -> String {
@@ -1148,6 +1149,7 @@ async fn e2e_agent_cannot_forge_forwarded_identity() {
             "x-vauban-user-id",
             "x-vauban-user-name",
             "x-vauban-session-id",
+            crate::identity_jwt::IDENTITY_HEADER,
         ] {
             headers.insert(name, "forged".parse().unwrap());
         }
@@ -1169,6 +1171,9 @@ async fn e2e_agent_cannot_forge_forwarded_identity() {
             [None, None, None]
         };
         assert_eq!(forwarded(&rx[0]), expected);
+        // The signed one is Vauban's or absent, never the agent's.
+        let signed = rx[0].headers.get(crate::identity_jwt::IDENTITY_HEADER);
+        assert_ne!(signed.map(String::as_str), Some("forged"));
     }
 }
 

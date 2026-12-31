@@ -15,7 +15,7 @@ const MASTER: [u8; 32] = [7; 32];
 
 /// Really written by the release that sealed MCP secrets for their asset
 /// (commit 8a497129), with [`MASTER`] and for this asset: the bearer
-/// `bearer-a`, and an identity seed.
+/// `bearer-a`, and an identity seed (32 bytes, Ed25519 alone).
 const FORMER_ASSET: &str = "0f6c2a8e-1b2d-4c3e-9f4a-5b6c7d8e9f01";
 const FORMER_BEARER: &str =
     "v1:VkJPVU5EMDEPbCqOGy1MPp9KW2x9jp8Bwx3MgLbK3wWaNv2/xJGovx7LXwZyFi+XfLOIOWaBzOtGDC8o";
@@ -65,7 +65,7 @@ fn config_of(conn: &mut PgConnection, id: i32) -> serde_json::Value {
 }
 
 /// The dry run says what it would do and writes nothing; the real run labels
-/// the secret for its asset, those of the former MCP domains included; a secret whose owner is not sure is left and the
+/// the secret for its asset, a bearer of the former MCP domains included; a secret whose owner is not sure is left and the
 /// command fails, until the operator names the asset.
 #[test]
 fn e2e_the_command_dry_runs_and_writes_only_when_asked() {
@@ -154,9 +154,9 @@ fn e2e_the_command_dry_runs_and_writes_only_when_asked() {
         format!("vauban-mcp-secret:v1:bearer:{uuid}:old-bearer")
     );
 
-    // Secrets of the former MCP domains: their asset's are labelled without
-    // asking; the bearer copied into another asset stays, and the command
-    // says so.
+    // Secrets of the former MCP domains: their asset's bearer is labelled
+    // without asking. The bearer copied into another asset stays, and so does
+    // the Ed25519-only seed (ADR 015): the command says so for each.
     let a: uuid::Uuid = FORMER_ASSET.parse().unwrap();
     let config = serde_json::json!({
         "password": FORMER_BEARER,
@@ -171,16 +171,16 @@ fn e2e_the_command_dry_runs_and_writes_only_when_asked() {
         "{}",
         said(&out)
     );
+    assert!(
+        said(&out).contains("no longer used): save the asset again to make a new pair"),
+        "{}",
+        said(&out)
+    );
     let now = config_of(&mut conn, former);
     assert_eq!(
         opened(&now["password"]),
         format!("vauban-mcp-secret:v1:bearer:{a}:bearer-a")
     );
-    assert_eq!(
-        opened(&now["identity_signing_key"]),
-        format!(
-            "vauban-mcp-secret:v1:identity_key:{a}:BQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQU="
-        )
-    );
+    assert_eq!(now["identity_signing_key"], FORMER_SEED, "left as it was");
     assert_eq!(config_of(&mut conn, thief)["password"], FORMER_BEARER);
 }

@@ -56,7 +56,7 @@ vauban-web/src/templates/sessions/mcp_hitl_list.rs 100.00
 vauban-web/src/templates/assets/mcp_tool_option.rs 100.00
 vauban-web/src/ipc/mcp_pipe_writer.rs 100.00
 shared/src/byte_queue.rs 100.00
-shared/src/ed25519_seed.rs 100.00
+shared/src/composite_sig.rs 95.00
 shared/src/ip_bucket.rs 100.00
 shared/src/mcp_args_view.rs 100.00
 shared/src/mcp_hitl_outcome.rs 100.00

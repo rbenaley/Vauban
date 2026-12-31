@@ -507,6 +507,7 @@ async fn e2e_a_discovery_of_a_forwarding_asset_names_its_administrator() {
         let mut cfg = asset.connection_config.clone();
         cfg["forward_identity_headers"] = json!(forwards);
         cfg["identity_signing_key"] = json!(sealed);
+        cfg["identity_public_key"] = json!(crate::common::identity_public_key());
         diesel::update(assets::table.filter(assets::id.eq(asset.id)))
             .set(assets::connection_config.eq(&cfg))
             .execute(&mut conn)

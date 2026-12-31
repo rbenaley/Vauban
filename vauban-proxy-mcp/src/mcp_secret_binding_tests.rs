@@ -901,24 +901,25 @@ async fn battle_forged_and_genuine_opens_on_one_vault_pipe_each_get_their_own_ve
 /// An identity key the vault opens to something that is no signing seed
 /// refuses the open; no session is kept.
 #[tokio::test]
-async fn an_identity_key_that_opens_to_no_seed_refuses_the_open() {
+async fn attack_a_former_ed25519_seed_or_no_seed_opens_no_visit() {
     let up = FakeUpstream::start(Mode::default()).await;
     let (state, _rx) = audited_state("bad-seed");
     let (vault, asked) = real_vault();
-    let msg = open_with(
-        &state,
-        &up,
-        "s-bad-seed",
-        Vec::new(),
-        Some(sealed(SecretKind::IdentityKey, OPEN_ASSET, "not a seed")),
-    );
-    let (reply, unclaimed) = deliver(&state, &up, msg, vault).await;
-    assert!(
-        refusal(&reply).starts_with("Identity cannot be signed: "),
-        "{reply:?}"
-    );
-    assert_eq!(asked.count(), 1);
-    assert!(unclaimed, "the upstream connection is never used");
+    // 32 bytes: the Ed25519 seed of a build before ADR 015, sealed and
+    // labelled for this very asset. Nothing is signed with Ed25519 alone.
+    let former = "CQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQk=";
+    for (sid, seed) in [("s-bad-seed", "not a seed"), ("s-former", former)] {
+        let key = Some(sealed(SecretKind::IdentityKey, OPEN_ASSET, seed));
+        let msg = open_with(&state, &up, sid, Vec::new(), key);
+        let (reply, unclaimed) = deliver(&state, &up, msg, Arc::clone(&vault)).await;
+        assert!(
+            refusal(&reply).starts_with("Identity cannot be signed: the signing key is not "),
+            "{reply:?}"
+        );
+        assert!(unclaimed, "the upstream connection is never used");
+    }
+    assert_eq!(asked.count(), 2);
+    assert!(up.received().is_empty());
     assert!(state.lock_inner().sessions.is_empty());
 }
 

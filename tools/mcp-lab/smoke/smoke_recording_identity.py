@@ -6,22 +6,22 @@ granted on the asset, Forward identity on (section T fails, never skips,
 otherwise), and:
   VAUBAN_SEED_USER  the user name of the key's owner (run_smoke.sh finds it)
 Optional:
-  SMOKE_SLOW=1      also the T.3 replay after 61 s (otherwise the verifier
-                    is asked one second past exp)
+  SMOKE_SLOW=1      also the T.3 replay after 66 s (otherwise the verifier
+                    is asked past exp and the 5 s of clock skew it allows)
 
-The T.3 refusals and the changed signature only run the script's own
-verifier on inputs it chose: they are printed as self-checks and counted
+The verifier is ../vauban_identity.py. The T.3 refusals and the changed
+signature only run it on inputs this script chose: they are printed as self-checks and counted
 apart from the checks of what Vauban did.
 """
 from __future__ import annotations
 
-import base64
-import json
 import os
 import sys
 import time
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+sys.path.insert(0, os.path.dirname(HERE))
 from smoke_common import (  # noqa: E402
     ASSET,
     Visit,
@@ -35,42 +35,27 @@ from smoke_common import (  # noqa: E402
     OPS,
 )
 from vauban_client import psql  # noqa: E402
+from vauban_identity import (  # noqa: E402
+    CLOCK_SKEW_SECS,
+    KEY_BYTES,
+    MAX_LIFE_SECS as IDENTITY_LIFE_SECS,
+    IdentityRefused,
+    verify_identity,
+)
 
 SEED_USER = os.environ.get("VAUBAN_SEED_USER", "")
 
 
 # ---- T: the server can verify who calls ----
 
-def b64url(data: str) -> bytes:
-    return base64.urlsafe_b64decode(data + "=" * (-len(data) % 4))
-
-
-def verify_identity(token: str, public_key: str, asset: str | None = None,
-                    now: float | None = None) -> dict | None:
-    """What an upstream server must do before it trusts who calls: the
-    recipe of the architecture doc, "Signed identity". Returns the claims,
-    or None when the header must be refused (bad algorithm or signature,
-    wrong issuer or audience, expired). `asset`/`now` None skip those two
-    checks (signature-only, used on a tampered header)."""
-    from cryptography.exceptions import InvalidSignature
-    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
-
+def accepted(token: str, public_key: str, asset: str = ASSET,
+             now: float | None = None) -> dict | None:
+    """The claims, or None when ../vauban_identity.py (the verifier a server
+    copies, ADR 015) refuses the header."""
     try:
-        head, payload, sig = token.split(".")
-        header = json.loads(b64url(head))
-        if header.get("alg") != "EdDSA":
-            return None
-        Ed25519PublicKey.from_public_bytes(b64url(public_key)).verify(
-            b64url(sig), f"{head}.{payload}".encode()
-        )
-        claims = json.loads(b64url(payload))
-    except (ValueError, InvalidSignature):
+        return verify_identity(token, public_key, asset=asset, now=now)
+    except IdentityRefused:
         return None
-    if asset is not None and (claims.get("iss") != "vauban" or claims.get("aud") != asset):
-        return None
-    if now is not None and not (isinstance(claims.get("exp"), int) and now < claims["exp"]):
-        return None
-    return claims
 
 
 def section_t(slow: bool) -> None:
@@ -88,6 +73,10 @@ def section_t(slow: bool) -> None:
           "none: save the asset with vauban-vault running (runbook T.1)")
     if forward != "true" or not public_key:
         return
+    # base64url without padding: a former Ed25519-only key has 43 characters.
+    check(len(public_key) == (KEY_BYTES * 4 + 2) // 3,
+          "T.1: the public key is a composite one (ML-DSA-65 and Ed25519)",
+          f"{len(public_key)} characters: save the asset again (runbook T.1)")
     check(bool(SEED_USER), "T.2: VAUBAN_SEED_USER names the key's owner",
           "unset: run ../run_smoke.sh, or export it")
     user_uuid = psql(
@@ -100,9 +89,9 @@ def section_t(slow: bool) -> None:
     tokens = [s.get("identity") for s in seen()
               if (s.get("body") or {}).get("method") == "tools/call" and s.get("identity")]
     check(len(tokens) == 2, "T.2: each call carries X-Vauban-Identity", f"{len(tokens)} headers")
-    claims = [verify_identity(t, public_key, ASSET, time.time()) for t in tokens[-2:]]
+    claims = [accepted(t, public_key) for t in tokens[-2:]]
     check(len(claims) == 2 and all(claims),
-          "T.2: the verifier accepts the header (signature, iss, aud, exp)")
+          "T.2: the verifier accepts the header (both signatures, iss, aud, exp)")
     if len(claims) == 2 and all(claims):
         c = claims[0]
         check(c.get("aud") == ASSET, "T.2: aud is the asset UUID", str(c.get("aud")))
@@ -118,19 +107,23 @@ def section_t(slow: bool) -> None:
         # inputs the script chose (another audience, a clock past exp, a
         # signature it altered). They show the recipe refuses them; they
         # prove nothing about Vauban, so they are counted apart.
-        self_check(verify_identity(tokens[-1], public_key, "another-asset", time.time()) is None,
+        self_check(accepted(tokens[-1], public_key, "another-asset") is None,
                    "T.3: the verifier refuses the header for another asset")
         # The verifier's clock check, without waiting: the same header one
-        # second past its exp is refused.
-        self_check(verify_identity(tokens[-2], public_key, ASSET, c["exp"] + 1) is None,
+        # second past its exp and the clock skew allowed is refused.
+        self_check(accepted(tokens[-2], public_key, now=c["exp"] + CLOCK_SKEW_SECS + 1) is None,
                    "T.3: the verifier refuses the header past its exp")
         if slow:
-            print("     T.3: waiting 61 s, then replaying the captured header")
-            time.sleep(61)  # the replay itself is the test: the clock must pass exp
-            self_check(verify_identity(tokens[-2], public_key, ASSET, time.time()) is None,
-                       "T.3: a header replayed after 61 s is refused as expired")
-    tampered = tokens[-1][:-2] + ("AA" if not tokens[-1].endswith("AA") else "BB") if tokens else ""
-    self_check(bool(tampered) and verify_identity(tampered, public_key) is None,
+            print("     T.3: waiting 66 s, then replaying the captured header")
+            # The replay itself is the test: the clock must pass exp.
+            time.sleep(IDENTITY_LIFE_SECS + CLOCK_SKEW_SECS + 1)
+            self_check(accepted(tokens[-2], public_key) is None,
+                       "T.3: a header replayed after 66 s is refused as expired")
+    # A character inside the ML-DSA half, whatever it was.
+    at = -200
+    tampered = (tokens[-1][:at] + ("A" if tokens[-1][at] != "A" else "B")
+                + tokens[-1][at + 1:]) if tokens else ""
+    self_check(bool(tampered) and accepted(tampered, public_key) is None,
                "T.2: a changed signature does not verify")
     v.close()
 

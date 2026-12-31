@@ -903,12 +903,12 @@ fn signed_identity_is_frozen() {
         "a-1",
     )
     .unwrap();
-    let token = signer.token(1_000);
+    let token = signer.token(1_000).unwrap();
     let parts: Vec<&str> = token.split('.').collect();
     assert_eq!(parts.len(), 3);
     assert_eq!(
         URL_SAFE_NO_PAD.decode(parts[0]).unwrap(),
-        br#"{"alg":"EdDSA","typ":"JWT"}"#
+        br#"{"alg":"VAUBAN-ML-DSA-65-Ed25519","typ":"JWT"}"#
     );
     let claims: serde_json::Value =
         serde_json::from_slice(&URL_SAFE_NO_PAD.decode(parts[1]).unwrap()).unwrap();
@@ -926,7 +926,7 @@ fn signed_identity_is_frozen() {
     assert_eq!(claims["iss"], "vauban");
     assert_eq!(claims["aud"], "a-1");
     assert_eq!(claims["exp"], 1_060);
-    assert_eq!(URL_SAFE_NO_PAD.decode(parts[2]).unwrap().len(), 64);
+    assert_eq!(URL_SAFE_NO_PAD.decode(parts[2]).unwrap().len(), 3373);
     assert_eq!(
         crate::identity_refusal(crate::IDENTITY_NOT_SIGNED, &"no signing key"),
         "Identity cannot be signed: no signing key"

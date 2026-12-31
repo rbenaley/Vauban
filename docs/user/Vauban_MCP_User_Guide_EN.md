@@ -1,7 +1,7 @@
 # User guide — MCP in Vauban
 
 > For administrators and operators who use the UI.  
-> Date: 2026-12-20 (crates 0.9.66)
+> Date: 2026-12-31 (crates 1.0.0-rc.1)
 
 ---
 
@@ -98,9 +98,17 @@ The upstream secret (and the identity signing key, below) is encrypted together 
 | `X-Vauban-User-Name` | That user's Vauban username, percent-encoded as UTF-8 (RFC 3986): plain ASCII names are sent as they are, `josé` is sent `jos%C3%A9`. Decode it on the server. |
 | `X-Vauban-Session-Id` | UUID of the visit, the one shown in `/sessions/mcp`. Never the `vbw_…` ticket. |
 
-The tool name is in the request body, so the server can log which agent called which tool. Vauban never relays a header sent by the agent, so an agent cannot name itself. Tool discovery by an administrator does not send them.
+The tool name is in the request body, so the server can log which agent called which tool. Vauban never relays a header sent by the agent, so an agent cannot name itself. A tool discovery sends them too: they name the administrator who asked for it.
 
-Each request also carries **`X-Vauban-Identity`**, a signed token (JWT, Ed25519, valid 60 seconds) with the same user, name and visit, and the asset UUID as audience. Each asset has its own key, made when the asset is saved with Forward identity on and the vault running (the private key is always stored encrypted; without a vault no key is made and visits to that asset are refused until it is saved again with the vault up): the edit page then shows its **Identity public key**. Give that key to the server owner; the server verifies the token before trusting who calls (the recipe is in the architecture document, "Signed identity"). **Never base an authorization decision on the three plain headers**: use the signed token. An asset that forwarded identity before this version gets its key at its next visit (if the vault is running); its new public key then shows on the edit page.
+Each request also carries **`X-Vauban-Identity`**, a signed token (JWT, valid 60 seconds) with the same user, name and visit, and the asset UUID as audience. Each asset has its own key, made when the asset is saved with Forward identity on and the vault running (the private key is always stored encrypted; without a vault no key is made and visits to that asset are refused until it is saved again with the vault up): the edit page then shows its **Identity public key** and its fingerprint. Give that key to the server owner; the server verifies the token before trusting who calls. **Never base an authorization decision on the three plain headers**: use the signed token. An asset that forwarded identity before this version gets its key at its next visit (if the vault is running); its new public key then shows on the edit page.
+
+What the server owner needs to know:
+
+- The token is signed with two algorithms at once, ML-DSA-65 and Ed25519 (RFC 10073), so that a future quantum computer able to break Ed25519 does not let anyone speak for your users. **Both signatures must be checked.**
+- Usual JWT libraries refuse the token, because its `alg` (`VAUBAN-ML-DSA-65-Ed25519`) is not a registered name. Copy `tools/mcp-lab/vauban_identity.py` (Python, `cryptography` 47 or later), or follow the recipe in the architecture document, "Signed identity".
+- The header is about 5 kB. If the server, or a reverse proxy in front of it, answers 431 or 400 once Forward identity is on, raise its limit on request headers (16 kB is comfortable).
+- A key made by an earlier build used Ed25519 alone. It is replaced at the next save or visit of the asset, and visits are refused until then if the vault is not running. The server refuses every call until it is given the new public key: plan the two together. The audit log line (`mcp_identity_key_sealed` or `mcp_forward_identity`) has `former_key_replaced` and the fingerprint of the new key.
+- Before you give a key to a server, compare the fingerprint of the edit page with the audit log line that made it (`key_minted` true, or `mcp_identity_key_sealed`). If no line has it, the key was not made by Vauban: do not use it.
 
 On a packaged FreeBSD install, MCP is **off by default**. Set `[mcp].enabled = true` and restart, or the proxy does not start.
 

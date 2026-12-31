@@ -386,12 +386,18 @@ pub fn keeps_a_stored_secret(stored: &Value, next: &Value) -> bool {
 /// its UUID. Fails, and then nothing may be written, when there is a new
 /// secret and no vault to encrypt it, or when a new value pretends to
 /// be encrypted already. A document without a new secret needs no vault.
+///
+/// An identity seed the row holds in clear is removed, not sealed
+/// (`mcp_identity_key::forget_a_stored_clear_seed`).
 pub async fn seal(
     vault: Option<&VaultCryptoClient>,
     config: &mut Value,
     stored: &Value,
     (asset_type, asset_uuid): (AssetType, &uuid::Uuid),
 ) -> AppResult<()> {
+    if asset_type == AssetType::Mcp {
+        crate::services::mcp_identity_key::forget_a_stored_clear_seed(config, stored);
+    }
     let mut has_new = false;
     for field in CREDENTIAL_FIELDS {
         let Some(value) = secret(config, field) else {
@@ -1340,7 +1346,10 @@ pub(crate) async fn encrypt_connection_config(
                     .and_then(|kind| shared::mcp_secret::label(kind, &asset_id, val));
                 let text = labelled.as_ref().map_or(val.as_str(), |t| t.as_str());
                 let encrypted = vault.encrypt("credentials", text).await?;
-                obj.insert(field.to_string(), serde_json::Value::String(encrypted));
+                let clear = obj.insert(field.to_string(), serde_json::Value::String(encrypted));
+                if let Some(serde_json::Value::String(mut clear)) = clear {
+                    zeroize::Zeroize::zeroize(&mut clear);
+                }
             }
         }
     }

@@ -80,7 +80,7 @@ MCP_FILES=(
   vauban-web/src/templates/sessions/mcp_hitl_list.rs
   vauban-web/src/templates/assets/mcp_tool_option.rs
   shared/src/byte_queue.rs
-  shared/src/ed25519_seed.rs
+  shared/src/composite_sig.rs
   shared/src/ip_bucket.rs
   shared/src/mcp_args_view.rs
   shared/src/mcp_hitl_outcome.rs
@@ -137,7 +137,7 @@ export DATABASE_URL="${DATABASE_URL:-postgresql://vauban_test:vauban_test@localh
 if [[ "${MCP_COV_SKIP_RUN:-0}" != "1" ]]; then
   cargo llvm-cov clean --workspace
   # Single-threaded like `just test`: the DB-backed suites share one schema.
-  cargo llvm-cov --no-report -p shared --features json-redact,json-schema,mcp-mandate,session-token,access-guard -- --test-threads=1
+  cargo llvm-cov --no-report -p shared --features json-redact,json-schema,mcp-mandate,session-token,composite-sig,access-guard -- --test-threads=1
   cargo llvm-cov --no-report -p vauban-access -- --test-threads=1
   cargo llvm-cov --no-report -p vauban-supervisor -- --test-threads=1 mcp
   cargo llvm-cov --no-report -p vauban-mcp -- --test-threads=1

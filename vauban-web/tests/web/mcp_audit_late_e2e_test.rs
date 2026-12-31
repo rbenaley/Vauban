@@ -204,15 +204,20 @@ async fn attack_a_caller_that_leaves_during_the_seal_leaves_no_false_line() {
     answer.send(()).unwrap();
     let mut kept = Value::Null;
     for _ in 0..500 {
-        kept = config_of(app, &asset).await["identity_public_key"].clone();
-        if kept.is_string() {
+        kept = config_of(app, &asset).await;
+        if kept["identity_public_key"].is_string() {
             break;
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     let said: Value = serde_json::from_str(&log.lock().unwrap()[0].1).unwrap();
-    assert!(kept.is_string(), "announced, and not made: {said}");
-    assert_eq!(kept, said["identity_public_key"], "{said}");
+    let kept = vauban_web::services::mcp_identity_key::identity_key_fingerprint(&kept);
+    assert!(kept.is_some(), "announced, and not made: {said}");
+    assert_eq!(
+        said["identity_public_key_sha256"],
+        serde_json::json!(kept),
+        "{said}"
+    );
     test_db::cleanup(&mut conn).await;
 }
 

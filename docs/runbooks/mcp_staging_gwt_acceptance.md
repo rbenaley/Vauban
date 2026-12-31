@@ -1,10 +1,10 @@
 # Runbook -- MCP staging acceptance
 
-> Manual validation of the MCP leaf (crates **0.9.66**). Hop 1 is
+> Manual validation of the MCP leaf (crates **1.0.0-rc.1**). Hop 1 is
 > `POST /api/v1/mcp/sessions` with a `vbn_` key. Hop 2 is `POST /mcp` on
 > that same HTTPS origin with the returned `vbw_` bearer. The proxy has
 > no listener, no `/health` and no `/session` control plane. Since
-> 0.9.66 it also covers identity forwarding and signed identity (D.6,
+> 1.0.0-rc.1 it also covers identity forwarding and signed identity (D.6,
 > T), the upstream secret (Z), **Approve all** and **Disapprove** (D),
 > argument checks (O, Q), tool cards and drift quarantine (P, R, S), the
 > protocol version offered to newer clients (V2), and the per-visit
@@ -14,7 +14,7 @@
 > (section D covers leaf shutdown).
 >
 > Audience: release / staging operators.
-> Severity: **BLOCKING** for **0.9.66**.
+> Severity: **BLOCKING** for **1.0.0-rc.1**.
 
 Related:
 
@@ -193,7 +193,10 @@ Setup: an upstream that offers `list_tasks` and a tool named
    and `tool_count`.
 3. Switch **Forward identity** on and save. Pass: the WORM log holds an
    `AssetUpdated` event with `"action": "mcp_forward_identity"`,
-   `"forward_identity": true` and the public key, and no seed.
+   `"forward_identity": true`, `key_minted` true the first time, with the
+   fingerprint the edit page shows in `identity_public_key_sha256`, and no
+   seed. Switch it off and on again: `key_minted` is false and the
+   fingerprint is `null` (the log names only a key Vauban has just made).
 
 ## G3 -- every MCP decision is audited first
 
@@ -290,28 +293,33 @@ Setup: an upstream tool that sleeps 5 s (`slow_echo`).
 ## T -- the server can verify who calls
 
 1. On an MCP asset, set Forward identity to On and save. Pass: the edit
-   page shows "Identity public key (Ed25519, base64url)"; saving again
-   keeps the same key.
+   page shows "Identity public key (ML-DSA-65 and Ed25519, base64url)"
+   and a `SHA256:` fingerprint; "Copy public key" copies 2,646 characters;
+   on a phone-wide window (375 px) nothing overflows; saving again keeps
+   the same key. The audit log line `mcp_forward_identity` of the save that
+   made the key has the same fingerprint in `identity_public_key_sha256`,
+   and not the key.
 2. Open a visit and make one call. On the server, log the
    `X-Vauban-Identity` header and verify it with the public key
-   (the PyJWT recipe in [the architecture doc](../technical/Vauban_MCP_Architecture_EN(1.1).md),
-   "Signed identity").
-   Pass: the signature verifies, `aud` is the asset UUID, `sub` and
+   (`tools/mcp-lab/vauban_identity.py`, the recipe of [the architecture doc](../technical/Vauban_MCP_Architecture_EN(1.1).md),
+   "Signed identity"; [ADR 015](../adr/015-mcp-identity-composite-signature.md)).
+   Pass: both signatures verify, `aud` is the asset UUID, `sub` and
    `name` are the caller, `exp - iat` is 60, and two calls carry two
    different `jti`.
-3. Replay a captured header after 61 seconds to the verifier of step 2
+3. Replay a captured header after 66 seconds (60, and the 5 s of clock
+   skew the verifier allows) to the verifier of step 2
    (signature, `iss` = `vauban`, `aud` = the asset UUID, `exp` against
    the clock). Pass: the verifier refuses it as expired; the same header
    for another asset UUID is refused too.
 
 Scripted: `tools/mcp-lab/smoke/smoke_recording_identity.py` runs steps 2
-and 3 with that verifier (the 61 s replay with `SMOKE_SLOW=1`; otherwise
-the verifier is asked one second past `exp`); it checks `name` against
+and 3 with that verifier (the 66 s replay with `SMOKE_SLOW=1`; otherwise
+the verifier is asked past `exp` and that skew); it checks `name` against
 `VAUBAN_SEED_USER` and `sub` against that user's UUID. Step 3 and the
 changed signature only exercise the script's own verifier on inputs it
 chose: they print as self-checks, counted apart from Vauban checks. Section T fails,
 never skips, when Forward identity is off or the asset has no public key:
-do step 1 first. Steps 1, 4 and 5 stay manual.
+do step 1 first. Steps 1 and 4 to 8 stay manual.
 4. In the lab database (backup first), remove the asset's
    `identity_signing_key` and `identity_public_key`, as for an asset
    saved before signing keys existed, then open a visit. Pass: the
@@ -321,7 +329,8 @@ do step 1 first. Steps 1, 4 and 5 stay manual.
    sealed") and the edit page shows the new public key (give it to the
    server). The key is audited first, then written: the audit log has
    an `AssetUpdated` line with `"action":"mcp_identity_key_sealed"`, the
-   `asset_id` and the new public key; an audit that does not confirm it
+   `asset_id`, the fingerprint of the new public key and
+   `"former_key_replaced":false`; an audit that does not confirm it
    refuses the visit and nothing is stored. A key saved by the previous version is
    not missing: it has no label or is sealed in the former domains, and
    the open is refused (`mcp_secret_refused`, section X) until
@@ -329,6 +338,25 @@ do step 1 first. Steps 1, 4 and 5 stay manual.
 5. Repeat step 4 with vauban-vault stopped. Pass: the open is refused
    (no key can be sealed); nothing reaches the server and the row is
    unchanged. Restart vauban-vault.
+6. Former pair. In the lab database (backup first), set
+   `identity_public_key` to a 43-character Ed25519 key, for instance
+   `11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo`, and leave the sealed key
+   as it is. The edit page says that there is no identity key yet. Open a
+   visit. Pass: it opens; the row holds another ciphertext and a composite
+   public key; the audit log line `mcp_identity_key_sealed` has
+   `"former_key_replaced":true`; the verifier refuses the new header with
+   the former public key and accepts it with the new one.
+7. Header limit. Put a reverse proxy that accepts 4 kB of request headers
+   in front of the MCP server (nginx: `client_header_buffer_size 1k;
+   large_client_header_buffers 4 4k;`), pinned on the asset, and call a
+   tool. Pass: the call fails with a clear upstream error, the visit stays
+   usable, and nothing is reported as run. Then allow 8 kB
+   (`large_client_header_buffers 4 8k;`), with an upstream secret set on
+   the asset. Pass: the call succeeds and step 2 verifies.
+8. On the FreeBSD target, send 200 calls in a row on one visit, first with
+   Forward identity off, then on. Pass: no error, and the median time of a
+   call grows by less than 5 ms. Write the two medians in the acceptance
+   record.
 
 ## Lab triggers
 

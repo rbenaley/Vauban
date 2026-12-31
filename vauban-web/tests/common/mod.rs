@@ -27,6 +27,14 @@ use vauban_web::{
     services::rate_limit::RateLimiter,
 };
 
+/// A public key as the asset page shows it (ADR 015), for a row that holds
+/// a sealed identity key: without one web takes the pair for a former one.
+pub fn identity_public_key() -> String {
+    use base64::Engine as _;
+    let pair = shared::composite_sig::CompositeSigningKey::from_seed(&[9; 64]);
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(pair.public_key().to_bytes())
+}
+
 /// Mapping compiled by [`TestApp::spawn_ldap_aggregation`].
 pub const TEST_AGGREGATION_MAPPING: &[u8] = b"\
 resolve user-attr memberOf\n\

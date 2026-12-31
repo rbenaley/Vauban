@@ -33,7 +33,8 @@ pub const LABEL_VERSION: &str = "v1";
 pub enum McpSecretKind {
     /// Sent to the MCP server as `Authorization: Bearer`.
     Bearer,
-    /// The Ed25519 seed that signs the identity of a visit.
+    /// The composite seed (ML-DSA-65 and Ed25519) that signs the identity of
+    /// a visit.
     IdentityKey,
 }
 

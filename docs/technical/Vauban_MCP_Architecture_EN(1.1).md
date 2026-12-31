@@ -6,7 +6,7 @@
 
 > Supersedes
 > [Vauban_MCP_Architecture_EN(1.0).md](Vauban_MCP_Architecture_EN(1.0).md).
-> It describes the MCP asset type for crates **0.9.68**. It covers the
+> It describes the MCP asset type for crates **1.0.0-rc.1**. It covers the
 > MCP security model (hop 3 always HTTPS with an SPKI pin, approved
 > tool cards and live drift, two-phase `tools/call` recording, MCP
 > secrets labelled for their asset), the MCP test pyramid (§13) and the
@@ -16,8 +16,9 @@
 
 - **Identity.** An asset can tell its upstream who is behind each visit
   (`X-Vauban-User-Id`, `X-Vauban-User-Name`, `X-Vauban-Session-Id`), and
-  sign it in `X-Vauban-Identity` (EdDSA, 60 s) with an Ed25519 key pair
-  per asset. See §3.5.
+  sign it in `X-Vauban-Identity` (60 s) with a key pair per asset:
+  ML-DSA-65 and Ed25519 together (RFC 10073, ADR 015). See "Signed
+  identity" in §12.4.
 - **Upstream secret.** An MCP asset can hold the secret its upstream
   wants in `Authorization: Bearer`, usable for that asset only.
 - **Catalogue.** **Approve all** and **Disapprove**; a disapproved tool
@@ -114,6 +115,7 @@ enforcement point. It:
 - [Vauban_IAM_Architecture_EN(1.2).md](Vauban_IAM_Architecture_EN(1.2).md) -- Casbin, access rules, API keys
 - [Vauban_ACME_TLS_Architecture_EN(1.0).md](Vauban_ACME_TLS_Architecture_EN(1.0).md) -- the single public certificate hop 2 rides on
 - [ADR 009 -- No MCP OAuth for now](../adr/009-mcp-no-oauth-for-now.md)
+- [ADR 015 -- The forwarded identity is signed with a composite key](../adr/015-mcp-identity-composite-signature.md)
 - [User guide](../user/Vauban_MCP_User_Guide_EN.md) -- for administrators and operators
 - Runbooks: [staging acceptance](../runbooks/mcp_staging_gwt_acceptance.md), [API key compromise](../runbooks/mcp_api_key_compromise.md), [hop-2 relay smoke test](../runbooks/mcp_hop2_relay_smoke_test.md)
 
@@ -2938,7 +2940,10 @@ refuses is logged; the catalogue as it is stays the truth.
 Saving an asset that turns identity forwarding on or off, or that makes
 its signing pair, sends a critical `AssetUpdated` line before the insert
 or update: `action` `mcp_forward_identity`, `forward_identity`, `was`,
-`key_minted` and the public key (never the seed). Refused, nothing is
+`key_minted`, `former_key_replaced` and, when a pair is made, the
+fingerprint of its public key (`identity_public_key_sha256`, never the
+seed). A key that was already there is not named: the audit log vouches
+only for keys Vauban has just made. Refused, nothing is
 written and the same sentence is shown. An insert that fails is
 corrected with `mcp_forward_identity_not_applied`, reason `not_created`;
 an update that loses its row or fails, with reason `asset_changed` or
@@ -3126,25 +3131,40 @@ removed entirely by tunnel mode.
   accents or a line break opens and stays on one header line; only a
   blank name, or an id that is not printable ASCII, refuses the open.
 - **Signed identity:** turning `forward_identity_headers` on
-  gives the asset its own Ed25519 pair, made only when the vault can
+  gives the asset a key pair of its own, made only when the vault can
   seal it (no private key ever rests in clear; without a vault no pair
   is made and the open is refused until one is sealed) (`vauban-web/src/services/mcp_identity_key.rs`).
-  The 32-byte seed is a credential field (`identity_signing_key`),
+  The pair is a composite one, ML-DSA-65 and Ed25519 used as one
+  algorithm: `id-MLDSA65-Ed25519-SHA512` of
+  [RFC 10073](https://www.rfc-editor.org/rfc/rfc10073.html)
+  (`shared::composite_sig`), decided in
+  [ADR 015](../adr/015-mcp-identity-composite-signature.md). The 64-byte
+  seed (ML-DSA-65, then Ed25519) is a credential field
+  (`identity_signing_key`),
   stored as vault ciphertext whose label names the asset and the kind
   `identity_key` (§8, "Secrets labelled for their asset"); the public key
-  (`identity_public_key`, base64url, the JWK `x`) is shown on the asset
-  edit page. The pair is kept while forwarding is off, so turning it back
+  (`identity_public_key`, base64url, 1,984 bytes) is shown on the asset
+  edit page with its fingerprint (`SHA256:` and the base64 of its
+  SHA-256). The pair is kept while forwarding is off, so turning it back
   on keeps the key the server trusts; there is no rotation yet (delete
   and recreate the asset). At open, a forwarding asset saved before keys
-  existed (no seed) or without a vault (seed in clear) gets its seed
-  made and sealed then, when the vault is there: written only if the
+  existed (no seed), without a vault (seed in clear), or by an earlier
+  build that signed with Ed25519 alone (known by its public key) gets a
+  pair made and sealed then, when the vault is there: written only if the
   row did not change meanwhile (two first visits seal one key; a visit
-  that loses that race uses the row as it is now). The seal is audited
+  that loses that race uses the row as it is now). Saving the asset on its
+  page does the same. A former pair is replaced whole, never completed:
+  the RFC forbids the reuse of a component key. A seed found in clear is
+  replaced too, never sealed: Vauban writes none, so somebody else did and
+  may hold a copy (`attack_a_seed_written_in_clear_is_rejected_never_sealed`).
+  With forwarding off, saving removes such a pair. The server then has to be given
+  the new public key. The seal is audited
   before it is written (`AssetUpdated`, `"action":"mcp_identity_key_sealed"`
-  with the public key): when the audit refuses the line nothing is
+  with `identity_public_key_sha256`, the fingerprint, and
+  `former_key_replaced`): when the audit refuses the line nothing is
   stored and the visit is refused like any unsealed asset; a seal
   announced but not written is followed by
-  `"action":"mcp_identity_key_sealed_not_applied"` with `not_applied`
+  `"action":"mcp_identity_key_sealed_not_applied"` with `reason`
   `asset_changed` or `database_error`.
   Web refuses a forwarding asset whose seed is
   still not sealed ("save the asset again") before any FD, and sends
@@ -3152,23 +3172,43 @@ removed entirely by tunnel mode.
   proxy holds it for that open only (at most 64 visits, 120 s), has the
   vault open it, checks that its label names the visit's asset and an
   identity key, and refuses the visit if it cannot sign
-  ("Identity cannot be signed: ..."). Every upstream request then
-  carries `X-Vauban-Identity`: a compact JWT, header
-  `{"alg":"EdDSA","typ":"JWT"}`, claims `iss` = `vauban`, `sub` (user
+  ("Identity cannot be signed: ..."), a 32-byte seed included. Every
+  upstream request then carries `X-Vauban-Identity`: a compact JWT, header
+  `{"alg":"VAUBAN-ML-DSA-65-Ed25519","typ":"JWT"}`, claims `iss` = `vauban`, `sub` (user
   UUID), `name` (username, UTF-8), `sid` (visit UUID), `aud` (asset
-  UUID), `iat`, `exp` = `iat` + 60, `jti` (UUID v4, unique per request);
-  signature Ed25519 over `base64url(header).base64url(claims)`.
-  Recipe for the server, before it trusts who calls:
+  UUID), `iat`, `exp` = `iat` + 60, `jti` (UUID v4, unique per request).
+  A request that cannot be signed is not sent. With `M` =
+  `base64url(header).base64url(claims)`, the signature is 3,373 bytes:
+
+  ```text
+  Label      "COMPSIG-MLDSA65-Ed25519-SHA512"
+  M'         "CompositeAlgorithmSignatures2025" || Label || 0x00 || SHA-512(M)
+  signature  ML-DSA-65.Sign(M', ctx = Label) || Ed25519.Sign(M')
+  ```
+
+  `alg` is private to Vauban: JOSE has no name for this combination, so
+  `jwt.decode` and its like refuse the token. Recipe for the server,
+  before it trusts who calls (`tools/mcp-lab/vauban_identity.py` is this
+  recipe in Python, to copy):
   1. split the header value on `.` into three base64url parts; the
-     first must decode to `alg` = `EdDSA`;
-  2. verify the signature of `part1.part2` with the public key from the
-     asset page (PyJWT: `jwt.decode(token, key, algorithms=["EdDSA"],
-     audience="<asset uuid>", issuer="vauban")` with the key loaded by
-     `Ed25519PublicKey.from_public_bytes(base64url_decode(x))`);
-  3. refuse unless `aud` is its asset UUID, `iss` is `vauban` and
-     `exp` is in the future (allow a few seconds of clock skew);
-  4. optionally refuse a `jti` already seen in the last minute.
+     first must decode to `alg` = `VAUBAN-ML-DSA-65-Ed25519`;
+  2. compute `M'` from `part1.part2`; verify the first 3,309 bytes of the
+     signature with ML-DSA-65, the first 1,952 bytes of the public key and
+     the context `Label`; verify the last 64 bytes with Ed25519 and the
+     last 32 bytes of the public key. **Both** must verify: a server that
+     checks one of them is not protected;
+  3. refuse unless `aud` is its asset UUID, `iss` is `vauban`, `exp` is in
+     the future (allow a few seconds of clock skew) and `exp` - `iat` is
+     60 at most;
+  4. optionally refuse a `jti` already seen in the last minute. Compare
+     the `jti`, not the signature: RFC 10073 does not make a signature
+     unique.
   Then `sub` and `name` say who calls and `sid` which visit.
+
+  The header is about 5 kB. Many servers and reverse proxies accept 8 kB
+  of request headers in total, some 4 kB: raise that limit on the way to
+  the MCP server when it answers 431 or 400 (nginx
+  `large_client_header_buffers`, for instance).
 - **Audit:** the ExecutionSeal match job is not yet recomputed by
   audit.
 - **UX:** no live MCP "watch" like an SSH terminal; contestations are
@@ -3229,7 +3269,7 @@ that test pass. `shared/scripts/check_just_lint_wired.sh` fails if
 | MCP open under an approval: the granted duration and the approved justification replace the rule's and the caller's (`a_visit_runs_under_what_the_approver_granted`) | `vauban-web/src/services/mcp_session.rs` |
 | MCP rule dates: a blank field is no date, an unreadable one is an error with its sentence (`a_blank_date_is_no_date_and_an_unreadable_one_is_an_error`) | `vauban-web/src/handlers/web/mcp_access.rs` |
 | Sizes on the pipes: a WORM event over the audit pipe keeps its short fields and carries the size and BLAKE3 of the long ones, and one that still does not fit is refused (`a_worm_event_over_the_pipe_keeps_its_short_fields_and_digests_the_rest`, `a_worm_event_that_cannot_be_carried_is_refused`); a recorded tool name is cut on a character (`a_recorded_tool_name_is_bounded_on_a_character`); only an answer is shortened before a step is settled (`only_an_answer_is_shortened`); a nested upstream answer is an error (`attack_a_nested_answer_is_an_error_not_a_crash`) | `vauban-proxy-mcp/src/audit.rs`, `request_body.rs`, `sealed_step.rs`, `upstream_http.rs` |
-| Admin MCP actions audited first: the Approve all line lists at most 100 names in catalogue order, the pending instructions last, with an exact count (`approve_all_details_list_the_names_bounded_and_count_them_all`, `approvable_names_end_with_pending_instructions`); a forwarding line exists only when forwarding flips or a pair is made, and carries the public key, never the seed (`a_forwarding_change_is_detailed_with_the_public_key_only`) | `vauban-web/src/services/mcp_discover.rs`, `vauban-web/src/services/mcp_identity_key.rs` |
+| Admin MCP actions audited first: the Approve all line lists at most 100 names in catalogue order, the pending instructions last, with an exact count (`approve_all_details_list_the_names_bounded_and_count_them_all`, `approvable_names_end_with_pending_instructions`); a forwarding line exists only when forwarding flips or a pair is made, and carries the fingerprint of the public key it made, never the seed nor the fingerprint of a key it found (`a_forwarding_change_is_detailed_with_the_fingerprint_only`, `attack_a_planted_public_key_is_never_vouched_for_by_the_audit`) | `vauban-web/src/services/mcp_discover.rs`, `vauban-web/src/services/mcp_identity_key.rs` |
 | MCP decisions audited first: each announced line and its `_not_applied` correction (contestation steps, quarantine, cut decision, drift sanction, key seal, HITL decision on web; resume and HITL decision on the proxy) keep their keys (`contestation_audit_lines_keep_their_wire_shape`, `quarantine_lines_keep_their_wire_shape`, `cut_decision_lines_keep_their_wire_shape`, `a_sanction_line_and_its_correction_keep_their_wire_shape`, `seal_lines_keep_their_wire_shape`, `hitl_decision_lines_keep_their_wire_shape`, `not_applied_corrections_keep_their_wire_shape`) | `vauban-web/src/services/access_contestation.rs`, `mcp_tool_drift.rs`, `mcp_recheck.rs`, `mcp_drift.rs`, `mcp_identity_key.rs`, `mcp_control.rs`, `vauban-proxy-mcp/src/audit.rs` |
 | Tunnel bounds: only a request whose ticket verified renews a tunnel, a request in flight holds off the idle end, every answer without a verified ticket counts as a refusal and a verified one counts them from zero (`activity_counts_requests_not_refusals`, `a_verified_request_counts_the_refusals_from_zero`, `any_answer_without_a_ticket_is_a_refusal`); a body error is 413 or 400 (`body_errors_are_named`); a full outbound queue makes the writer wait and a closed pipe fails cleanly (`a_full_outbound_queue_makes_the_writer_wait`, `a_pipe_closed_with_a_chunk_waiting_fails_cleanly`); a tunnel waits for its 512 KiB credit and stops when the writer is gone (`a_tunnel_waits_for_its_credit`, `a_tunnel_stops_when_the_writer_is_gone`); the tunnel life follows the visit TTL (`a_tunnel_max_life_follows_the_visit_ttl`); IPv6 addresses of one /64 share the leaf cap (`ipv6_addresses_of_one_slash_64_share_the_leaf_cap`) and the web cap (`ipv6_addresses_of_one_slash_64_share_the_per_ip_cap`), `shared::ip_bucket` (`ipv6_hosts_of_one_slash_64_share_a_bucket`, `ipv4_and_mapped_ipv4_count_per_address`); a full web queue closes the tunnel and its slot counts until the socket task ends (`a_full_queue_closes_the_tunnel`, `leaf_close_ends_the_stream_and_the_task_frees_the_slot`) | `vauban-proxy-mcp/src/tunnel.rs`, `vauban-proxy-mcp/src/data_pipe.rs`, `shared/src/ip_bucket.rs`, `vauban-web/src/ipc/proxy_mcp_data.rs` |
 | Secrets written the way SQL, YAML and scripts write them, and short or numbered names (`attack_secret_forms_of_sql_yaml_and_scripts_are_masked`) | `shared/src/json_redact.rs` |
@@ -3380,7 +3420,7 @@ that test pass. `shared/scripts/check_just_lint_wired.sh` fails if
 | Deleting or reconfiguring one asset, among random assets and visits in random states, ends exactly its open visits, once each, and never touches the visits of another asset | `vauban-web/tests/web/cutting_events_proptest.rs` |
 | Request body: the envelope of each method is closed, keys are folded like a case-blind server (`ſ`, Kelvin), twins and respelled arguments are refused, the server gets the rebuilt envelope; a tool's forbidden keys are compared folded the same way (`tool_constraints.rs`: `forbidden_keys_are_compared_as_a_case_blind_server_reads_them`) | `vauban-proxy-mcp/src/request_body.rs`, `tool_constraints.rs` |
 | A sealed call dropped at any moment leaves no step in flight | `vauban-proxy-mcp/src/mcp_pyramid_tests.rs` (`prop_a_call_dropped_anywhere_never_leaves_its_step_in_flight`) |
-| Signed identity: any altered token fails to verify | `vauban-proxy-mcp/src/identity_jwt.rs` |
+| Signed identity: any altered token fails to verify; any flipped bit of a composite signature, any changed message or context, and arbitrary bytes are refused | `vauban-proxy-mcp/src/identity_jwt.rs`, `shared/tests/composite_sig_proptest.rs` |
 | Nothing is lost whatever fails: a drift stays refused until re-approved whatever fails (audit, web channel, ack) (`mcp_pyramid_tests.rs`: `prop_a_drift_stays_refused_until_reapproved_whatever_fails`); no mail change is lost, each change named apart (`mcp_drift_mail.rs`: `prop_no_change_is_lost_whatever_the_interleaving`); strict RFC 3339 agrees with chrono on edited inputs (`strict_rfc3339_agrees_with_chrono`) | as named |
 | What reaches the server: only a progress token reaches the server (`prop_only_a_progress_token_reaches_the_server`); `only_the_own_response_object_is_accepted` runs both branches (`own_response_values_are_often_accepted`) | `vauban-proxy-mcp/src/request_body.rs`, `mcp_pyramid_tests.rs` |
 | Whatever an agent sends, every byte the server receives is a checked field or recorded in the request's line (redacted as under its wire name, `progress` always `***`), every `id` and `progressToken` is bounded, a request the server answers carries an `id`, `initialize` parameters stay within their bounds (`prop_every_forwarded_byte_is_bounded_and_recorded`) | `vauban-proxy-mcp/src/request_body.rs` |
@@ -3553,7 +3593,7 @@ that test pass. `shared/scripts/check_just_lint_wired.sh` fails if
 | Test harness: `mcp_fix_cov.sh` fails on a stale exception (a numbered line covered or not instrumented, a substring matching no uncovered line) in a file it checks, except a numbered line only a race reaches, written `path:line  # [race:<text>] reason`, that a run happens to cover; such a line must still contain `<text>` or the entry is stale, and a bare `[race]` is refused (`check_mcp_fix_cov_selftest.sh`); the flash-leak checks decode the cookie (`discover_failure_shows_the_constant_message_not_the_upstream_text`, `discover_without_proxy_shows_the_constant_message`); drift-mail tests use the configured grouping delay (`[mcp] drift_mail_grouping_seconds`, 1 s in `config/testing.toml`); proxy tests wait for a condition, not a fixed time (`test_support.rs`: `wait_until`, `wait_for`); `config_of` is shared in `vauban-web/tests/common`; a redundant attack test is folded into `battle_terminate_while_calls_wait_sends_nothing_more` | `vauban-proxy-mcp/scripts/mcp_fix_cov.sh`, `vauban-proxy-mcp/src/test_support.rs`, `vauban-web/tests/common/mod.rs`, `vauban-web/tests/web/mcp_gaps_e2e_test.rs`, `mcp_security_fixes_e2e_test.rs` |
 | Lines the compiler counts apart from the code they hang on (a closing brace, a one-line `map_err`, the fields of a log macro) are left out of both coverage gates, and counted in their output, only when that code ran; a block that never ran stays uncovered; without `MCP_FIX_BASE` the changes are measured from `main` | `vauban-proxy-mcp/scripts/mcp_cov_counting.py`, `vauban-proxy-mcp/scripts/check_mcp_fix_cov_selftest.sh` |
 | Visit end reader and catalogue page: the strict RFC 3339 reader is chrono behind a shape check (`strict_rfc3339_reads_what_web_sends_and_nothing_else`; the agreement with chrono is a property, 13.3); the Approve button follows the server rule (`templates/assets/asset_edit.rs`: `a_row_offers_approve_by_the_server_rule`); a suspended or resumed visit reloads the active list, and every signal on the MCP supervisors' channel has a page listening (`templates/sessions/active_list.rs`, `services/mcp_control.rs`: `every_mcp_supervision_signal_has_a_listener`); test-only mandate helpers and `approved_instructions_fingerprint` are `cfg(test)` | `vauban-proxy-mcp/src/main.rs`, `shared/src/mcp_mandate.rs`, `vauban-web/src/templates/assets/asset_edit.rs`, `vauban-web/src/templates/sessions/active_list.rs`, `vauban-web/src/services/mcp_control.rs` |
-| Signed identity: a forwarding asset without a sealed key gets it sealed at its next visit, written first, then audited, two first visits share one key and only the seal that landed is audited (`hop1_seals_a_key_missing_since_before_keys_existed`, `battle_two_first_visits_seal_one_key`); an asset the vault cannot seal is not created (`an_mcp_asset_the_vault_cannot_seal_is_not_created`); a forwarding asset saved with a vault stores its seed sealed, without a vault none is made (`a_forwarding_asset_saved_with_a_vault_stores_a_sealed_key`, `mcp_asset_create_stores_identity_forwarding`); it gets one pair, kept when forwarding is turned off and on, each asset its own; the seed never reaches a page and only its ciphertext leaves web, sent before the open; a key in clear refuses the open before the proxy is told; the proxy signs every request with a fresh token that verifies with the asset's public key, and refuses a visit with no key, a key in clear or no vault, leaving no key behind; waiting keys are bounded and taken once; an expired token, another asset or another key fails | `vauban-proxy-mcp/src/identity_jwt.rs`, `upstream_http.rs` (`a_signed_identity_rides_every_request_and_verifies`), `mcp_fix_e2e_tests.rs` (`e2e_open_freezes_forwarded_identity`, `attack_a_visit_whose_identity_cannot_be_signed_is_refused`, `signing_keys_wait_bounded_and_are_taken_once`, `battle_a_signing_key_is_taken_by_one_racer`), `vault.rs`, `mcp_wire_tests.rs` (`signed_identity_is_frozen`), `shared/tests/mcp_wire_frozen_test.rs`, `vauban-web/src/services/mcp_identity_key.rs`, `templates/assets/asset_edit.rs`, `tests/web/mcp_asset_create_test.rs`, `mcp_gaps_e2e_test.rs` (`hop1_sends_the_sealed_identity_key_first_or_refuses`), `tests/ipc/mcp_control_pump_e2e_test.rs` |
+| Signed identity: a forwarding asset without a sealed key gets it sealed at its next visit, audited first, then written; two first visits share one key and the seal that lost is corrected (`hop1_seals_a_key_missing_since_before_keys_existed`, `battle_two_first_visits_seal_one_key`); a former Ed25519-only pair opens no visit and is replaced whole (`attack_a_former_ed25519_pair_opens_no_visit_and_is_replaced`), and the proxy refuses its seed even sealed for the asset (`attack_a_former_ed25519_seed_or_no_seed_opens_no_visit`); an asset the vault cannot seal is not created (`an_mcp_asset_the_vault_cannot_seal_is_not_created`); a forwarding asset saved with a vault stores its seed sealed, without a vault none is made (`a_forwarding_asset_saved_with_a_vault_stores_a_sealed_key`, `mcp_asset_create_stores_identity_forwarding`); it gets one pair, kept when forwarding is turned off and on, each asset its own; the seed never reaches a page and only its ciphertext leaves web, sent before the open; a key in clear refuses the open before the proxy is told; the proxy signs every request with a fresh token that verifies with the asset's public key, and refuses a visit with no key, a key in clear or no vault, leaving no key behind; waiting keys are bounded and taken once; an expired token, another asset or another key fails, and so does a token with one valid half (`forged_token_with_a_valid_ed25519_half_only_is_rejected`, `forged_token_with_a_valid_ml_dsa_half_only_is_rejected`) or of the former format (`attack_a_former_eddsa_token_is_rejected`) | `vauban-proxy-mcp/src/identity_jwt.rs`, `upstream_http.rs` (`a_signed_identity_rides_every_request_and_verifies`), `mcp_fix_e2e_tests.rs` (`e2e_open_freezes_forwarded_identity`, `attack_a_visit_whose_identity_cannot_be_signed_is_refused`, `signing_keys_wait_bounded_and_are_taken_once`, `battle_a_signing_key_is_taken_by_one_racer`), `vault.rs`, `mcp_wire_tests.rs` (`signed_identity_is_frozen`), `shared/tests/mcp_wire_frozen_test.rs`, `vauban-web/src/services/mcp_identity_key.rs`, `templates/assets/asset_edit.rs`, `tests/web/mcp_asset_create_test.rs`, `mcp_gaps_e2e_test.rs` (`hop1_sends_the_sealed_identity_key_first_or_refuses`), `tests/ipc/mcp_control_pump_e2e_test.rs` |
 | Secrets: the MCP server's secret is never copied by a request and is gone once the visit ends | `vauban-proxy-mcp/src/mcp_attack_e2e_tests.rs` (`ended_visit_is_emptied_then_forgotten`) |
 | Rate: sixty-four calls racing on a visit allowed ten reach the upstream ten times | `vauban-proxy-mcp/src/mcp_attack_e2e_tests.rs` (`battle_racing_calls_cannot_overshoot_the_envelope`) |
 | Prune before approve: a name a lost prune left on a rule never becomes a grant on Approve, and an Approve whose prune fails saves nothing and says so | `vauban-web/tests/web/mcp_rule_prune_e2e_test.rs` (`gwt_a_name_left_on_a_rule_never_becomes_a_grant_on_approval`, `gwt_approve_is_refused_when_the_rules_cannot_be_checked`) |
@@ -3718,7 +3758,7 @@ feature, by file. Each name is the sentence it proves:
 | Coalesced WORM lines, whole, `ts` aside: `mcp_throttle_coalesced` (`McpToolCallThrottled`, `suppressed`, `window_seconds` 60) and `mcp_refusals_coalesced` (`McpToolCallDenied`, a `counts` list of `decision`, `reason`, `suppressed`), ten a window (`the_coalesced_refusal_lines_are_frozen`, `the_coalesced_poll_and_replay_counts_are_frozen`); the same line in the visit's JSONL, with `tunnel_required` and `relay_busy` counted (`the_jsonl_coalesced_refusals_line_is_frozen`) | `vauban-proxy-mcp/src/mcp_wire_tests.rs` |
 | The direct door of a tunnel visit, whole: HTTP 401, `-32003` `tunnel_required`, no `data`, the `id` echoed when bounded, else `null` (`the_tunnel_required_answer_is_frozen`) | `vauban-proxy-mcp/src/mcp_wire_tests.rs` |
 | Versions spoken, the offered `2025-03-26`, `-32600` `unsupported_protocol_version`, `-32010` `upstream_protocol_error` *upstream answered a protocol version Vauban does not speak* | `vauban-proxy-mcp/src/mcp_wire_tests.rs` (`protocol_version_negotiation_is_frozen`) |
-| Signed identity: the public key and the signature of the RFC 8037 example, byte for byte, so a change of signing library moves neither (`the_rfc_8037_example_gives_the_same_key_and_signature`) | `vauban-proxy-mcp/src/identity_jwt.rs` |
+| Signed identity: the test vector of RFC 10073, appendix E, in Rust and in Python (`the_rfc_10073_vector_verifies`, `the_parameters_of_the_rfc_are_frozen`); a whole token, signed again byte for byte and verified by the Python verifier (`the_token_shared_with_the_python_verifier_is_frozen`) | `shared/src/composite_sig.rs`, `vauban-proxy-mcp/src/identity_jwt.rs`, `tools/mcp-lab/test_vauban_identity.py` |
 | `Message` / `AccessRequest` / `AccessResponse` MCP indices and golden bytes (relay and tunnel 111..119, `McpProxyReady` 120, `McpToolDefinitionDrift` 121, `McpSessionCards` 148, `McpToolDefinitionDriftAck` 149, `McpServerUnverifiable` 150, `McpSessionSigningKey` 151, 152 and 153 retired, `AccessRequest::SettleMcpMandateStep`, `PruneMcpRuleTools` 57, `McpRuleToolsPruned` 42), `AuditEventType` MCP indices, `ServiceStats` layout, `Service::ProxyMcp` = 10 | `shared/tests/mcp_wire_frozen_test.rs` |
 | JSON-RPC codes, `arguments.vauban` schema on Require plan tools only, JSONL and `meta.json` field names; the asset-deleted and asset-reconfigured reasons reach the recording's session end line unchanged; the closing sentences and `data.reason` (access rule changed, tool disapproved) of `-32004`; the catalogue statuses `pending`, `tombstone`, `disapproved` with the code, token and `data.message` each one gets; the percent-encoding of `X-Vauban-User-Name`; the signed identity (header `x-vauban-identity`, JOSE header, claim names, 60 s, issuer `vauban`, 64-byte signature); the initialize-required refusal, `Invalid expires_at` and the cut reasons (session terminated, session suspended); `-32600 unknown_key` with `data.key` and both sentences | `vauban-proxy-mcp/src/mcp_wire_tests.rs` |
 | `-32602` for an unsupported schema with its `data.message`, and for invalid params with the place and rule in `data.reason` | `vauban-proxy-mcp/src/mcp_wire_tests.rs` (`schema_refusals_are_frozen`) |
@@ -3733,7 +3773,7 @@ feature, by file. Each name is the sentence it proves:
 | MCP secrets labelled for their asset: the label, byte for byte (`the_label_is_frozen`); the refusal line of another asset's secret (`the_secret_refused_worm_lines_are_frozen`); the proxy's refusal sentences and secret kinds (`refusal_sentences_are_frozen`); the migration's literals (`migration_literals_are_frozen`); the retired `Message` 152 and 153 keep their index | `shared/src/mcp_secret.rs`, `vauban-proxy-mcp/src/vault.rs`, `mcp_wire_tests.rs`, `vauban-supervisor/src/mcp_secret_migration.rs`, `shared/tests/mcp_wire_frozen_test.rs` |
 | What an operator reads when reviewers were not mailed: the error prefix `supervisor lookup: ` (`an_unanswered_policy_is_an_error_not_an_empty_reviewer_list`) and the log sentence "HITL reviewers NOT mailed: failed to queue mcp.hitl_pending emails" at error level (`pending_notify_broadcasts_sidebar_badge`, `a_hitl_pending_whose_reviewers_cannot_be_read_is_logged_as_an_error`) | `vauban-web/tests/web/mcp_supervisor_mail_e2e_test.rs`, `vauban-web/src/ipc/proxy_mcp.rs` |
 | What a browser or proxy reads on a ticket response: `Cache-Control` `no-store`, literally, on Connect (full page and HTMX) and hop 1 (`connect_mcp_ticket_page_is_never_stored`, `hop1_ticket_response_is_never_stored`, `the_ticket_page_is_sent_no_store`) | `vauban-web/tests/web/mcp_gaps_e2e_test.rs`, `vauban-web/src/handlers/web/mcp.rs` |
-| `--accept-shared` takes asset UUIDs (`accept_shared_takes_asset_uuids`); the refusal sentences (a secret left, not a string, not a secret of an MCP asset, not a 32-byte seed, an `--accept-shared` UUID naming no MCP asset) and the closing JSON line (`migration_literals_are_frozen`) | `vauban-supervisor/src/mcp_secret_migration.rs` |
+| `--accept-shared` takes asset UUIDs (`accept_shared_takes_asset_uuids`); the refusal sentences (a secret left, not a string, not a secret of an MCP asset, not a 64-byte seed, an `--accept-shared` UUID naming no MCP asset) and the closing JSON line (`migration_literals_are_frozen`) | `vauban-supervisor/src/mcp_secret_migration.rs` |
 | What an open, a discovery and an auditor read when the vault refuses, errs or does not answer: `vault_refused_seal`, `vault_error`, `vault_unavailable`, the seal sentence, "the vault is unavailable, try again", every pipe detail, the 10 s deadline, the open and discovery prefixes (`the_vault_refusal_sentences_are_frozen`); the whole `mcp_secret_refused` line of a refused seal (`the_vault_refused_seal_worm_line_is_frozen`) and the whole `mcp_secret_unopened` line, an `AccessDenied` (`the_vault_unopened_worm_lines_are_frozen`) | `vauban-proxy-mcp/src/mcp_wire_tests.rs` |
 | The end of a visit by its own user: reason, label and refusal (`the_end_of_a_visit_by_its_own_user_is_frozen`) | `vauban-web/tests/web/mcp_contestation_wire_test.rs` |
 | `McpHitlOutcome` (155) and the mission and run in `CheckStepAuthorized` and `SettleMcpMandateStep` (golden bytes); the words of an outcome (`the_words_of_an_outcome_are_frozen`); the words of a call held back (`wire_the_words_of_a_call_held_back_are_frozen`) | `shared/tests/mcp_wire_frozen_test.rs`, `shared/src/mcp_hitl_outcome.rs`, `vauban-proxy-mcp/src/mission_memory.rs` |
@@ -3899,14 +3939,20 @@ what an auditor looks for afterwards.
 
    | Stored | The step |
    |---|---|
-   | in clear | encrypts it with its label |
-   | sealed for this asset in the former `mcp_credentials` / `mcp_identity` domains | labels it: the former seal proves whose it is |
+   | bearer in clear | encrypts it with its label |
+   | identity key in clear | refuses it: Vauban writes none in clear, whoever did may hold a copy |
+   | bearer sealed for this asset in the former `mcp_credentials` domain | labels it: the former seal proves whose it is |
+   | identity key made by an earlier build (32 bytes, Ed25519 alone), however it is stored | refuses it: the asset gets a new pair (ADR 015) |
    | `credentials` ciphertext without a label | labels it only when the operator names the asset |
    | the same, also found in another asset's row or in the other secret of the row | refuses it, even named |
    | labelled or formerly sealed for another asset, or as the other secret | refuses it |
 
    A refused bearer must be entered again. The edit page has no field for
-   an identity key: when one is refused, remove `identity_signing_key` and
+   an identity key. One made by an earlier build is replaced when the
+   asset is saved, or at its next visit, with the vault running: start
+   Vauban, save the asset, give the new public key to the server, then
+   run the step again if a script waits for it to pass. For any other
+   refused identity key, remove `identity_signing_key` and
    `identity_public_key` from the asset's row (backup first); its next
    visit makes a new pair, whose public key the server must then be given.
    An unlabelled ciphertext found
@@ -3926,9 +3972,13 @@ what an auditor looks for afterwards.
    that is not a JSON string ("not a string: enter this secret again"),
    another secret-looking field of an MCP row, whatever it holds, such as an
    SSH key ("not a secret of an MCP asset: remove it from the asset"),
-   and an identity key that is not a 32-byte Ed25519 seed in standard
-   base64, even with `--accept-shared` ("not a 32-byte Ed25519 seed in
-   standard base64: enter this secret again"). An `--accept-shared`
+   and an identity key that is not a 64-byte seed in standard base64,
+   even with `--accept-shared` ("not the 64-byte seed of an identity key
+   (one made by an earlier build signs with Ed25519 alone and is no longer
+   used): save the asset again to make a new pair, then give its public
+   key to the server"), or that is stored in clear ("an identity key in
+   clear, which Vauban never writes: save the asset again to make a new
+   pair, then give its public key to the server"). An `--accept-shared`
    UUID that names no MCP asset prints `  ERROR: --accept-shared
    <uuid>: no MCP asset has this UUID: nothing is accepted for it` and
    fails the run ("--accept-shared names an asset that is not an MCP
@@ -4011,7 +4061,7 @@ lose it and the separation of duties it enforces. Refused.". With none kept:
 | `GroupMemberAdded` | `contestation_restore` | An overturn gave a group back (§5.3) |
 | `GroupMemberAdded` | `contestation_restore_not_applied` | An overturn's group was audited but not given back (§5.3) |
 | `GroupMemberAdded` | `contestation_restore_unknown` | Whether an overturn's group was given back cannot be read (§5.3) |
-| `AssetUpdated` | `mcp_identity_key_sealed` | A forwarding asset saved before signing keys existed got its key sealed at its next visit (§12.4) |
+| `AssetUpdated` | `mcp_identity_key_sealed` | A forwarding asset without a usable key got one sealed at its next visit; with `former_key_replaced` true, its server has to be given the new public key (§12.4) |
 | `AssetUpdated` | `mcp_identity_key_sealed_not_applied` | A seal was audited but not stored (§12.4) |
 | `McpToolDefinitionDrift` | `mcp_tool_quarantined`, `mcp_tool_quarantined_not_applied` | A tool was quarantined, or a quarantine was audited but not written (§5.4) |
 | `McpAccessDecision` | `mcp_access_decision_not_applied` | A cut's decision was audited but not written (§5.3) |
@@ -4066,6 +4116,6 @@ lose it and the separation of duties it enforces. Refused.". With none kept:
 | Calls waiting for a human: decisions, expiry, end | `vauban-proxy-mcp/src/hitl_requests.rs`, `vauban-web/src/ipc/mcp_hitl_queue.rs`, `vauban-web/src/services/mcp_hitl_outcome.rs` |
 | Change signals and comparisons | `vauban-proxy-mcp/src/server_watch.rs`, `server_compare.rs` |
 | Drift mails | `vauban-web/src/services/mcp_drift_mail.rs` |
-| Signed identity | `vauban-proxy-mcp/src/identity_jwt.rs`, `vauban-web/src/services/mcp_identity_key.rs` |
+| Signed identity | `shared/src/composite_sig.rs`, `vauban-proxy-mcp/src/identity_jwt.rs`, `vauban-web/src/services/mcp_identity_key.rs`, `tools/mcp-lab/vauban_identity.py` (verifier) |
 | MCP secrets labelled for their asset | `shared/src/mcp_secret.rs`, `vauban-web/src/services/asset_credentials.rs`, `vauban-proxy-mcp/src/vault.rs`, `vauban-supervisor/src/mcp_secret_migration.rs`, `vauban-vault/src/legacy_mcp_seal.rs` (former format) |
 | Contestations, decision authors, overturns | `vauban-web/src/services/access_contestation.rs`, `access_decision.rs` |

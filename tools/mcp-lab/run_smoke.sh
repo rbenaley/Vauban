@@ -4,6 +4,7 @@
 #   VAUBAN_VBN_KEY=vbn_... ./run_smoke.sh            # every scripted section
 #   SMOKE_SLOW=1 VAUBAN_VBN_KEY=vbn_... ./run_smoke.sh   # + T.3, R.2, R.3 (about 8 min more)
 #
+# 0. checks vauban_identity.py, the verifier section T relies on;
 # 1. puts this folder's mcp-ops server on $MCP_OPS_PORT (default 19002; it
 #    logs what it gets). Certificates and data: $MCP_LAB_CERT_DIR and
 #    $MCP_OPS_DATA_DIR when set, else a local lab/ tree when one exists
@@ -47,6 +48,9 @@ die() { printf '\033[31m[smoke]\033[0m %s\n' "$*" >&2; exit 2; }
 
 [[ "${VAUBAN_VBN_KEY:-}" == vbn_* ]] || die "set VAUBAN_VBN_KEY (a vbn_ key of a user granted the MCP asset)"
 curl -ksf "$VAUBAN_URL/health" >/dev/null || die "Vauban does not answer at $VAUBAN_URL/health: start it first"
+
+# 0. the verifier of section T
+"$PY" "$HERE/test_vauban_identity.py" 2>&1 || die "vauban_identity.py fails its own tests (cryptography 47 or later?): pip install -r requirements.txt"
 
 # 1. this folder's mcp-ops on $MCP_OPS_PORT
 if ! curl -ksf "$MCP_OPS_URL/lab/seen" >/dev/null 2>&1; then

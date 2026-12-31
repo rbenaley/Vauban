@@ -11,7 +11,7 @@ license.workspace = true
 workspace = true
 
 [dependencies]
-shared = { workspace = true, features = ["json-redact", "json-schema", "access-guard", "session-token", "tls-pin"] }
+shared = { workspace = true, features = ["json-redact", "json-schema", "access-guard", "session-token", "composite-sig", "tls-pin"] }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "signal", "net", "io-util", "time"] }
 libc.workspace = true
 hex = "0.4"
@@ -29,7 +29,6 @@ anyhow = { workspace = true }
 thiserror = { workspace = true }
 tokio-rustls = "0.26"
 base64 = "0.22"
-ed25519-dalek = "3.0"
 hyper = { version = "1.8", features = ["client", "server", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio", "server", "service"] }
 http-body-util = "0.1"
@@ -37,9 +36,11 @@ bytes = "1"
 chrono = { version = "0.4", default-features = false, features = ["std"] }
 
 [dev-dependencies]
+# A test forges the Ed25519-only token of the builds before ADR 015.
+ed25519-dalek = "3.0"
 # The tests encrypt and open secrets with the vault's real keys.
 vauban-vault = { path = "../vauban-vault" }
-shared = { workspace = true, features = ["test-seams", "json-redact", "json-schema", "access-guard", "session-token", "tls-pin"] }
+shared = { workspace = true, features = ["test-seams", "json-redact", "json-schema", "access-guard", "session-token", "composite-sig", "tls-pin"] }
 proptest = "1"
 tokio = { workspace = true, features = ["test-util"] }
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }

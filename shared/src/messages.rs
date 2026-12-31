@@ -5558,7 +5558,7 @@ pub enum Message {
     },
     /// The asset's identity signing key for one visit (Web -> Proxy-MCP),
     /// sent before its `McpSessionOpen` when the asset forwards identity:
-    /// the Ed25519 seed as vault ciphertext only, labelled for the asset
+    /// the composite seed as vault ciphertext only, labelled for the asset
     /// ([`crate::mcp_secret`]), never in clear. The proxy decrypts it and signs `X-Vauban-Identity`
     /// on every upstream request. Appended at END.
     McpSessionSigningKey {

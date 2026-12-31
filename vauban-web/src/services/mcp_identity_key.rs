@@ -1,4 +1,5 @@
-//! The Ed25519 key an MCP asset signs its visits' identity with.
+//! The key an MCP asset signs its visits' identity with: ML-DSA-65 and
+//! Ed25519 together (`shared::composite_sig`, RFC 10073, ADR 015).
 //!
 //! When an asset forwards identity, the proxy adds a signed JWT
 //! (`X-Vauban-Identity`) to every upstream request. Each asset has its own
@@ -8,10 +9,21 @@
 //! clear (`identity_public_key`) for the asset page. The seed is encrypted
 //! with a label naming the asset (`shared::mcp_secret`): web only ever
 //! ships the ciphertext, and the proxy signs with it for that asset only.
+//!
+//! A pair made before ADR 015 was Ed25519 alone. It is known by its public
+//! key, is no longer used for anything, and none of it is taken over: the
+//! asset gets a new pair at its next save or visit, and the server has to
+//! be given the new public key.
+//!
+//! A seed found in clear in the database is not taken over either: Vauban
+//! never writes one, so whoever wrote it may hold a copy. It is replaced
+//! like a former pair, never sealed.
 
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
-use zeroize::Zeroize as _;
+use sha2::Digest as _;
+use shared::composite_sig::{CompositePublicKey, CompositeSigningKey};
+use zeroize::Zeroizing;
 
 use crate::error::{AppError, AppResult};
 use crate::services::mcp_lost_answer::{Fate, Seen, answer_lost, fate};
@@ -20,60 +32,118 @@ use crate::services::mcp_rule_audit::OUTCOME_UNKNOWN;
 /// `connection_config` field holding the seed (vault ciphertext once saved).
 pub const SIGNING_KEY_FIELD: &str = "identity_signing_key";
 
-/// `connection_config` field holding the public key (base64url, 32 bytes).
+/// `connection_config` field holding the public key (base64url, 1984 bytes).
 pub const PUBLIC_KEY_FIELD: &str = "identity_public_key";
+
+/// Field of an audit line holding the fingerprint of the public key: the
+/// key itself is 2.6 kB, and it is on the asset page.
+pub const FINGERPRINT_FIELD: &str = "identity_public_key_sha256";
 
 /// What an open refuses when an asset forwards identity without a sealed key.
 pub const NO_SEALED_KEY: &str = "This MCP asset forwards identity but has no sealed signing key: save the asset again to create it.";
 
-/// A fresh pair: (seed, standard base64; public key, base64url without padding).
-fn new_pair() -> (String, String) {
-    let mut seed = [0u8; 32];
-    rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut seed);
-    let pair = (
-        STANDARD.encode(seed),
-        URL_SAFE_NO_PAD.encode(shared::ed25519_seed::public_key(&seed)),
-    );
-    seed.zeroize();
-    pair
+/// A fresh pair: (seed, standard base64; public key, base64url without
+/// padding). `None` when the system gave no random bytes.
+fn new_pair() -> Option<(Zeroizing<String>, String)> {
+    let key = CompositeSigningKey::generate()
+        .inspect_err(|e| tracing::error!(error = %e, "MCP identity key not made"))
+        .ok()?;
+    Some((
+        Zeroizing::new(STANDARD.encode(key.to_seed().as_slice())),
+        URL_SAFE_NO_PAD.encode(key.public_key().to_bytes()),
+    ))
+}
+
+/// The bytes of a public key an upstream can verify with today; `None` for
+/// one that is missing, damaged, or of a former Ed25519-only pair.
+fn composite_public_key(config: &serde_json::Value) -> Option<Vec<u8>> {
+    let text = config.get(PUBLIC_KEY_FIELD)?.as_str()?.trim();
+    let raw = URL_SAFE_NO_PAD.decode(text).ok()?;
+    CompositePublicKey::from_bytes(&raw).ok().map(|_| raw)
+}
+
+/// Whether `config` holds a pair a visit can be signed with: a seed sealed
+/// by the vault and a composite public key.
+fn has_usable_pair(config: &serde_json::Value) -> bool {
+    let seed = config.get(SIGNING_KEY_FIELD).and_then(|v| v.as_str());
+    seed.is_some_and(|s| shared::vault_envelope::is_vault_envelope(s.trim()))
+        && composite_public_key(config).is_some()
+}
+
+/// Remove a seed stored in clear, with its public key: sealed as it is, it
+/// would become the asset's own key, known to whoever wrote it. A seed just
+/// made (`config` differs from `stored`) stays. For the saves that do not
+/// call [`ensure_identity_key`].
+pub fn forget_a_stored_clear_seed(config: &mut serde_json::Value, stored: &serde_json::Value) {
+    let seed = |c: &serde_json::Value| {
+        let text = c.get(SIGNING_KEY_FIELD)?.as_str()?.trim().to_string();
+        (!text.is_empty()).then(|| Zeroizing::new(text))
+    };
+    let kept = seed(config).filter(|s| seed(stored).as_ref() == Some(s));
+    if kept.is_some_and(|s| !shared::vault_envelope::is_vault_envelope(&s)) {
+        remove_pair(config);
+    }
+}
+
+fn remove_pair(config: &mut serde_json::Value) {
+    if let Some(obj) = config.as_object_mut() {
+        obj.remove(SIGNING_KEY_FIELD);
+        obj.remove(PUBLIC_KEY_FIELD);
+    }
 }
 
 /// Give an asset that forwards identity its pair, once. The seed is put
 /// in clear here and sealed by `encrypt_connection_config` before the row
-/// is written. An existing key is kept, also while forwarding is off, so
-/// turning it back on keeps the public key the upstream already trusts.
-/// Returns whether a pair was made.
+/// is written. A usable pair is kept, also while forwarding is off, so
+/// turning it back on keeps the public key the upstream already trusts. Any
+/// other (a former Ed25519-only pair, a seed in clear) is replaced whole,
+/// or removed while forwarding is off. Returns whether a pair was made.
 pub fn ensure_identity_key(config: &mut serde_json::Value) -> bool {
     let forwards = crate::services::mcp_session::mcp_forward_identity(config);
+    if has_usable_pair(config) {
+        return false;
+    }
+    remove_pair(config);
     let Some(obj) = config.as_object_mut().filter(|_| forwards) else {
         return false;
     };
-    let has_key = obj
-        .get(SIGNING_KEY_FIELD)
-        .and_then(|v| v.as_str())
-        .is_some_and(|s| !s.trim().is_empty());
-    if has_key {
+    let Some((seed, public)) = new_pair() else {
         return false;
-    }
-    let (seed, public) = new_pair();
-    obj.insert(SIGNING_KEY_FIELD.into(), seed.into());
+    };
+    obj.insert(SIGNING_KEY_FIELD.into(), seed.as_str().into());
     obj.insert(PUBLIC_KEY_FIELD.into(), public.into());
     true
 }
 
-/// The public key an upstream verifies with, when the asset has one.
+/// The public key an upstream verifies with, when the asset has one. A
+/// former Ed25519-only key is not one: no visit is signed with it.
 pub fn identity_public_key(config: &serde_json::Value) -> Option<String> {
-    config
-        .get(PUBLIC_KEY_FIELD)
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
+    composite_public_key(config).map(|raw| URL_SAFE_NO_PAD.encode(raw))
+}
+
+/// The fingerprint of [`identity_public_key`], as the asset page shows it
+/// and the audit log keeps it: `SHA256:` and the standard base64 of the
+/// digest of its bytes, the form of the other pins.
+pub fn identity_key_fingerprint(config: &serde_json::Value) -> Option<String> {
+    let raw = composite_public_key(config)?;
+    let digest = sha2::Sha256::digest(raw);
+    Some(format!("SHA256:{}", STANDARD.encode(digest)))
+}
+
+/// Whether `config` holds a pair that [`ensure_identity_key`] replaces: the
+/// server that trusts it has to be given another public key.
+fn holds_a_former_pair(config: &serde_json::Value) -> bool {
+    let stored = |field| {
+        let value = config.get(field).and_then(|v| v.as_str());
+        value.is_some_and(|s| !s.trim().is_empty())
+    };
+    stored(SIGNING_KEY_FIELD) && stored(PUBLIC_KEY_FIELD) && !has_usable_pair(config)
 }
 
 /// What `McpSessionSigningKey` carries for a visit: nothing when the asset
-/// does not forward identity, else the sealed seed. A key missing or in
-/// clear refuses the open (web never ships plaintext on IPC).
+/// does not forward identity, else the sealed seed. A key missing, in clear
+/// or of a former Ed25519-only pair refuses the open (web never ships
+/// plaintext on IPC, and the proxy signs with no other key).
 pub fn identity_key_blob(config: &serde_json::Value) -> AppResult<Vec<u8>> {
     if !crate::services::mcp_session::mcp_forward_identity(config) {
         return Ok(Vec::new());
@@ -83,12 +153,14 @@ pub fn identity_key_blob(config: &serde_json::Value) -> AppResult<Vec<u8>> {
         .and_then(|v| v.as_str())
         .map(str::trim)
         .filter(|s| shared::vault_envelope::is_vault_envelope(s))
+        .filter(|_| composite_public_key(config).is_some())
         .map(|s| s.as_bytes().to_vec())
         .ok_or_else(|| AppError::Validation(NO_SEALED_KEY.into()))
 }
 
 /// An asset saved before signing keys existed (or holding its key in
-/// clear) forwards identity without a sealed key. Its next visit makes and
+/// clear, or a former Ed25519-only pair) forwards identity without a usable
+/// sealed key. Its next visit makes and
 /// seals the key, when the vault is there: audited first through the
 /// confirmed path (no key appears unlogged), then written only if nobody
 /// changed the row meanwhile; a write that does not land is corrected
@@ -136,7 +208,7 @@ async fn seal_key(
         asset_uuid,
     )
     .await?;
-    let details = seal_audit_details(asset_id, &sealed);
+    let details = seal_audit_details(asset_id, config, &sealed);
     let announced = crate::services::audit::announce(state, seal_event(&details), || {
         seal_event(&seal_not_applied_details(&details, NOT_APPLIED_AUDIT))
     })
@@ -217,12 +289,18 @@ pub const SEAL_ACTION: &str = "mcp_identity_key_sealed";
 pub const SEAL_NOT_APPLIED_ACTION: &str = "mcp_identity_key_sealed_not_applied";
 
 /// The audited details of sealing `sealed`'s identity key on asset
-/// `asset_id`: its public key, never the seed.
-pub fn seal_audit_details(asset_id: i32, sealed: &serde_json::Value) -> serde_json::Value {
+/// `asset_id`, whose config was `before`: the fingerprint of its public
+/// key, never the seed, and whether a former pair is replaced.
+pub fn seal_audit_details(
+    asset_id: i32,
+    before: &serde_json::Value,
+    sealed: &serde_json::Value,
+) -> serde_json::Value {
     serde_json::json!({
         "action": SEAL_ACTION,
         "asset_id": asset_id,
-        PUBLIC_KEY_FIELD: identity_public_key(sealed),
+        FINGERPRINT_FIELD: identity_key_fingerprint(sealed),
+        "former_key_replaced": holds_a_former_pair(before),
     })
 }
 
@@ -279,8 +357,10 @@ pub const FORWARDING_ACTION: &str = "mcp_forward_identity";
 /// save changes neither (every non-MCP asset, and an MCP save that leaves
 /// forwarding as it was). `before` is the stored config (`None` for a new
 /// asset), `after` the one about to be written, `minted` whether
-/// [`ensure_identity_key`] made a pair. Carries the public key, never the
-/// seed.
+/// [`ensure_identity_key`] made a pair. Carries the fingerprint of the
+/// public key of the pair just made, never the seed, and whether a former
+/// pair is replaced. A key that was already in the row is not named: the
+/// audit log would then vouch for one somebody else may have put there.
 pub fn forwarding_audit_details(
     asset: &str,
     before: Option<&serde_json::Value>,
@@ -299,7 +379,8 @@ pub fn forwarding_audit_details(
         "forward_identity": now,
         "was": was,
         "key_minted": minted,
-        PUBLIC_KEY_FIELD: identity_public_key(after),
+        "former_key_replaced": minted && before.is_some_and(holds_a_former_pair),
+        FINGERPRINT_FIELD: minted.then(|| identity_key_fingerprint(after)),
     }))
 }
 
@@ -383,17 +464,142 @@ mod tests {
         assert!(ensure_identity_key(&mut cfg));
         let seed = cfg[SIGNING_KEY_FIELD].as_str().unwrap().to_string();
         let public = identity_public_key(&cfg).unwrap();
-        assert_eq!(STANDARD.decode(&seed).unwrap().len(), 32);
-        let raw: [u8; 32] = STANDARD.decode(&seed).unwrap().try_into().unwrap();
-        let derived = shared::ed25519_seed::public_key(&raw);
-        assert_eq!(URL_SAFE_NO_PAD.encode(derived), public);
-        // Saved again (sealed or not), turned off and on: the same pair.
+        let raw: [u8; 64] = STANDARD.decode(&seed).unwrap().try_into().unwrap();
+        let derived = CompositeSigningKey::from_seed(&raw).public_key();
+        assert_eq!(URL_SAFE_NO_PAD.encode(derived.to_bytes()), public);
+        // Sealed, saved again, turned off and on: the same pair.
+        cfg[SIGNING_KEY_FIELD] = json!(ENVELOPE);
         assert!(!ensure_identity_key(&mut cfg));
         cfg["forward_identity_headers"] = json!(false);
         assert!(!ensure_identity_key(&mut cfg));
         cfg["forward_identity_headers"] = json!(true);
         assert!(!ensure_identity_key(&mut cfg));
         assert_eq!(identity_public_key(&cfg).unwrap(), public);
+    }
+
+    /// A pair of the builds before ADR 015: base64url of 32 bytes.
+    const FORMER_PUBLIC: &str = "11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo";
+    const ENVELOPE: &str = "v1:QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVo=";
+
+    fn former_pair() -> serde_json::Value {
+        json!({
+            "forward_identity_headers": true,
+            SIGNING_KEY_FIELD: ENVELOPE,
+            PUBLIC_KEY_FIELD: FORMER_PUBLIC,
+        })
+    }
+
+    /// SECURITY (ADR 015): no visit is opened with a former Ed25519-only
+    /// pair, the page does not offer its public key, and the next save
+    /// replaces the two halves of the pair, never one.
+    #[test]
+    fn attack_a_former_ed25519_pair_is_rejected_then_replaced_whole() {
+        let mut cfg = former_pair();
+        assert!(identity_key_blob(&cfg).is_err());
+        assert!(identity_public_key(&cfg).is_none());
+        assert!(identity_key_fingerprint(&cfg).is_none());
+        let before = cfg.clone();
+        assert!(ensure_identity_key(&mut cfg));
+        assert_ne!(cfg[SIGNING_KEY_FIELD], before[SIGNING_KEY_FIELD]);
+        assert!(identity_public_key(&cfg).is_some());
+        let seal = seal_audit_details(1, &before, &cfg);
+        assert_eq!(seal["former_key_replaced"], true);
+        let save = forwarding_audit_details("a", Some(&before), &cfg, true).unwrap();
+        assert_eq!(save["former_key_replaced"], true);
+        // Forwarding off: removed, so that `migrate-mcp-secrets` passes once
+        // the asset is saved.
+        let mut off = former_pair();
+        off["forward_identity_headers"] = json!(false);
+        assert!(!ensure_identity_key(&mut off));
+        assert!(off.get(SIGNING_KEY_FIELD).is_none() && off.get(PUBLIC_KEY_FIELD).is_none());
+    }
+
+    /// SECURITY: somebody who can write in the database puts a pair of
+    /// their own there, the seed in clear. Sealing it would make it the
+    /// asset's key: it is replaced, forwarding on or off, by the page, by a
+    /// visit or by the API.
+    #[test]
+    fn attack_a_seed_written_in_clear_is_rejected_never_sealed() {
+        let planted = CompositeSigningKey::from_seed(&[3; 64]);
+        let seed = STANDARD.encode(planted.to_seed().as_slice());
+        let public = URL_SAFE_NO_PAD.encode(planted.public_key().to_bytes());
+        for forwards in [true, false] {
+            let stored = json!({
+                "forward_identity_headers": forwards,
+                SIGNING_KEY_FIELD: seed,
+                PUBLIC_KEY_FIELD: public,
+            });
+            let mut cfg = stored.clone();
+            assert_eq!(ensure_identity_key(&mut cfg), forwards);
+            assert_ne!(cfg.get(SIGNING_KEY_FIELD), stored.get(SIGNING_KEY_FIELD));
+            assert_ne!(cfg.get(PUBLIC_KEY_FIELD), stored.get(PUBLIC_KEY_FIELD));
+            if forwards {
+                let line = seal_audit_details(1, &stored, &cfg);
+                assert_eq!(line["former_key_replaced"], true);
+                // The one just made is not taken for the planted one.
+                let made = cfg.clone();
+                forget_a_stored_clear_seed(&mut cfg, &stored);
+                assert_eq!(cfg, made);
+            }
+            let mut by_api = stored.clone();
+            forget_a_stored_clear_seed(&mut by_api, &stored);
+            assert_eq!(by_api, json!({"forward_identity_headers": forwards}));
+        }
+        // A sealed one stays.
+        let sealed = json!({SIGNING_KEY_FIELD: ENVELOPE, PUBLIC_KEY_FIELD: public});
+        let mut cfg = sealed.clone();
+        forget_a_stored_clear_seed(&mut cfg, &sealed);
+        assert_eq!(cfg, sealed);
+    }
+
+    /// SECURITY: only the public key is replaced in the database, by a valid
+    /// one. Turning forwarding off and on again must not put its fingerprint
+    /// in the audit log, where an administrator looks for the genuine one.
+    #[test]
+    fn attack_a_planted_public_key_is_never_vouched_for_by_the_audit() {
+        let planted = CompositeSigningKey::from_seed(&[3; 64]).public_key();
+        let planted = json!({
+            "forward_identity_headers": true,
+            SIGNING_KEY_FIELD: ENVELOPE,
+            PUBLIC_KEY_FIELD: URL_SAFE_NO_PAD.encode(planted.to_bytes()),
+        });
+        let mut off = planted.clone();
+        off["forward_identity_headers"] = json!(false);
+        let mut on = planted.clone();
+        assert!(!ensure_identity_key(&mut on));
+        for (before, after) in [(&planted, &off), (&off, &on)] {
+            let line = forwarding_audit_details("a", Some(before), after, false).unwrap();
+            assert!(line[FINGERPRINT_FIELD].is_null(), "{line}");
+        }
+    }
+
+    /// A public key cut, damaged or of another size is no key.
+    #[test]
+    fn a_public_key_that_cannot_verify_is_replaced() {
+        let mut good = json!({"forward_identity_headers": true});
+        ensure_identity_key(&mut good);
+        let key = identity_public_key(&good).unwrap();
+        good[SIGNING_KEY_FIELD] = json!(ENVELOPE);
+        assert!(!ensure_identity_key(&mut good));
+        for bad in ["", "not base64url!", FORMER_PUBLIC, &key[..key.len() - 4]] {
+            let mut cfg = good.clone();
+            cfg[PUBLIC_KEY_FIELD] = json!(bad);
+            assert!(identity_public_key(&cfg).is_none(), "{bad}");
+            assert!(ensure_identity_key(&mut cfg), "{bad}");
+        }
+    }
+
+    /// The fingerprint an administrator compares with the audit log.
+    #[test]
+    fn the_fingerprint_is_the_sha256_of_the_key_bytes() {
+        let mut cfg = json!({"forward_identity_headers": true});
+        ensure_identity_key(&mut cfg);
+        let raw = URL_SAFE_NO_PAD.decode(identity_public_key(&cfg).unwrap());
+        let digest = STANDARD.encode(sha2::Sha256::digest(raw.unwrap()));
+        assert_eq!(
+            identity_key_fingerprint(&cfg),
+            Some(format!("SHA256:{digest}"))
+        );
     }
 
     #[test]
@@ -420,10 +626,14 @@ mod tests {
 
     #[test]
     fn attack_a_key_in_clear_or_missing_is_never_shipped() {
-        let envelope = "v1:QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVo=";
-        let ok = json!({"forward_identity_headers": true, SIGNING_KEY_FIELD: envelope});
-        assert_eq!(identity_key_blob(&ok).unwrap(), envelope.as_bytes());
+        let mut ok = json!({"forward_identity_headers": true});
+        ensure_identity_key(&mut ok);
+        // The pair as it is before the vault seals it.
+        assert!(identity_key_blob(&ok).is_err());
+        ok[SIGNING_KEY_FIELD] = json!(ENVELOPE);
+        assert_eq!(identity_key_blob(&ok).unwrap(), ENVELOPE.as_bytes());
         for cfg in [
+            json!({"forward_identity_headers": true, SIGNING_KEY_FIELD: ENVELOPE}),
             json!({"forward_identity_headers": true}),
             json!({"forward_identity_headers": true, SIGNING_KEY_FIELD: ""}),
             json!({"forward_identity_headers": true, SIGNING_KEY_FIELD: "CQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQk="}),
@@ -434,29 +644,32 @@ mod tests {
     }
 
     /// Wire: the sealing of a legacy key and its correction carry the
-    /// public key, never the seed; literals frozen.
+    /// fingerprint of the public key, never the seed; literals frozen.
     #[test]
     fn seal_lines_keep_their_wire_shape() {
-        let mut sealed = json!({"forward_identity_headers": true});
+        let before = json!({"forward_identity_headers": true});
+        let mut sealed = before.clone();
         assert!(ensure_identity_key(&mut sealed));
         let seed = sealed[SIGNING_KEY_FIELD].as_str().unwrap().to_string();
-        let d = seal_audit_details(7, &sealed);
+        let d = seal_audit_details(7, &before, &sealed);
         assert_eq!(
             d,
             json!({"action": "mcp_identity_key_sealed", "asset_id": 7,
-                   "identity_public_key": identity_public_key(&sealed)})
+                   "identity_public_key_sha256": identity_key_fingerprint(&sealed),
+                   "former_key_replaced": false})
         );
         assert!(!d.to_string().contains(&seed));
         assert_eq!(
             seal_not_applied_details(&d, "asset_changed"),
             json!({"action": "mcp_identity_key_sealed_not_applied", "asset_id": 7,
-                   "identity_public_key": identity_public_key(&sealed),
+                   "identity_public_key_sha256": identity_key_fingerprint(&sealed),
+                   "former_key_replaced": false,
                    "reason": "asset_changed"})
         );
     }
 
     #[test]
-    fn a_forwarding_change_is_detailed_with_the_public_key_only() {
+    fn a_forwarding_change_is_detailed_with_the_fingerprint_only() {
         let off = json!({"forward_identity_headers": false});
         let mut on = json!({"forward_identity_headers": true});
         assert!(ensure_identity_key(&mut on));
@@ -468,7 +681,15 @@ mod tests {
             (json!(false), json!(true))
         );
         assert_eq!(d["key_minted"], true);
-        assert_eq!(d[PUBLIC_KEY_FIELD], json!(identity_public_key(&on)));
+        assert!(
+            d[FINGERPRINT_FIELD]
+                .as_str()
+                .unwrap()
+                .starts_with("SHA256:")
+        );
+        assert_eq!(d[FINGERPRINT_FIELD], json!(identity_key_fingerprint(&on)));
+        assert_eq!(d["former_key_replaced"], false);
+        assert!(d.get(PUBLIC_KEY_FIELD).is_none(), "2.6 kB kept out");
         assert!(
             !d.to_string().contains(&seed),
             "the seed never reaches the audit"
@@ -490,15 +711,15 @@ mod tests {
     /// Wire: an auditor reads these details; their shape is frozen.
     #[test]
     fn forwarding_details_shape_is_frozen() {
-        let on = json!({"forward_identity_headers": true, PUBLIC_KEY_FIELD: "PK"});
+        let on = json!({"forward_identity_headers": true});
         let d = forwarding_audit_details("a-1", None, &on, false).unwrap();
         assert_eq!(
             d.to_string(),
-            r#"{"action":"mcp_forward_identity","asset":"a-1","forward_identity":true,"identity_public_key":"PK","key_minted":false,"was":false}"#
+            r#"{"action":"mcp_forward_identity","asset":"a-1","former_key_replaced":false,"forward_identity":true,"identity_public_key_sha256":null,"key_minted":false,"was":false}"#
         );
         assert_eq!(
             forwarding_not_applied_details(&d, "asset_changed").to_string(),
-            r#"{"action":"mcp_forward_identity_not_applied","asset":"a-1","forward_identity":true,"identity_public_key":"PK","key_minted":false,"reason":"asset_changed","was":false}"#
+            r#"{"action":"mcp_forward_identity_not_applied","asset":"a-1","former_key_replaced":false,"forward_identity":true,"identity_public_key_sha256":null,"key_minted":false,"reason":"asset_changed","was":false}"#
         );
     }
 
