@@ -94,19 +94,27 @@
                   if (!el.disabled) { el.name = el.dataset.realName; }
               });
           "
+          {# Read by the expression below, never written into it. #}
+          data-port="{{ form.port }}"
+          data-asset-type="{{ form.asset_type }}"
+          data-auth-type="{{ form.ssh_auth_type.as_deref().unwrap_or("password") }}"
+          data-rdp-auth-mode="{% if ntlm_denied %}{{ form.rdp_auth_mode.as_deref().unwrap_or("kerberos") }}{% else %}{{ form.rdp_auth_mode.as_deref().unwrap_or("ntlm") }}{% endif %}"
+          data-key-source="{{ form.ssh_key_source.as_deref().unwrap_or("generated") }}"
+          data-username="{{ form.ssh_username.as_deref().unwrap_or("root") }}"
+          data-route-mode="{{ form.db_route_mode.as_deref().unwrap_or("direct_tls") }}"
           x-data="{
               defaults: { ssh: 22, rdp: 3389, iacs_modbus: 502, iacs_opcua: 4840, iacs_profinet: 34962, iacs_iec104: 2404, iacs_enip: 44818, iacs_bacnet_sc: 443, iacs_dnp3: 20000, iacs_iec61850: 102, mcp: 443, mysql: 3306, postgres: 5432 },
               usernameDefaults: { ssh: 'root', rdp: 'Administrator' },
-              port: {{ form.port }},
-              assetType: '{{ form.asset_type }}',
-              authType: '{{ form.ssh_auth_type.as_deref().unwrap_or("password") }}',
-              rdpAuthMode: '{% if ntlm_denied %}{{ form.rdp_auth_mode.as_deref().unwrap_or("kerberos") }}{% else %}{{ form.rdp_auth_mode.as_deref().unwrap_or("ntlm") }}{% endif %}',
-              keySource: '{{ form.ssh_key_source.as_deref().unwrap_or("generated") }}',
-              username: '{{ form.ssh_username.as_deref().unwrap_or("root") }}',
+              port: Number($el.dataset.port),
+              assetType: $el.dataset.assetType,
+              authType: $el.dataset.authType,
+              rdpAuthMode: $el.dataset.rdpAuthMode,
+              keySource: $el.dataset.keySource,
+              username: $el.dataset.username,
               submitError: '',
               get isIacs() { return this.assetType.startsWith('iacs_'); },
               get isIacsTcp() { return this.assetType === 'iacs_tcp'; },
-              dbRouteMode: '{{ form.db_route_mode.as_deref().unwrap_or("direct_tls") }}',
+              dbRouteMode: $el.dataset.routeMode,
               get isMcp() { return this.assetType === 'mcp'; },
               get isSql() { return this.assetType === 'mysql' || this.assetType === 'postgres'; },
               get dbUsesGateway() { return this.dbRouteMode !== 'direct_tls'; },

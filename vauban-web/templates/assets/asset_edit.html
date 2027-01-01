@@ -167,8 +167,9 @@
            disabled, so the browser does not send them. #}
         {% if let Some(route) = asset.sql_route %}
         <div class="bg-white dark:bg-gray-800 shadow rounded-lg overflow-hidden" data-testid="sql-route-block"
+             data-route-mode="{{ route.mode }}"
              x-data="{
-                 dbRouteMode: '{{ route.mode }}' || 'direct_tls',
+                 dbRouteMode: $el.dataset.routeMode || 'direct_tls',
                  get dbUsesGateway() { return this.dbRouteMode !== 'direct_tls'; },
                  get dbUsesTls() { return this.dbRouteMode !== 'ssh_loopback'; }
              }">
@@ -247,11 +248,15 @@
         {% if !asset.is_iacs %}
         <!-- Authentication Settings (SSH/RDP only; protocol immutable after creation). -->
         <div class="bg-white dark:bg-gray-800 shadow rounded-lg overflow-hidden"
+             data-asset-type="{{ asset.asset_type }}"
+             data-auth-type="{{ asset.ssh_auth_type }}"
+             data-rdp-auth-mode="{{ asset.rdp_auth_mode }}"
+             data-key-source="{{ asset.ssh_key_source }}"
              x-data="{
-                 assetType: '{{ asset.asset_type }}',
-                 authType: '{{ asset.ssh_auth_type }}',
-                 rdpAuthMode: '{{ asset.rdp_auth_mode }}',
-                 keySource: '{{ asset.ssh_key_source }}' || 'existing'
+                 assetType: $el.dataset.assetType,
+                 authType: $el.dataset.authType,
+                 rdpAuthMode: $el.dataset.rdpAuthMode,
+                 keySource: $el.dataset.keySource || 'existing'
              }"
              x-effect="if (assetType === 'rdp' && authType !== 'password') { authType = 'password' }">
             <div class="px-4 py-5 sm:px-6 border-b border-gray-200 dark:border-gray-700">

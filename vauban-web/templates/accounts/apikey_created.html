@@ -15,7 +15,8 @@
                        the key is shown exactly once, so a one-click copy
                        (double-square icon, check feedback) matters. #}
                     <button type="button"
-                            @click="navigator.clipboard.writeText('{{ key }}'); copied = true; setTimeout(() => copied = false, 2000)"
+                            data-copy="{{ key }}"
+                            @click="navigator.clipboard.writeText($el.dataset.copy); copied = true; setTimeout(() => copied = false, 2000)"
                             class="p-2 text-green-700 hover:text-green-600 dark:text-green-300 dark:hover:text-green-200 focus:outline-none focus:ring-2 focus:ring-vauban-500 rounded"
                             title="Copy to clipboard">
                         <!-- Copy icon (double square) -->

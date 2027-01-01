@@ -342,7 +342,7 @@ async fn edit_form_round_trips_the_route_and_moves_the_revision() {
     // The page shows the stored route.
     let page = admin.get(app, &edit_path).await;
     assert!(page.contains(r#"data-testid="sql-route-block""#));
-    assert!(page.contains("dbRouteMode: 'direct_tls'"));
+    assert!(page.contains(r#"data-route-mode="direct_tls""#));
     assert!(page.contains(r#"value="db01.contoso.com""#));
     assert!(page.contains(&pin));
     assert!(page.contains("BEGIN CERTIFICATE"));

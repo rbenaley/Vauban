@@ -8,7 +8,7 @@
 {% endblock %}
 
 {% block content %}
-<div class="space-y-4" x-data="sshTerminal('{{ session_id }}')">
+<div class="space-y-4" data-session-id="{{ session_id }}" x-data="sshTerminal($el.dataset.sessionId)">
     <!-- Terminal header -->
     <div class="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
         <div class="flex items-center gap-3 sm:gap-4 min-w-0">
@@ -26,7 +26,8 @@
             <button type="button"
                     data-testid="terminal-sftp-btn"
                     title="File transfer with your own SFTP client"
-                    @click="$store.sftpModal.open('/sessions/terminal/{{ session_id }}/sftp-mandate', 'this terminal')"
+                    data-sftp-url="/sessions/terminal/{{ session_id }}/sftp-mandate"
+                    @click="$store.sftpModal.open($el.dataset.sftpUrl, 'this terminal')"
                     class="px-3 py-1.5 text-sm bg-teal-600 hover:bg-teal-700 text-white rounded-md">
                 SFTP
             </button>

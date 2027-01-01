@@ -182,3 +182,30 @@ fn watchdog_uses_linked_group_keys() {
         "watchdog_loop must take &mut PipeStore"
     );
 }
+
+/// One place alone reads the exit of any child, and gives it to the restart
+/// policy. Elsewhere, a `waitpid(-1)` would lose the exit of a service
+/// nobody then restarts.
+#[test]
+fn only_the_reaper_waits_for_any_child() {
+    let prod = prod_source();
+    assert_eq!(prod.matches("waitpid(Pid::from_raw(-1)").count(), 1);
+    let reaper = fn_body(SUPERVISOR_MAIN, "fn reap_children(");
+    assert!(reaper.contains("waitpid(Pid::from_raw(-1)"));
+    let linked = fn_body(SUPERVISOR_MAIN, "fn respawn_linked_group(");
+    assert!(linked.contains("mcp_watchdog::reap(service_key, pid)"));
+}
+
+/// Nobody signals a service without looking at its pid first.
+#[test]
+fn a_service_is_signalled_only_when_it_runs() {
+    for name in ["fn kill_and_respawn(", "fn drain_and_restart("] {
+        let body = fn_body(SUPERVISOR_MAIN, name);
+        let guard = body
+            .find("mcp_watchdog::is_stopped(state)")
+            .unwrap_or_else(|| panic!("{name} must refuse a stopped service"));
+        for act in ["kill(pid", "state.channel.send("] {
+            assert!(body.find(act).is_none_or(|at| guard < at), "{name} {act}");
+        }
+    }
+}

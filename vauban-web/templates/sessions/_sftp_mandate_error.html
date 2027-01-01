@@ -5,7 +5,8 @@
     {% if request_access %}
     <div class="mt-2">
         <button type="button"
-                @click="$store.sftpModal.close(); $store.accessModal.openFor('{{ asset_uuid }}', 'ssh', false, 'sftp')"
+                data-request-uuid="{{ asset_uuid }}"
+                @click="$store.sftpModal.close(); $store.accessModal.openFor($el.dataset.requestUuid, 'ssh', false, 'sftp')"
                 class="inline-flex items-center rounded-md bg-white dark:bg-gray-700 px-2.5 py-1.5 text-xs font-semibold text-gray-900 dark:text-white shadow-sm ring-1 ring-inset ring-gray-300 dark:ring-gray-600 hover:bg-gray-50 dark:hover:bg-gray-600">
             Request SFTP access
         </button>

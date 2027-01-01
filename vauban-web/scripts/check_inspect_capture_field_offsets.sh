@@ -47,12 +47,12 @@ if ! grep -q 'data-field=' "${HEX}"; then
 fi
 
 # Both partials MUST share the SAME Alpine highlight binding
-# (`highlight === '...'`), otherwise the hover propagation breaks.
-if ! grep -q "highlight === '" "${DETAIL}"; then
+# (`highlight === $el.dataset.field`), otherwise the hover propagation breaks.
+if ! grep -qF 'highlight === $el.dataset.field' "${DETAIL}"; then
     echo "[lint] _packet_detail.html missing Alpine highlight binding" >&2
     exit 1
 fi
-if ! grep -q "highlight === '" "${HEX}"; then
+if ! grep -qF 'highlight === $el.dataset.field' "${HEX}"; then
     echo "[lint] _hex_dump.html missing Alpine highlight binding" >&2
     exit 1
 fi

@@ -30,9 +30,9 @@
         <ul class="text-sm space-y-0.5">
             {% for n in detail.tree %}
             <li data-field="{{ n.field_id }}"
-                @mouseenter="highlight = '{{ n.field_id }}'"
+                @mouseenter="highlight = $el.dataset.field"
                 @mouseleave="highlight = null"
-                :class="highlight === '{{ n.field_id }}' ? 'bg-amber-200/60 dark:bg-amber-700/40 rounded' : ''"
+                :class="highlight === $el.dataset.field ? 'bg-amber-200/60 dark:bg-amber-700/40 rounded' : ''"
                 class="py-0.5 px-1"
                 style="padding-left: {{ n.indent_px }}px">
                 {% if n.is_parent %}

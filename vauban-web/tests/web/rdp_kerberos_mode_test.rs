@@ -193,7 +193,7 @@ async fn test_edit_form_renders_stored_auth_mode() {
         "rdp_auth_mode dropdown must be present in the edit form"
     );
     assert!(
-        body.contains("rdpAuthMode: 'kerberos_restricted_admin'"),
+        body.contains(r#"data-rdp-auth-mode="kerberos_restricted_admin""#),
         "the stored Kerberos mode must seed the Alpine x-model binding"
     );
 
@@ -1097,7 +1097,7 @@ async fn test_edit_form_renders_stored_standard_kerberos_mode() {
         .await;
     assert_status(&response, 200);
     assert!(
-        response.text().contains("rdpAuthMode: 'kerberos'"),
+        response.text().contains(r#"data-rdp-auth-mode="kerberos""#),
         "the stored standard Kerberos mode must seed the x-model binding"
     );
 

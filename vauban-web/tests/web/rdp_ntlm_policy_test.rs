@@ -243,7 +243,7 @@ async fn test_forms_disable_the_ntlm_option_under_deny_policy() {
         r#"<option value="ntlm" disabled>Password / NTLMv2 (forbidden by policy)</option>"#
     ));
     assert!(body.contains("data-ntlm-denied-notice"));
-    assert!(body.contains("rdpAuthMode: 'kerberos'"));
+    assert!(body.contains(r#"data-rdp-auth-mode="kerberos""#));
 }
 
 /// Under the default policy the forms are unchanged.
@@ -268,7 +268,7 @@ async fn test_forms_keep_the_ntlm_option_under_default_policy() {
     let body = page.text();
     assert!(body.contains(r#"<option value="ntlm">Password / NTLMv2</option>"#));
     assert!(!body.contains("data-ntlm-denied-notice"));
-    assert!(body.contains("rdpAuthMode: 'ntlm'"));
+    assert!(body.contains(r#"data-rdp-auth-mode="ntlm""#));
 }
 
 /// Source pins: where the policy sits in `connect_rdp`.

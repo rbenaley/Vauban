@@ -2598,6 +2598,34 @@ mod tests {
         ));
     }
 
+    /// Attack: a service that sends audit lines asks the audit to stop. None
+    /// of their channels leads to `handle_control`.
+    #[test]
+    fn attack_a_peer_cannot_stop_the_audit() {
+        let (web, web_side) = IpcChannel::pair().unwrap();
+        let (_supervisor, broker) = IpcChannel::pair().unwrap();
+        let mut state = ServiceState::default();
+        for ctrl in [ControlMessage::Shutdown, ControlMessage::Drain] {
+            web.send(&Message::Control(ctrl)).unwrap();
+        }
+        drain_web_audit_channel(Some(&web_side), &broker, None, &mut state);
+        assert!(!state.shutdown_requested && !state.draining);
+        assert!(web.try_recv().is_err(), "no answer");
+
+        let src = include_str!("main.rs");
+        let prod = src.split("\nmod tests {").next().unwrap();
+        assert_eq!(
+            prod.matches("handle_control(").count(),
+            2,
+            "its own and one call"
+        );
+        assert_eq!(
+            prod.matches("handle_message(\n").count(),
+            2,
+            "the supervisor's channel"
+        );
+    }
+
     #[test]
     fn test_handle_control_drain() {
         let (supervisor, service) = IpcChannel::pair().unwrap();

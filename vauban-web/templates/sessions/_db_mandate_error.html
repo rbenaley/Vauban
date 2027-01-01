@@ -5,7 +5,9 @@
     {% if let Some(protocol) = request_protocol %}
     <div class="mt-2">
         <button type="button"
-                @click="$store.dbModal.close(); $store.accessModal.open('{{ asset_uuid }}', '{{ protocol }}', false)"
+                data-request-uuid="{{ asset_uuid }}"
+                data-protocol="{{ protocol }}"
+                @click="$store.dbModal.close(); $store.accessModal.open($el.dataset.requestUuid, $el.dataset.protocol, false)"
                 class="inline-flex items-center rounded-md bg-white dark:bg-gray-700 px-2.5 py-1.5 text-xs font-semibold text-gray-900 dark:text-white shadow-sm ring-1 ring-inset ring-gray-300 dark:ring-gray-600 hover:bg-gray-50 dark:hover:bg-gray-600">
             Request SQL access
         </button>

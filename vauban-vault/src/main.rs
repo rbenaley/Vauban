@@ -503,7 +503,12 @@ fn handle_peer_message(
     peer_name: &str,
 ) -> Result<()> {
     match msg {
-        Message::Control(ctrl) => handle_control(channel, state, ctrl),
+        // Only the supervisor drives this service: a peer that could send
+        // `Shutdown` would close every secret of the bastion.
+        Message::Control(_) => {
+            deny_vault_request(channel, state, &msg, peer_name);
+            Ok(())
+        }
         // VAU-002: authorize on the supervisor-attested channel label BEFORE
         // any crypto. `peer_name` is the label the vault assigned the channel
         // at init from the env-var suffix the supervisor set; it is not
@@ -1014,6 +1019,43 @@ mod tests {
     // with a supervisor-attested peer label, and read the response on the
     // client end. This demonstrates the capability matrix is enforced exactly
     // where a compromised peer would cross the pipe.
+
+    /// Attack: any service of the bastion asks the vault to stop or to drain.
+    /// Only the supervisor is obeyed: without the vault no session opens.
+    #[test]
+    fn attack_a_peer_cannot_stop_the_vault() {
+        let peers = [
+            "web",
+            "auth",
+            "audit",
+            "access",
+            "proxy_ssh",
+            "proxy_rdp",
+            "proxy_mcp",
+            "proxy_db",
+            "proxy_iacs",
+            "nobody",
+        ];
+        for peer in peers {
+            let (client, service) = IpcChannel::pair().unwrap();
+            let mut state = test_state();
+            for ctrl in [
+                ControlMessage::Shutdown,
+                ControlMessage::Drain,
+                ControlMessage::Ping { seq: 1 },
+            ] {
+                handle_peer_message(&service, &mut state, Message::Control(ctrl), peer).unwrap();
+            }
+            assert!(!state.shutdown_requested && !state.draining, "{peer}");
+            assert_eq!(state.requests_denied, 3, "{peer}");
+            assert!(client.try_recv().is_err(), "{peer} reads no answer");
+        }
+        let (_supervisor, service) = IpcChannel::pair().unwrap();
+        let mut state = test_state();
+        let stop = Message::Control(ControlMessage::Shutdown);
+        handle_supervisor_message(&service, &mut state, stop).unwrap();
+        assert!(state.shutdown_requested, "the supervisor is obeyed");
+    }
 
     /// E2E: a `web` channel may encrypt then decrypt an org secret (round-trip).
     /// `web` can no longer decrypt `credentials` (7b917940): only encrypt.

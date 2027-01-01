@@ -51,11 +51,15 @@
        ----------------------------------------------------------------#}
     <div class="bg-white dark:bg-gray-800 shadow rounded-lg p-4 sm:p-6"
          data-testid="iacs-tunnel-status-card"
+         data-status="{{ session_status }}"
+         data-session-uuid="{{ session_uuid }}"
+         data-remaining="{{ self.countdown_seed() }}"
+         data-ttl="{{ self.ttl_seed() }}"
          x-data="iacsTunnelStatus({
-                    initialStatus: '{{ session_status }}',
-                    sessionUuid: '{{ session_uuid }}',
-                    remainingSeconds: {{ self.countdown_seed() }},
-                    ttlSeconds: {{ self.ttl_seed() }},
+                    initialStatus: $el.dataset.status,
+                    sessionUuid: $el.dataset.sessionUuid,
+                    remainingSeconds: Number($el.dataset.remaining),
+                    ttlSeconds: Number($el.dataset.ttl),
                  })"
          x-init="init()">
         <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
@@ -160,7 +164,8 @@
             instead of the default port {{ target_port }}).
         </p>
         {% endif %}
-        <div x-data="{ cmd: '{{ self.ssh_command()|escape }}', copied: false,
+        <div data-copy="{{ self.ssh_command() }}"
+             x-data="{ cmd: $el.dataset.copy, copied: false,
                        copy() {
                          const restore = () => { this.copied = true; setTimeout(() => this.copied = false, 1500); };
                          if (navigator.clipboard && window.isSecureContext) {

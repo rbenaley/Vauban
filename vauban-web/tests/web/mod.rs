@@ -172,6 +172,7 @@ pub mod mcp_ws_signal_e2e_test;
 pub mod mfa_audit_critical_pins_test;
 pub mod mfa_setup_vau008_test;
 pub mod mfa_test;
+pub mod no_alpine_interpolation_test;
 pub mod no_inline_event_handlers_test;
 pub mod pages_test;
 pub mod pin_csrf_test;

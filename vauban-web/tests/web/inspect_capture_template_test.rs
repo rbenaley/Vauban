@@ -240,7 +240,8 @@ fn packet_detail_uses_alpine_x_data_for_highlight() {
         "Alpine x-data must drive the tree<->hex highlight"
     );
     assert!(
-        html.contains("@mouseenter=\"highlight = 'modbus.function'\""),
+        html.contains("data-field=\"modbus.function\"")
+            && html.contains("@mouseenter=\"highlight = $el.dataset.field\""),
         "hover binds highlight"
     );
 }

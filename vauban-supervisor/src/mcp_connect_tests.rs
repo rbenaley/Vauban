@@ -469,11 +469,110 @@ fn limit_a_proxy_that_never_answers_is_stopped_alone() {
         "restarted, within the limit"
     );
     state.respawn_count = 3;
-    assert!(!left("web", &mut state), "a rule of the MCP proxy only");
     assert!(process.try_wait().unwrap().is_none());
     assert!(left("proxy_mcp", &mut state));
     assert_eq!(state.pid, 0);
     assert!(!process.wait().unwrap().success(), "stopped by a signal");
+}
+
+/// The hourly limit holds for every service: web or the vault answering no
+/// more is stopped too, instead of being restarted without end.
+#[test]
+fn limit_any_service_past_its_restarts_is_stopped_alone() {
+    for key in ["web", "vault", "proxy_ssh", "audit"] {
+        let mut process = tests::standing_process();
+        let (mut state, _side) = child(key, process.id() as i32);
+        (state.missed_heartbeats, state.respawn_count) = (3, 2);
+        assert!(!mcp_watchdog::left_alone(key, &mut state, 3, 3), "{key}");
+        state.respawn_count = 3;
+        assert!(mcp_watchdog::left_alone(key, &mut state, 3, 3), "{key}");
+        assert_eq!(state.pid, 0, "{key}");
+        assert!(!process.wait().unwrap().success(), "{key}: by a signal");
+    }
+}
+
+/// To the system, pid 0 is the group of the supervisor and -1 is everybody.
+#[test]
+fn attack_a_signal_for_a_stopped_service_reaches_nobody() {
+    for pid in [0, -1, -2, i32::MIN] {
+        assert!(!mcp_watchdog::signal(pid, Signal::SIGTERM), "{pid}");
+        mcp_watchdog::reap("vault", pid);
+    }
+    let mut process = tests::standing_process();
+    assert!(mcp_watchdog::signal(process.id() as i32, Signal::SIGKILL));
+    process.wait().unwrap();
+}
+
+/// A stopped service is neither drained nor killed, even when asked to.
+#[test]
+fn a_stopped_service_is_not_drained_nor_killed() {
+    let config = SupervisorConfig::load_from_dir_with_env(
+        &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../config"),
+        crate::config::Environment::Development,
+    )
+    .unwrap();
+    for pid in [0, -1] {
+        let (mut state, side) = child("vault", pid);
+        kill_and_respawn(&mut state, &config, None, -1, None, None);
+        drain_and_restart(&mut state, &config, None, -1, None, None);
+        assert_eq!((state.pid, state.respawn_count), (pid, 0));
+        assert!(side.try_recv().is_err(), "told nothing");
+    }
+}
+
+/// Only the killed process is waited for: the exit of another service stays
+/// to be read by the one that restarts it.
+#[test]
+fn a_linked_restart_never_takes_the_exit_of_another_service() {
+    let (killed, other) = (tests::standing_process(), tests::standing_process());
+    let pids = [killed.id() as i32, other.id() as i32];
+    for pid in pids {
+        assert!(mcp_watchdog::signal(pid, Signal::SIGKILL));
+    }
+    mcp_watchdog::reap("proxy_ssh", pids[0]);
+    assert_eq!(
+        waitpid(Pid::from_raw(pids[0]), None),
+        Err(nix::errno::Errno::ECHILD),
+        "reaped"
+    );
+    assert!(matches!(
+        waitpid(Pid::from_raw(pids[1]), None),
+        Ok(WaitStatus::Signaled(pid, _, _)) if pid.as_raw() == pids[1]
+    ));
+}
+
+/// The supervisor's own loop with services stopped for good, in a group or
+/// not, that missed every heartbeat: nothing is signalled for them (it would
+/// stop this very process), and SSH goes on.
+#[test]
+fn limit_a_stopped_service_never_stops_the_bastion() {
+    let mut children = HashMap::new();
+    let mut silent = Vec::new();
+    for key in ["vault", "access", "audit", "auth", "web", "proxy_iacs"] {
+        let (mut stopped, side) = child(key, 0);
+        stopped.missed_heartbeats = 9;
+        children.insert(key.to_string(), stopped);
+        silent.push(side);
+    }
+    let (mut ssh, side) = child("proxy_ssh", 0);
+    let process = tests::standing_process();
+    ssh.pid = process.id() as i32;
+    children.insert("proxy_ssh".to_string(), ssh);
+    let (said, read) = std::sync::mpsc::channel();
+    let running = service("proxy_ssh", side, process, said);
+    let (held, all) = run_the_loop(&mut children, read, |read| pings(read, "proxy_ssh") >= 5);
+    assert!(held, "SSH is served: {all:?}");
+    assert!(
+        running.join().unwrap().wait().is_err(),
+        "reaped at the stop"
+    );
+    assert!(children.values().all(|c| c.respawn_count == 0));
+    for side in silent {
+        assert!(
+            side.try_recv().is_err(),
+            "a stopped service is told nothing"
+        );
+    }
 }
 
 /// The directory of a tunnel identity, and its two files.

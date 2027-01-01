@@ -165,8 +165,9 @@ mod tests {
         .render()
         .unwrap();
         assert!(with_request.contains("Request SQL access"));
-        assert!(with_request.contains(
-            "$store.accessModal.open('0b0b0b0b-0000-4000-8000-000000000001', 'postgres', false)"
-        ));
+        assert!(
+            with_request.contains(r#"data-request-uuid="0b0b0b0b-0000-4000-8000-000000000001""#)
+        );
+        assert!(with_request.contains(r#"data-protocol="postgres""#));
     }
 }

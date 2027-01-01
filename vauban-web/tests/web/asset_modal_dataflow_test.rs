@@ -117,16 +117,16 @@ fn justify_modal_uses_htmx_ajax_with_connect_url_from_store() {
 fn asset_list_buttons_call_open_with_per_row_data() {
     assert!(
         ASSET_LIST.contains(
-            "$store.accessModal.open('{{ asset.uuid }}', \
-             '{{ asset.asset_type }}', {{ asset.require_mfa }})"
+            "$store.accessModal.open($el.dataset.requestUuid, \
+             $el.dataset.assetType, $el.dataset.requireMfa === 'true')"
         ),
         "asset_list.html must open the access modal with per-row \
          (asset.uuid, asset.asset_type, asset.require_mfa) (issue #34)"
     );
     assert!(
         ASSET_LIST.contains(
-            "$store.justificationModal.open('{{ asset.uuid }}', \
-             '{{ asset.asset_type }}', {{ asset.require_mfa }}, "
+            "$store.justificationModal.open($el.dataset.connectUuid, \
+             $el.dataset.assetType, $el.dataset.requireMfa === 'true', "
         ),
         "asset_list.html must open the justification modal with \
          per-row (asset.uuid, asset.asset_type, asset.require_mfa)"
@@ -356,7 +356,7 @@ fn iacs_assets_can_file_an_access_request() {
     );
     assert!(iacs_branch.contains("data-testid=\"request-iacs-btn\""));
     assert!(iacs_branch.contains(
-        "$store.accessModal.open('{{ asset.uuid }}', '{{ asset.asset_type }}', {{ asset.require_mfa }})"
+        "$store.accessModal.open($el.dataset.requestUuid, $el.dataset.assetType, $el.dataset.requireMfa === 'true')"
     ));
     // Request comes before the Connect form in the branch.
     let request = iacs_branch.find("request-iacs-btn").unwrap_or(usize::MAX);

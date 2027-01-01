@@ -190,16 +190,13 @@ async fn get_status_page(app: &TestApp, session_uuid: Uuid, token: &str) -> Stri
     resp.text()
 }
 
-/// Extract the numeric `remainingSeconds:` Alpine seed from the
-/// rendered page.
+/// Extract the remaining seconds the page hands to Alpine.
 fn extract_seed(body: &str) -> i64 {
     let idx = body
-        .find("remainingSeconds: ")
-        .expect("page must carry the remainingSeconds Alpine seed");
-    let tail = &body[idx + "remainingSeconds: ".len()..];
-    let end = tail
-        .find([',', '\n'])
-        .expect("seed must be comma/newline terminated");
+        .find("data-remaining=\"")
+        .expect("page must carry the countdown seed");
+    let tail = &body[idx + "data-remaining=\"".len()..];
+    let end = tail.find('"').expect("the attribute must be closed");
     tail[..end]
         .trim()
         .parse()
@@ -336,7 +333,7 @@ async fn countdown_is_zero_past_deadline_and_watchdog_reaps_the_same_row() {
         "an expired session must not render the countdown slot"
     );
     assert!(
-        body_after.contains("remainingSeconds: -1"),
+        body_after.contains(r#"data-remaining="-1""#),
         "an expired session must seed the -1 sentinel"
     );
 }
@@ -363,7 +360,7 @@ async fn countdown_absent_for_tunnel_active_row() {
          only governs the waiting_client window)"
     );
     assert!(
-        body.contains("remainingSeconds: -1"),
+        body.contains(r#"data-remaining="-1""#),
         "tunnel_active must seed the -1 sentinel so the Alpine \
          component never starts the countdown timer"
     );

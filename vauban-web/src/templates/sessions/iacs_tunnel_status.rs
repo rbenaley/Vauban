@@ -346,7 +346,7 @@ mod tests {
             "waiting_client with an enabled TTL must render the countdown slot"
         );
         assert!(
-            html.contains("remainingSeconds: 272"),
+            html.contains(r#"data-remaining="272""#),
             "Alpine seed must carry the server-computed remaining seconds"
         );
         assert!(
@@ -361,7 +361,7 @@ mod tests {
         t.waiting_countdown_seconds = None;
         let html = t.render().expect("render must succeed");
         assert!(
-            html.contains("remainingSeconds: -1"),
+            html.contains(r#"data-remaining="-1""#),
             "disabled countdown must seed the -1 sentinel so the client never starts the timer"
         );
         assert!(
@@ -377,7 +377,7 @@ mod tests {
         let mut t = make_template();
         t.waiting_countdown_seconds = Some(0);
         let html = t.render().expect("render must succeed");
-        assert!(html.contains("remainingSeconds: 0"));
+        assert!(html.contains(r#"data-remaining="0""#));
         assert!(html.contains("0:00"));
     }
 

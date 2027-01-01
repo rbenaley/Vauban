@@ -384,15 +384,23 @@ mod tests {
         }
     }
 
+    /// The Connect button opens the modal for this asset.
+    fn assert_connects(html: &str, kind: &str, mfa: bool, justify: bool) {
+        for attribute in [
+            r#"data-connect-uuid="asset-uuid-1""#.to_string(),
+            format!(r#"data-asset-type="{kind}""#),
+            format!(r#"data-require-mfa="{mfa}""#),
+            format!(r#"data-justify="{justify}""#),
+            r#"@click="$store.justificationModal.open($el.dataset.connectUuid,"#.to_string(),
+        ] {
+            assert!(html.contains(&attribute), "{attribute}");
+        }
+    }
+
     #[test]
     fn test_connect_opens_the_justification_modal_when_required() {
         let html = render_requests(vec![approved("ssh")], true, false, false);
-        assert!(
-            html.contains(
-                "$store.justificationModal.open(&#39;asset-uuid-1&#39;, &#39;ssh&#39;, false, true)"
-            ) || html
-                .contains("$store.justificationModal.open('asset-uuid-1', 'ssh', false, true)")
-        );
+        assert_connects(&html, "ssh", false, true);
         assert!(!html.contains(r#"hx-post="/assets/asset-uuid-1/connect""#));
     }
 
@@ -401,17 +409,13 @@ mod tests {
         let mut item = approved("rdp");
         item.require_mfa = true;
         let html = render_requests(vec![item], false, false, false);
-        assert!(
-            html.contains("$store.justificationModal.open('asset-uuid-1', 'rdp', true, false)")
-        );
+        assert_connects(&html, "rdp", true, false);
     }
 
     #[test]
     fn test_connect_for_mcp_always_goes_through_the_modal() {
         let html = render_requests(vec![approved("mcp")], false, false, false);
-        assert!(
-            html.contains("$store.justificationModal.open('asset-uuid-1', 'mcp', false, true)")
-        );
+        assert_connects(&html, "mcp", false, true);
     }
 
     #[test]

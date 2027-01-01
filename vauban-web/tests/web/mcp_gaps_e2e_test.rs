@@ -567,7 +567,7 @@ async fn attack_no_access_is_requested_while_mcp_is_off() {
             .await
             .text();
         assert!(page.contains(&asset.name));
-        let connect = format!("justificationModal.open('{}'", asset.uuid);
+        let connect = format!("data-connect-uuid=\"{}\"", asset.uuid);
         assert_eq!(page.contains(&connect), on);
         assert_eq!(page.contains("mcp-unavailable"), !on);
     }

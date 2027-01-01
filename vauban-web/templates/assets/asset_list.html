@@ -151,7 +151,9 @@
                         <button type="button"
                                 data-testid="request-sftp-btn"
                                 title="SFTP access to this asset requires an approval"
-                                @click="$store.accessModal.openFor('{{ asset.uuid }}', 'ssh', {{ asset.require_mfa }}, 'sftp')"
+                                data-request-uuid="{{ asset.uuid }}"
+                                data-require-mfa="{{ asset.require_mfa }}"
+                                @click="$store.accessModal.openFor($el.dataset.requestUuid, 'ssh', $el.dataset.requireMfa === 'true', 'sftp')"
                                 class="rounded-md bg-white dark:bg-gray-700 px-3 py-1.5 text-sm font-semibold text-amber-700 dark:text-amber-300 shadow-sm ring-1 ring-inset ring-amber-300 dark:ring-amber-700 hover:bg-amber-50 dark:hover:bg-gray-600">
                             Request SFTP
                         </button>
@@ -160,7 +162,8 @@
                                 data-testid="sftp-btn"
                                 data-label="{{ asset.name }}"
                                 title="File transfer with your own SFTP client"
-                                @click="$store.sftpModal.open('/assets/{{ asset.uuid }}/sftp-mandate', $el.dataset.label)"
+                                data-sftp-url="/assets/{{ asset.uuid }}/sftp-mandate"
+                                @click="$store.sftpModal.open($el.dataset.sftpUrl, $el.dataset.label)"
                                 class="rounded-md bg-white dark:bg-gray-700 px-3 py-1.5 text-sm font-semibold text-teal-700 dark:text-teal-300 shadow-sm ring-1 ring-inset ring-teal-300 dark:ring-teal-700 hover:bg-teal-50 dark:hover:bg-gray-600">
                             SFTP
                         </button>
@@ -190,7 +193,10 @@
                             <button type="button"
                                     data-testid="request-sql-btn"
                                     title="SQL access to this asset requires an approval"
-                                    @click="$store.accessModal.open('{{ asset.uuid }}', '{{ asset.asset_type }}', {{ asset.require_mfa }})"
+                                    data-request-uuid="{{ asset.uuid }}"
+                                    data-asset-type="{{ asset.asset_type }}"
+                                    data-require-mfa="{{ asset.require_mfa }}"
+                                    @click="$store.accessModal.open($el.dataset.requestUuid, $el.dataset.assetType, $el.dataset.requireMfa === 'true')"
                                     class="rounded-md bg-amber-600 px-3 py-1.5 text-sm font-semibold text-white shadow-sm hover:bg-amber-500 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-amber-600">
                                 Request
                             </button>
@@ -199,7 +205,8 @@
                                     data-testid="sql-btn"
                                     data-label="{{ asset.name }}"
                                     title="Connect with your own SQL client"
-                                    @click="$store.dbModal.open('/assets/{{ asset.uuid }}/db-mandate', $el.dataset.label)"
+                                    data-db-url="/assets/{{ asset.uuid }}/db-mandate"
+                                    @click="$store.dbModal.open($el.dataset.dbUrl, $el.dataset.label)"
                                     class="rounded-md bg-sky-600 px-3 py-1.5 text-sm font-semibold text-white shadow-sm hover:bg-sky-500 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-sky-600">
                                 SQL access
                             </button>
@@ -233,7 +240,10 @@
                                RDP. connect_iacs enforces it whatever is shown. #}
                             <button type="button"
                                     data-testid="request-iacs-btn"
-                                    @click="$store.accessModal.open('{{ asset.uuid }}', '{{ asset.asset_type }}', {{ asset.require_mfa }})"
+                                    data-request-uuid="{{ asset.uuid }}"
+                                    data-asset-type="{{ asset.asset_type }}"
+                                    data-require-mfa="{{ asset.require_mfa }}"
+                                    @click="$store.accessModal.open($el.dataset.requestUuid, $el.dataset.assetType, $el.dataset.requireMfa === 'true')"
                                     class="rounded-md bg-amber-600 px-3 py-1.5 text-sm font-semibold text-white shadow-sm hover:bg-amber-500 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-amber-600">
                                 Request
                             </button>
@@ -267,13 +277,20 @@
                         {% endif %}
                         {% else if asset.requires_request %}
                         <button type="button"
-                                @click="$store.accessModal.open('{{ asset.uuid }}', '{{ asset.asset_type }}', {{ asset.require_mfa }})"
+                                data-request-uuid="{{ asset.uuid }}"
+                                data-asset-type="{{ asset.asset_type }}"
+                                data-require-mfa="{{ asset.require_mfa }}"
+                                @click="$store.accessModal.open($el.dataset.requestUuid, $el.dataset.assetType, $el.dataset.requireMfa === 'true')"
                                 class="rounded-md bg-amber-600 px-3 py-1.5 text-sm font-semibold text-white shadow-sm hover:bg-amber-500 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-amber-600">
                             Request
                         </button>
                         {% else if require_justification || asset.require_mfa || asset.asset_type == "mcp" %}
                         <button type="button"
-                                @click="$store.justificationModal.open('{{ asset.uuid }}', '{{ asset.asset_type }}', {{ asset.require_mfa }}, {{ require_justification || asset.asset_type == "mcp" }})"
+                                data-connect-uuid="{{ asset.uuid }}"
+                                data-asset-type="{{ asset.asset_type }}"
+                                data-require-mfa="{{ asset.require_mfa }}"
+                                data-justify="{{ require_justification || asset.asset_type == "mcp" }}"
+                                @click="$store.justificationModal.open($el.dataset.connectUuid, $el.dataset.assetType, $el.dataset.requireMfa === 'true', $el.dataset.justify === 'true')"
                                 class="rounded-md bg-vauban-600 px-3 py-1.5 text-sm font-semibold text-white shadow-sm hover:bg-vauban-500 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-vauban-600">
                             Connect
                         </button>

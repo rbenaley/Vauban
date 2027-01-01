@@ -6579,7 +6579,7 @@ async fn test_asset_create_form_default_port_is_22() {
 
     let body = response.text();
     assert!(
-        body.contains("port: 22"),
+        body.contains(r#"data-port="22""#),
         "Default port in Alpine.js x-data should be 22 (SSH)"
     );
 }

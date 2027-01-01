@@ -189,7 +189,7 @@ fn user_zone_list_inlines_request_modal_no_detail_page_link() {
     // Per-row payload: uuid and asset_type must be passed by the
     // button click so the modal opens with the right context.
     assert!(
-        html.contains("'ssh'"),
+        html.contains(r#"data-asset-type="ssh""#),
         "Request button must pass the asset_type literal to the modal store"
     );
 }

@@ -535,8 +535,7 @@ async fn my_requests_connect_is_the_asset_list_connect() {
         .await;
     assert_status(&list, 200);
     let list_body = list.text();
-    let list_uses_modal =
-        list_body.contains(&format!("$store.justificationModal.open('{}'", asset_uuid));
+    let list_uses_modal = list_body.contains(&format!("data-connect-uuid=\"{}\"", asset_uuid));
     assert!(
         list_body.contains(&connect_form) || list_uses_modal,
         "the asset list must offer Connect for the approved asset"
@@ -560,8 +559,8 @@ async fn my_requests_connect_is_the_asset_list_connect() {
         "My Requests and the asset list must offer the same direct Connect form"
     );
     assert_eq!(
-        mine_body.contains(&format!("$store.justificationModal.open('{}'", asset_uuid)),
-        list_body.contains(&format!("$store.justificationModal.open('{}'", asset_uuid)),
+        mine_body.contains(&format!("data-connect-uuid=\"{}\"", asset_uuid)),
+        list_body.contains(&format!("data-connect-uuid=\"{}\"", asset_uuid)),
         "My Requests and the asset list must open the same modal"
     );
     assert!(
@@ -612,7 +611,9 @@ fn my_requests_connect_control_matches_the_asset_list() {
         r#"<form hx-post="/assets/{{ asset.uuid }}/{%- if asset.asset_type == "rdp" -%}connect-rdp{%- else if asset.asset_type == "mcp" -%}connect-mcp{%- else -%}connect{%- endif -%}""#,
         // branch that sends Connect through the modal
         r#"{% else if require_justification || asset.require_mfa || asset.asset_type == "mcp" %}"#,
-        r#"@click="$store.justificationModal.open('{{ asset.uuid }}', '{{ asset.asset_type }}', {{ asset.require_mfa }}, {{ require_justification || asset.asset_type == "mcp" }})""#,
+        r#"data-connect-uuid="{{ asset.uuid }}""#,
+        r#"data-justify="{{ require_justification || asset.asset_type == "mcp" }}""#,
+        r#"@click="$store.justificationModal.open($el.dataset.connectUuid, $el.dataset.assetType, $el.dataset.requireMfa === 'true', $el.dataset.justify === 'true')""#,
         // IACS tunnel form and its gates
         r#"<form hx-post="/assets/{{ asset.uuid }}/connect-iacs""#,
         "{% if iacs_connect_allowed %}",

@@ -686,7 +686,10 @@ async fn e2e_approval_required_then_request_then_mandate() {
     assert!(secret_in(&body).is_none());
     assert!(body.contains("requires an approval"), "{body}");
     assert!(body.contains("Request SQL access"));
-    assert!(body.contains("'postgres'"), "the request names its engine");
+    assert!(
+        body.contains(r#"data-protocol="postgres""#),
+        "the request names its engine"
+    );
 
     // The request is filed for `postgres`.
     let csrf = app.generate_csrf_token();
@@ -813,10 +816,7 @@ async fn sql_asset_rows_offer_sql_access_and_never_a_web_session() {
         );
     }
     // Nor the modal that leads to one.
-    assert!(!listed.contains(&format!(
-        "$store.justificationModal.open('{}'",
-        f.asset_uuid
-    )));
+    assert!(!listed.contains(&format!("data-connect-uuid=\"{}\"", f.asset_uuid)));
 
     test_db::cleanup(&mut conn).await;
 }
@@ -1435,7 +1435,7 @@ async fn approved_sql_request_offers_sql_access_on_my_requests() {
         "the SQL access button"
     );
     assert!(html.contains(&format!(
-        "$store.dbModal.open('/assets/{}/db-mandate'",
+        "data-db-url=\"/assets/{}/db-mandate\"",
         f.asset_uuid
     )));
     assert!(
@@ -1448,10 +1448,7 @@ async fn approved_sql_request_offers_sql_access_on_my_requests() {
             "{connect}"
         );
     }
-    assert!(!html.contains(&format!(
-        "$store.justificationModal.open('{}'",
-        f.asset_uuid
-    )));
+    assert!(!html.contains(&format!("data-connect-uuid=\"{}\"", f.asset_uuid)));
 
     test_db::cleanup(&mut conn).await;
 }

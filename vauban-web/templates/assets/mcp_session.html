@@ -21,8 +21,9 @@
                     :aria-label="copied ? 'Copied' : 'Copy gateway URL'"
                     :title="copied ? 'Copied' : 'Copy'"
                     @click="copy()"
+                    data-copy="{{ url }}"
                     x-data="{
-                        value: {{ url|json }},
+                        value: $el.dataset.copy,
                         copied: false,
                         copy() {
                             const restore = () => { this.copied = true; setTimeout(() => this.copied = false, 2000); };
@@ -56,8 +57,9 @@
                     :aria-label="copied ? 'Copied' : 'Copy bearer to clipboard'"
                     :title="copied ? 'Copied' : 'Copy bearer'"
                     @click="copy()"
+                    data-copy="{{ bearer }}"
                     x-data="{
-                        value: {{ bearer|json }},
+                        value: $el.dataset.copy,
                         copied: false,
                         copy() {
                             const restore = () => { this.copied = true; setTimeout(() => this.copied = false, 2000); };

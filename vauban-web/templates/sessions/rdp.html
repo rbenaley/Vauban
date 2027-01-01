@@ -23,7 +23,7 @@
 {% endblock %}
 
 {% block content %}
-<div class="rdp-container flex flex-col h-screen bg-gray-900" x-data="rdpViewer('{{ session_id }}')" x-ref="container">
+<div class="rdp-container flex flex-col h-screen bg-gray-900" data-session-id="{{ session_id }}" x-data="rdpViewer($el.dataset.sessionId)" x-ref="container">
     <!-- Toolbar (hidden in fullscreen) -->
     <div class="rdp-toolbar flex flex-wrap items-center justify-between gap-x-3 gap-y-2 px-3 py-2 sm:px-4 bg-gray-800 border-b border-gray-700 text-sm">
         <div class="flex flex-wrap items-center gap-x-3 gap-y-1 min-w-0">

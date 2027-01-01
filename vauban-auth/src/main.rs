@@ -55,6 +55,8 @@ struct ServiceState {
     start_time: Instant,
     requests_processed: u64,
     requests_failed: u64,
+    /// Messages a peer had no right to send.
+    requests_denied: u64,
     draining: bool,
     shutdown_requested: bool,
     argon2_params: Argon2Params,
@@ -68,6 +70,7 @@ impl ServiceState {
             start_time: Instant::now(),
             requests_processed: 0,
             requests_failed: 0,
+            requests_denied: 0,
             draining: false,
             shutdown_requested: false,
             argon2_params,
@@ -367,7 +370,9 @@ fn main_loop(
                     let (name, channel) = peers[peer_idx];
                     match channel.recv() {
                         Ok(msg) => {
-                            if let Err(e) = dispatch_message(channel, supervisor, state, msg) {
+                            if let Err(e) =
+                                dispatch_peer_message(channel, supervisor, state, msg, name)
+                            {
                                 warn!("Error handling message from {}: {}", name, e);
                                 state.requests_failed += 1;
                             }
@@ -384,6 +389,23 @@ fn main_loop(
             }
         }
     }
+}
+
+/// Route a message of a peer. Only the supervisor drives this service: a
+/// control message from anybody else is refused and counted.
+fn dispatch_peer_message(
+    reply: &IpcChannel,
+    supervisor: &IpcChannel,
+    state: &mut ServiceState,
+    msg: Message,
+    peer: &str,
+) -> Result<()> {
+    if matches!(msg, Message::Control(_)) {
+        state.requests_denied += 1;
+        warn!(peer, "control message refused: not the supervisor");
+        return Ok(());
+    }
+    dispatch_message(reply, supervisor, state, msg)
 }
 
 /// Route an inbound message. `AuthLdapBind` needs the supervisor channel (to
@@ -762,6 +784,29 @@ mod tests {
         } else {
             panic!("Expected DrainComplete");
         }
+    }
+
+    /// Attack: vauban-web asks vauban-auth to stop or to drain. Only the
+    /// supervisor is obeyed.
+    #[test]
+    fn attack_a_peer_cannot_stop_vauban_auth() {
+        let (client, service) = IpcChannel::pair().unwrap();
+        let (_supervisor, broker) = IpcChannel::pair().unwrap();
+        let mut state = test_state();
+        for ctrl in [
+            ControlMessage::Shutdown,
+            ControlMessage::Drain,
+            ControlMessage::Ping { seq: 1 },
+        ] {
+            let msg = Message::Control(ctrl);
+            dispatch_peer_message(&service, &broker, &mut state, msg, "web").unwrap();
+        }
+        assert!(!state.shutdown_requested && !state.draining);
+        assert_eq!(state.requests_denied, 3);
+        assert!(client.try_recv().is_err(), "no answer");
+        let stop = Message::Control(ControlMessage::Shutdown);
+        dispatch_message(&broker, &broker, &mut state, stop).unwrap();
+        assert!(state.shutdown_requested, "the supervisor is obeyed");
     }
 
     // ==================== handle_message Tests ====================

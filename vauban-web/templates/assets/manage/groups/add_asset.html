@@ -118,7 +118,8 @@
                         {% if asset.is_available() %}
                         <!-- Available asset - selectable (checkbox for multi-select) -->
                         <label class="asset-card available-asset relative flex cursor-pointer rounded-lg border bg-white dark:bg-gray-700 p-4 shadow-sm focus:outline-none hover:border-vauban-500 dark:hover:border-vauban-400 border-gray-300 dark:border-gray-600 has-[:checked]:border-vauban-600 has-[:checked]:ring-2 has-[:checked]:ring-vauban-600"
-                               x-show="search === '' || '{{ asset.name|lower }}'.includes(search.toLowerCase()) || '{{ asset.hostname|lower }}'.includes(search.toLowerCase()) || '{{ asset.asset_type|lower }}'.includes(search.toLowerCase())">
+                               data-search="{{ asset.name|lower }} {{ asset.hostname|lower }} {{ asset.asset_type|lower }}"
+                               x-show="search === '' || $el.dataset.search.includes(search.toLowerCase())">
                             <input type="checkbox" name="asset_uuids" value="{{ asset.uuid }}" class="sr-only peer" />
                             <span class="flex flex-1">
                                 <span class="flex flex-col">
@@ -159,7 +160,8 @@
                         {% else %}
                         <!-- Assigned asset - non-selectable, grayed out -->
                         <div class="asset-card assigned-asset relative flex rounded-lg border p-4 shadow-sm bg-gray-100 dark:bg-gray-800 border-gray-200 dark:border-gray-700 opacity-60 cursor-not-allowed"
-                             x-show="search === '' || '{{ asset.name|lower }}'.includes(search.toLowerCase()) || '{{ asset.hostname|lower }}'.includes(search.toLowerCase()) || '{{ asset.asset_type|lower }}'.includes(search.toLowerCase())">
+                             data-search="{{ asset.name|lower }} {{ asset.hostname|lower }} {{ asset.asset_type|lower }}"
+                             x-show="search === '' || $el.dataset.search.includes(search.toLowerCase())">
                             <span class="flex flex-1">
                                 <span class="flex flex-col">
                                     <span class="flex items-center">

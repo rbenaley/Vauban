@@ -95,14 +95,19 @@ pub async fn asset_create_form(
         name: q.get("name").cloned().unwrap_or_default(),
         hostname: q.get("hostname").cloned().unwrap_or_default(),
         port: q.get("port").and_then(|p| p.parse().ok()).unwrap_or(22),
+        // A link chooses among the known values only: the page reads both in
+        // its scripts.
         asset_type: q
             .get("asset_type")
-            .cloned()
-            .unwrap_or_else(|| "ssh".to_string()),
+            .map_or(AssetType::Ssh, |t| AssetType::parse_or_ssh(t))
+            .as_str()
+            .to_string(),
         status: q
             .get("status")
-            .cloned()
-            .unwrap_or_else(|| "online".to_string()),
+            .and_then(|s| crate::models::asset::AssetStatus::parse_strict(s))
+            .unwrap_or(crate::models::asset::AssetStatus::Online)
+            .as_str()
+            .to_string(),
         description: q.get("description").cloned(),
         ..Default::default()
     };

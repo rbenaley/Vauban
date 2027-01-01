@@ -2614,7 +2614,7 @@ fn send_heartbeats(
     deferred: &mut Vec<(String, Message)>,
 ) {
     for (service_key, state) in children.iter_mut() {
-        if !mcp_watchdog::is_stopped(service_key, state) {
+        if !mcp_watchdog::is_stopped(state) {
             send_heartbeat(service_key, state, deferred);
         }
     }
@@ -2871,6 +2871,10 @@ fn kill_and_respawn(
     iacs_listener_fd: Option<RawFd>,
     iacs_host_key_fd: Option<RawFd>,
 ) {
+    if mcp_watchdog::is_stopped(state) {
+        error!("{} is stopped: nothing to kill", state.service_key);
+        return;
+    }
     let pid = Pid::from_raw(state.pid);
 
     // Send SIGTERM
@@ -3097,6 +3101,7 @@ fn respawn_linked_group(
     info!("Starting linked group restart for: {:?}", group);
 
     // Step 1: Kill any still-running services in the group
+    let mut killed: Vec<(&str, i32)> = Vec::new();
     for &service_key in group {
         if let Some(state) = children.get_mut(service_key)
             && state.pid > 0
@@ -3105,39 +3110,20 @@ fn respawn_linked_group(
                 "Killing {} (pid {}) for linked restart",
                 service_key, state.pid
             );
-            let _ = nix::sys::signal::kill(
-                nix::unistd::Pid::from_raw(state.pid),
-                nix::sys::signal::Signal::SIGTERM,
-            );
+            mcp_watchdog::signal(state.pid, Signal::SIGTERM);
             // Give it a moment to die gracefully
             std::thread::sleep(Duration::from_millis(100));
             // Force kill if still alive
-            let _ = nix::sys::signal::kill(
-                nix::unistd::Pid::from_raw(state.pid),
-                nix::sys::signal::Signal::SIGKILL,
-            );
+            mcp_watchdog::signal(state.pid, Signal::SIGKILL);
+            killed.push((service_key, state.pid));
             state.pid = 0;
         }
     }
 
-    // Step 2: Wait for all services in the group to be reaped
-    std::thread::sleep(Duration::from_millis(200));
-
-    // Step 3: Reap any remaining zombie processes from the group
-    loop {
-        match waitpid(Pid::from_raw(-1), Some(WaitPidFlag::WNOHANG)) {
-            Ok(WaitStatus::Exited(pid, _)) | Ok(WaitStatus::Signaled(pid, _, _)) => {
-                // Update state if this was one of our children
-                for state in children.values_mut() {
-                    if state.pid == pid.as_raw() {
-                        state.pid = 0;
-                        break;
-                    }
-                }
-            }
-            Ok(WaitStatus::StillAlive) | Err(nix::errno::Errno::ECHILD) => break,
-            _ => {}
-        }
+    // Steps 2 and 3: Reap those processes, and no other. The exit of a
+    // service outside the group belongs to `reap_children`, which restarts it.
+    for (service_key, pid) in killed {
+        mcp_watchdog::reap(service_key, pid);
     }
 
     // Step 4: Replace only intra-group edges. PipeStore keeps the new
@@ -5377,6 +5363,11 @@ fn drain_and_restart(
     iacs_host_key_fd: Option<RawFd>,
 ) {
     use shared::ipc::poll_readable;
+
+    if mcp_watchdog::is_stopped(state) {
+        error!("{} is stopped: nothing to drain", state.service_key);
+        return;
+    }
 
     // 1. Send Drain message
     let drain_msg = Message::Control(ControlMessage::Drain);
