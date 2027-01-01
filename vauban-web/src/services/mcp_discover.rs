@@ -561,7 +561,7 @@ pub async fn discover_tools_from_upstream(
     admin_name: &str,
 ) -> AppResult<DiscoveredCatalog> {
     let work = discover_now(state, asset, admin_user_uuid, admin_name);
-    tokio::time::timeout(DISCOVER_LIMIT, work)
+    tokio::time::timeout(crate::waits::wait(DISCOVER_LIMIT), work)
         .await
         .unwrap_or_else(|_| {
             Err(AppError::Unavailable {

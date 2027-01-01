@@ -225,7 +225,7 @@ impl AuditClient {
     /// ([`Unconfirmed::may_be_written`]). The 5 s cover the wait for a place
     /// in the queue too.
     pub async fn emit_confirmed(&self, event: AuditEvent) -> Result<(), Unconfirmed> {
-        let deadline = tokio::time::Instant::now() + CRITICAL_ACK_TIMEOUT;
+        let deadline = tokio::time::Instant::now() + crate::waits::wait(CRITICAL_ACK_TIMEOUT);
         self.send_and_wait(event, Some(deadline)).await
     }
 
@@ -250,8 +250,9 @@ impl AuditClient {
         };
         queued.map_err(|e| Unconfirmed::Closed(e.to_string()))?;
 
-        let answered_by =
-            deadline.unwrap_or_else(|| tokio::time::Instant::now() + CRITICAL_ACK_TIMEOUT);
+        let answered_by = deadline.unwrap_or_else(|| {
+            tokio::time::Instant::now() + crate::waits::wait(CRITICAL_ACK_TIMEOUT)
+        });
         match tokio::time::timeout_at(answered_by, ack_rx).await {
             Ok(Ok(true)) => Ok(()),
             Ok(Ok(false)) => Err(Unconfirmed::Refused),

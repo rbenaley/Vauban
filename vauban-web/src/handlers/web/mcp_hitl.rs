@@ -366,7 +366,7 @@ async fn decide(
             );
         }
     };
-    match tokio::time::timeout(outcome::ANSWER_WAIT, answer).await {
+    match tokio::time::timeout(crate::waits::wait(outcome::ANSWER_WAIT), answer).await {
         Ok(Ok(did)) => outcome::sentence(decision, &did),
         _ => {
             tracing::warn!(session_id = %session_id, pending_id = %pending_id, "MCP HITL decision not confirmed by the proxy in time");

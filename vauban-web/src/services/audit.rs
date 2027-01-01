@@ -113,7 +113,7 @@ pub async fn correct(state: &AppState, line: AuditEvent) {
     }
     std::mem::drop(tokio::spawn(async move {
         for wait in CORRECTION_RETRIES {
-            tokio::time::sleep(wait).await;
+            tokio::time::sleep(crate::waits::wait(wait)).await;
             match client.emit_confirmed(line.clone()).await {
                 Ok(()) => return,
                 Err(e) if e.may_be_written() => return,

@@ -392,8 +392,11 @@ async fn relay_body_gate(
         return relay_busy(RELAY_BUSY_SENTENCE);
     };
     let (parts, body) = request.into_parts();
-    let received =
-        tokio::time::timeout(RELAY_BODY_TIMEOUT, axum::body::to_bytes(body, MAX_BODY)).await;
+    let received = tokio::time::timeout(
+        crate::waits::wait(RELAY_BODY_TIMEOUT),
+        axum::body::to_bytes(body, MAX_BODY),
+    )
+    .await;
     drop(reading);
     match received {
         Ok(Ok(bytes)) => next.run(Request::from_parts(parts, bytes.into())).await,

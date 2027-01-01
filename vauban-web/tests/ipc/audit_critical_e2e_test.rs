@@ -23,7 +23,14 @@ fn client_with_mock() -> (Arc<AuditClient>, IpcChannel) {
     (client, audit_side)
 }
 
+/// How long web waits for an ack here, [`CRITICAL_ACK_TIMEOUT_SECS`] in
+/// production.
+fn ack_timeout() -> Duration {
+    vauban_web::waits::wait(Duration::from_secs(CRITICAL_ACK_TIMEOUT_SECS))
+}
+
 fn spawn_pump(client: Arc<AuditClient>) -> tokio::task::JoinHandle<()> {
+    crate::common::shorten_waits();
     tokio::spawn(async move {
         let _ = client.process_incoming().await;
     })
@@ -98,15 +105,10 @@ async fn e2e_emit_critical_times_out_when_audit_silent() {
         .await
         .expect_err("timeout");
     let elapsed = start.elapsed();
+    let limit = ack_timeout();
     assert!(err.contains("timed out"), "{err}");
-    assert!(
-        elapsed >= Duration::from_secs(CRITICAL_ACK_TIMEOUT_SECS),
-        "elapsed {elapsed:?}"
-    );
-    assert!(
-        elapsed < Duration::from_secs(CRITICAL_ACK_TIMEOUT_SECS + 3),
-        "elapsed {elapsed:?} far past budget"
-    );
+    assert!(elapsed >= limit, "elapsed {elapsed:?}");
+    assert!(elapsed < limit * 2, "elapsed {elapsed:?} far past budget");
     pump.abort();
 }
 
@@ -122,7 +124,7 @@ async fn battle_late_ack_after_timeout_does_not_poison_next_critical() {
             Message::AuditEvent { timestamp, .. } => timestamp,
             other => panic!("expected AuditEvent, got {other:?}"),
         };
-        thread::sleep(Duration::from_secs(CRITICAL_ACK_TIMEOUT_SECS + 1));
+        thread::sleep(ack_timeout() * 6 / 5);
         let _ = mock.send(&Message::AuditAck { timestamp: ts1 });
 
         // Second event: Ack promptly.

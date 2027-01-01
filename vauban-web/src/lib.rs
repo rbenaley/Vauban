@@ -34,6 +34,7 @@ pub mod services;
 pub mod tasks;
 pub mod templates;
 pub mod utils;
+pub mod waits;
 
 use cache::CacheConnection;
 use config::Config;

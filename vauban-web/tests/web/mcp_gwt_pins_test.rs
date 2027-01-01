@@ -976,6 +976,59 @@ fn gwt_mcp_control_pump_is_spawned_after_app_state() {
     );
 }
 
+/// Production waits as long as it says. The tests shorten its waits from
+/// outside: nothing in the server does, a release build ignores it, and the
+/// durations themselves stay what they were.
+#[test]
+fn the_waits_of_production_are_shortened_by_the_tests_alone() {
+    use std::time::Duration;
+    use vauban_web::services::{mcp_change, mcp_discover, mcp_lost_answer, mcp_persist};
+    fn files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                files(&path, out);
+            } else if path.extension().is_some_and(|e| e == "rs") {
+                out.push(path);
+            }
+        }
+    }
+    let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut all = Vec::new();
+    files(&src, &mut all);
+    let naming: Vec<_> = all
+        .iter()
+        .filter(|p| {
+            std::fs::read_to_string(p)
+                .unwrap()
+                .contains("shorten_for_tests")
+        })
+        .collect();
+    assert_eq!(naming, [&src.join("waits.rs")]);
+    let waits = std::fs::read_to_string(src.join("waits.rs")).unwrap();
+    assert_eq!(waits.matches("shorten_for_tests").count(), 1, "declared");
+    assert!(waits.contains("if cfg!(debug_assertions) {"));
+    assert!(waits.contains("AtomicU32::new(1)"));
+
+    let ms = |waits: &[Duration]| waits.iter().map(Duration::as_millis).collect::<Vec<_>>();
+    assert_eq!(ms(&mcp_lost_answer::LOOK_WAITS), [200, 1_000, 3_000]);
+    assert_eq!(ms(&mcp_change::AUTHOR_WAITS), [200, 1_000, 5_000]);
+    assert_eq!(
+        ms(&mcp_persist::RETRY_WAITS),
+        [200, 1_000, 5_000, 15_000, 45_000, 60_000, 120_000]
+    );
+    assert_eq!(vauban_web::ipc::access::ANSWER_WAIT.as_secs(), 30);
+    assert_eq!(vauban_web::ipc::CRITICAL_ACK_TIMEOUT_SECS, 5);
+    assert_eq!(mcp_discover::DISCOVER_LIMIT.as_secs(), 18);
+    let page = vauban_web::services::mcp_hitl_outcome::ANSWER_WAIT;
+    assert_eq!(page.as_secs(), 12);
+    assert_eq!(mcp_change::PATIENCE.as_secs(), 10);
+    let body = vauban_web::handlers::mcp_relay::RELAY_BODY_TIMEOUT;
+    assert_eq!(body.as_secs(), 10);
+    let check = vauban_web::services::live_observation::revalidate::REVALIDATE_TIMEOUT;
+    assert_eq!(check.as_secs(), 10);
+}
+
 /// Separation of duties: the note of an author whose id was not read is
 /// forgotten with time only. Nothing in the server clears it, and both
 /// statements that cut an MCP visit write it.

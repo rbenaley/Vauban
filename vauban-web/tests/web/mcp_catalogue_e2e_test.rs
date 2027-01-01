@@ -452,13 +452,14 @@ async fn limit_a_discovery_nobody_answers_says_so_before_the_page_gives_up() {
     let server = TestServer::new(build_test_router(state)).unwrap();
     let started = std::time::Instant::now();
     let said = flash_of(&discover(app, &server, &admin, &asset).await);
-    let took = started.elapsed().as_secs();
-    let limit = shared::mcp_policy::DISCOVER_LIMIT_SECS;
+    let took = started.elapsed();
+    let limit = std::time::Duration::from_secs(shared::mcp_policy::DISCOVER_LIMIT_SECS);
+    let limit = vauban_web::waits::wait(limit);
     assert!(
         said.contains(shared::mcp_policy::DISCOVER_TOO_SLOW),
         "{said}"
     );
-    assert!((limit..limit + 5).contains(&took), "{took} s");
+    assert!(took >= limit && took < limit * 2, "{took:?}");
     assert_eq!(stored_catalogue(&mut conn, asset.id).await, ["echo"]);
     drop(mute);
     test_db::cleanup(&mut conn).await;

@@ -83,7 +83,7 @@ pub async fn revalidate(
     auth_session: Uuid,
 ) -> Option<EndCause> {
     tokio::time::timeout(
-        REVALIDATE_TIMEOUT,
+        crate::waits::wait(REVALIDATE_TIMEOUT),
         ask(state, session, operator, auth_session),
     )
     .await

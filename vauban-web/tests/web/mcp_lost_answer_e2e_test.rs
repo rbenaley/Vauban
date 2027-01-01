@@ -1013,7 +1013,10 @@ async fn attack_a_write_that_lands_after_the_first_look_is_not_denied() {
                 a_moment().await;
             }
             // Past the first look, before the last.
-            tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+            tokio::time::sleep(vauban_web::waits::wait(std::time::Duration::from_millis(
+                600,
+            )))
+            .await;
             hold.commit().await;
         };
         let act = async {
@@ -1178,7 +1181,7 @@ async fn attack_a_sanction_is_not_denied_while_the_database_is_away() {
             while !relay.is(&relay.down) {
                 a_moment().await;
             }
-            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+            tokio::time::sleep(vauban_web::waits::wait(std::time::Duration::from_secs(5))).await;
             relay.down.store(false, Ordering::SeqCst);
         };
         let ((_, done), ()) = tokio::join!(drift_through(&state, &mut conn, &fx, meta, None), back);

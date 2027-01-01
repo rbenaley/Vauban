@@ -1254,7 +1254,10 @@ async fn attack_a_row_that_lands_after_the_first_look_does_not_stay_open() {
     }
     drop(own);
     // Past the first look, before the last.
-    tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+    tokio::time::sleep(vauban_web::waits::wait(std::time::Duration::from_millis(
+        600,
+    )))
+    .await;
     assert_eq!(rows_of(&mut conn, user.user.id).await, 0, "not there yet");
     hold.commit().await;
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);

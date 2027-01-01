@@ -1225,7 +1225,9 @@ async fn attack_a_drift_sanction_confirmed_too_late_is_corrected() {
         if *t == AuditEventType::ApiKeyRevoked
             && first.swap(false, std::sync::atomic::Ordering::Relaxed)
         {
-            std::thread::sleep(std::time::Duration::from_millis(5500));
+            std::thread::sleep(vauban_web::waits::wait(std::time::Duration::from_millis(
+                5500,
+            )));
         }
         true
     });

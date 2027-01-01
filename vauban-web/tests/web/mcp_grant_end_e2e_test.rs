@@ -466,7 +466,10 @@ async fn attack_a_revocation_that_lands_late_still_ends_its_visits() {
     let form = [("reason", "contract ended")];
     let lands = async {
         // After the first look at the row, before the last.
-        tokio::time::sleep(std::time::Duration::from_millis(700)).await;
+        tokio::time::sleep(vauban_web::waits::wait(std::time::Duration::from_millis(
+            700,
+        )))
+        .await;
         diesel::update(proxy_sessions::table.filter(proxy_sessions::uuid.eq(s.grant)))
             .set((
                 proxy_sessions::status.eq("revoked"),

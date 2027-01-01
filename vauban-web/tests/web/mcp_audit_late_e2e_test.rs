@@ -33,7 +33,7 @@ pub(crate) fn late_audit(state: &mut vauban_web::AppState) -> AuditLog {
     let first = std::sync::atomic::AtomicBool::new(true);
     fake_audit_deciding(state, move |_, _| {
         if first.swap(false, std::sync::atomic::Ordering::Relaxed) {
-            std::thread::sleep(Duration::from_millis(5500));
+            std::thread::sleep(vauban_web::waits::wait(Duration::from_millis(5500)));
         }
         true
     })

@@ -35,7 +35,7 @@ where
                 tracing::warn!(what, error = %e, retry_in_ms = wait.as_millis() as u64, "MCP write refused; tried again");
             }
         }
-        tokio::time::sleep(*wait).await;
+        tokio::time::sleep(crate::waits::wait(*wait)).await;
     }
     let last = step().await;
     if let Err(e) = &last {
@@ -57,7 +57,8 @@ where
             return done;
         }
         // Never at once again, whatever `waits` holds.
-        tokio::time::sleep(waits.last().copied().unwrap_or(Duration::from_secs(1))).await;
+        let last = waits.last().copied().unwrap_or(Duration::from_secs(1));
+        tokio::time::sleep(crate::waits::wait(last)).await;
     }
 }
 

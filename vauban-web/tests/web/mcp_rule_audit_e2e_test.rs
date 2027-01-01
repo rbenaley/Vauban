@@ -1359,7 +1359,10 @@ async fn attack_a_rule_change_that_lands_after_its_error_is_not_denied() {
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
         // After the first look, which finds nothing.
-        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        tokio::time::sleep(vauban_web::waits::wait(std::time::Duration::from_millis(
+            500,
+        )))
+        .await;
         if saves {
             save(app, &whole, &f, path).await;
         } else {

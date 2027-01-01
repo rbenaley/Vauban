@@ -92,7 +92,7 @@ pub const ANSWER_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 /// `call`, for [`ANSWER_WAIT`] at most. Past it nobody can say what became of
 /// the request.
 async fn in_time<T>(call: impl std::future::Future<Output = AppResult<T>>) -> AppResult<T> {
-    match tokio::time::timeout(ANSWER_WAIT, call).await {
+    match tokio::time::timeout(crate::waits::wait(ANSWER_WAIT), call).await {
         Ok(answer) => answer,
         Err(_) => Err(AppError::Ipc(NO_ANSWER.to_string())),
     }
@@ -1156,7 +1156,7 @@ impl AccessIpcClient {
         user_id: i32,
     ) -> AppResult<Option<Result<(), String>>> {
         let asked = self.try_remove_group_member(group_id, user_id);
-        match tokio::time::timeout(ANSWER_WAIT, asked).await {
+        match tokio::time::timeout(crate::waits::wait(ANSWER_WAIT), asked).await {
             Ok(answer) => answer.map(Some),
             Err(_) => Ok(None),
         }

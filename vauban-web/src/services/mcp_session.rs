@@ -803,7 +803,7 @@ impl Drop for OpenInProgress {
                 while !end_unopened(&state, session_uuid, REASON_OPEN_ABANDONED).await && !written {
                     // PostgreSQL may still be writing the row.
                     let Some(wait) = waits.next() else { break };
-                    tokio::time::sleep(*wait).await;
+                    tokio::time::sleep(crate::waits::wait(*wait)).await;
                 }
             });
         }

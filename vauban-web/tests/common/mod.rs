@@ -498,6 +498,13 @@ fn fake_audit_with(
     log
 }
 
+/// Divide by ten what Vauban waits for after a failure: the tests that break
+/// something would otherwise spend their time there. A test that plays with
+/// such a wait takes it from [`vauban_web::waits::wait`] too.
+pub fn shorten_waits() {
+    vauban_web::waits::shorten_for_tests(10);
+}
+
 /// Point `config` at `VAUBAN_TEST_DATABASE_URL` when it is set: two runs on
 /// one database erase each other's rows. The tests empty the database they
 /// use, so only one named `vauban_test*` is taken; `DATABASE_URL`, which a
@@ -1123,6 +1130,7 @@ impl TestApp {
         >,
         provisioning: bool,
     ) -> Self {
+        shorten_waits();
         // Load test configuration from workspace root config/testing.toml
         let mut config = unwrap_ok!(Config::load_with_environment(
             Self::config_dir(),

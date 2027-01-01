@@ -112,7 +112,7 @@ where
                 }
             };
         };
-        tokio::time::sleep(*wait).await;
+        tokio::time::sleep(crate::waits::wait(*wait)).await;
     }
 }
 

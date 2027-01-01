@@ -157,7 +157,9 @@ pub fn left_to_a_change(state: &AppState, reason: &str) -> bool {
             let again = LookAgain;
             let mut underway = UNDERWAY.subscribe();
             let over = underway.wait_for(|n| *n == 0);
-            let in_time = tokio::time::timeout(PATIENCE, over).await.is_ok();
+            let in_time = tokio::time::timeout(crate::waits::wait(PATIENCE), over)
+                .await
+                .is_ok();
             tracing::debug!(in_time, "mcp: visits left to a change looked at again");
             drop(again);
             super::mcp_recheck::notify_policy_changed(&state, None).await;
