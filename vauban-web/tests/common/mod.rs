@@ -2452,6 +2452,10 @@ pub mod test_db {
 
     /// Clean up test data (run before/after tests).
     pub async fn cleanup(conn: &mut AsyncPgConnection) {
+        // The users go below, which Vauban never does: a note naming one of
+        // them would stay on the cuts of the next test, whose authors could
+        // then not be read.
+        vauban_web::services::session_termination::forget_unread_authors_for_tests();
         // Delete in reverse order of foreign key dependencies
         diesel::sql_query("DELETE FROM access_contestations")
             .execute(conn)
