@@ -12,6 +12,12 @@ set -euo pipefail
 if (($# == 0)); then
     set -- psql
 fi
+cat <<'EOF'
+This makes vauban_test and vauban_test_1 to vauban_test_4, and raises
+max_connections to 500 for the whole PostgreSQL server.
+For a development machine only: the password of vauban_test is public.
+
+EOF
 sql() { "$@" -X -v ON_ERROR_STOP=1 -d postgres -At; }
 has() { [[ "$(sql "${@:2}" <<<"$1")" == 1 ]]; }
 
@@ -38,5 +44,20 @@ done
 max="$(sql "$@" <<<'SHOW max_connections')"
 if ((max < 500)); then
     sql "$@" <<<'ALTER SYSTEM SET max_connections = 500'
-    echo "max_connections goes from ${max} to 500 when PostgreSQL restarts: restart it now."
+    case "$(uname -s)" in
+    Darwin) restart='sudo port reload postgresql18-server   (MacPorts)' ;;
+    FreeBSD) restart='sudo service postgresql restart' ;;
+    *) restart='sudo systemctl restart postgresql' ;;
+    esac
+    cat <<EOF
+
+==> RESTART POSTGRESQL NOW: max_connections is still ${max}, 500 is needed.
+    Until then, \`just test\` runs the web tests in fewer processes, or
+    one by one.
+
+    ${restart}
+
+EOF
+else
+    echo "Ready: \`just test\` runs the web tests in four processes."
 fi

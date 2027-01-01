@@ -27,7 +27,7 @@ integration_tests-*)
     done < <(bash "$(dirname "$0")/test_databases.sh" | tail -n +2)
     parts=${#urls[@]}
     if ((parts < 2)); then
-        echo "No numbered test database: \`just create-test-databases\` splits this suite."
+        echo "These tests run one by one: see \`just create-test-databases\`."
         exec "${bin}" "$@"
     fi
     ;;

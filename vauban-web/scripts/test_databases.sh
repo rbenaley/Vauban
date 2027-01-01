@@ -20,7 +20,11 @@ export PGCONNECT_TIMEOUT=3
 max="$(psql "${base}" -XAtc 'SHOW max_connections' 2>/dev/null)" || exit 0
 [[ "${max}" =~ ^[0-9]+$ ]] || exit 0
 for n in 1 2 3 4; do
-    ((max >= 100 * (n + 1))) || break
     psql "${base}_${n}" -XAtc 'SELECT 1' >/dev/null 2>&1 || break
+    if ((max < 100 * (n + 1))); then
+        echo "max_connections is ${max}, 500 is needed for four processes: restart" \
+            "PostgreSQL if \`just create-test-databases\` has run." >&2
+        break
+    fi
     printf '%s\n' "${base}_${n}"
 done
