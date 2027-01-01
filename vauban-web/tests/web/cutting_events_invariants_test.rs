@@ -422,8 +422,11 @@ fn mcp_rule_writes_revoke_covered_visits_and_leave_other_rules_on_recheck() {
             body.contains("revoke_sessions_for_rule_change"),
             "{func} must revoke the covered MCP visits"
         );
+        // Only for the other protocols of a mixed rule: a visit is ended,
+        // never narrowed in place.
+        let (own, _) = body.split_once("if is_mixed(").unwrap_or((body, ""));
         assert!(
-            !body.contains("notify_policy_changed"),
+            !own.contains("notify_policy_changed"),
             "{func} must not narrow the visit in place"
         );
         assert!(

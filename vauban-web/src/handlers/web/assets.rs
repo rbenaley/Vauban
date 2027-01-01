@@ -32,6 +32,7 @@ const ASSETS_PER_PAGE: i64 = 30;
 /// [`crate::handlers::web::manage_assets::manage_asset_list`].
 pub async fn asset_list(
     State(state): State<AppState>,
+    incoming_flash: IncomingFlash,
     auth_user: WebAuthUser,
     perms: crate::auth::PermissionContext,
     browser_tz: BrowserTz,
@@ -39,7 +40,8 @@ pub async fn asset_list(
 ) -> Result<impl IntoResponse, AppError> {
     let user = Some(user_context_from_auth(&auth_user));
     let base = BaseTemplate::new("Assets".to_string(), user.clone(), browser_tz.0)
-        .with_current_path("/assets");
+        .with_current_path("/assets")
+        .with_messages(flash_messages_for_template(&incoming_flash));
     let (title, user_ctx, vauban, messages, language_code, sidebar_content, header_user) =
         apply_sidebar_rbac(&state, &auth_user, base)
             .await

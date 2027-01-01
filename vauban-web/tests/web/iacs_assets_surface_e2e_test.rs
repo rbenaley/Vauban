@@ -319,6 +319,7 @@ fn access_rule_edit_template_hides_iacs_checkbox_under_kill_switch() {
             duration_unit: "hours".to_string(),
             is_active: true,
             priority: "0".to_string(),
+            version: String::new(),
         },
         user_groups: vec![GroupOption {
             id: 1,

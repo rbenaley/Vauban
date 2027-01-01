@@ -2,12 +2,14 @@
 ///
 /// Asset group table operations delegate to AccessIpcClient when available,
 /// with fallback to direct SQL when IPC is not configured.
+use super::rule_form::named_texts;
 use super::*;
 use crate::services::mcp_lost_answer::{ASSET_CHANGE_UNKNOWN, Fate};
 use crate::services::mcp_rule_audit::{
     GROUP_DELETION_UNKNOWN, RuleChange, announce_group_deletion, announced_rules,
     late_group_deletion,
 };
+use crate::services::text_limits::NAME_MAX;
 
 /// Parse an RFC3339 timestamp and render it in the browser timezone
 /// using the canonical minute-precision format (`"2026-05-08 22:14 CEST"`,
@@ -65,6 +67,7 @@ async fn empty_group_without_mcp(
 /// Asset group list page.
 pub async fn asset_group_list(
     State(state): State<AppState>,
+    incoming_flash: IncomingFlash,
     auth_user: WebAuthUser,
     perms: crate::auth::PermissionContext,
     browser_tz: BrowserTz,
@@ -79,7 +82,8 @@ pub async fn asset_group_list(
 
     let user = Some(user_context_from_auth(&auth_user));
     let base = BaseTemplate::new("Asset Groups".to_string(), user.clone(), browser_tz.0)
-        .with_current_path("/assets/manage/groups");
+        .with_current_path("/assets/manage/groups")
+        .with_messages(flash_messages_for_template(&incoming_flash));
     let (title, user_ctx, vauban, messages, language_code, sidebar_content, header_user) =
         apply_sidebar_rbac(&state, &auth_user, base)
             .await
@@ -323,7 +327,8 @@ pub async fn asset_group_detail(
         user.clone(),
         browser_tz.0,
     )
-    .with_current_path("/assets/manage/groups");
+    .with_current_path("/assets/manage/groups")
+    .with_messages(flash_messages_for_template(&incoming_flash));
     let (title, user_ctx, vauban, messages, language_code, sidebar_content, header_user) =
         apply_sidebar_rbac(&state, &auth_user, base)
             .await
@@ -1345,8 +1350,20 @@ pub async fn update_asset_group(
     }
 
     // Sanitize text fields to prevent stored XSS
-    let sanitized_name = sanitize(&form.name);
-    let sanitized_description = sanitize_opt(form.description.clone());
+    let (sanitized_name, sanitized_description) = match named_texts(
+        ("Group name", NAME_MAX),
+        &form.name,
+        form.description.clone(),
+        None,
+    ) {
+        Ok(texts) => texts,
+        Err(said) => {
+            return flash_redirect(
+                flash.error(said),
+                &format!("/assets/manage/groups/{}/edit", group_uuid),
+            );
+        }
+    };
     let normalized_color = form.color.to_lowercase();
 
     let client = &state.access_client;
@@ -1523,9 +1540,15 @@ pub async fn create_asset_group_web(
     }
 
     // Sanitize text fields to prevent stored XSS
-    let sanitized_name = sanitize(form.name.trim());
-    let sanitized_description =
-        sanitize_opt(form.description.as_ref().filter(|s| !s.is_empty()).cloned());
+    let (sanitized_name, sanitized_description) = match named_texts(
+        ("Group name", NAME_MAX),
+        &form.name,
+        form.description.clone(),
+        None,
+    ) {
+        Ok(texts) => texts,
+        Err(said) => return flash_redirect(flash.error(said), "/assets/manage/groups/new"),
+    };
     let normalized_color = form.color.to_lowercase();
 
     let client = &state.access_client;

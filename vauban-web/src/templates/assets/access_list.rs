@@ -12,18 +12,14 @@ pub struct AccessRuleListItem {
     pub user_group_name: String,
     pub asset_group_name: String,
     pub allowed_protocols: Vec<String>,
-    pub is_active: bool,
+    pub state: shared::rule_validity::RuleState,
     pub require_mfa: bool,
     pub require_approval: bool,
 }
 
 impl AccessRuleListItem {
-    pub fn status_class(&self) -> &str {
-        if self.is_active {
-            "bg-green-100 text-green-800 dark:bg-green-900/50 dark:text-green-300"
-        } else {
-            "bg-red-100 text-red-800 dark:bg-red-900/50 dark:text-red-300"
-        }
+    pub fn status_class(&self) -> &'static str {
+        crate::templates::rule_state_class(&self.state)
     }
 
     pub fn protocols_display(&self) -> String {
@@ -65,6 +61,7 @@ impl AccessListTemplate {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use shared::rule_validity::RuleState;
 
     fn create_test_vauban_config() -> VaubanConfig {
         VaubanConfig {
@@ -122,17 +119,17 @@ mod tests {
             user_group_name: "g".to_string(),
             asset_group_name: "a".to_string(),
             allowed_protocols: vec!["ssh".to_string()],
-            is_active: true,
+            state: RuleState::Active,
             require_mfa: false,
             require_approval: false,
         };
         assert!(active.status_class().contains("green"));
 
         let inactive = AccessRuleListItem {
-            is_active: false,
+            state: RuleState::Inactive,
             ..active.clone()
         };
-        assert!(inactive.status_class().contains("red"));
+        assert!(inactive.status_class().contains("gray"));
     }
 
     #[test]
@@ -143,7 +140,7 @@ mod tests {
             user_group_name: "g".to_string(),
             asset_group_name: "a".to_string(),
             allowed_protocols: vec!["ssh".to_string(), "rdp".to_string()],
-            is_active: true,
+            state: RuleState::Active,
             require_mfa: false,
             require_approval: false,
         };
@@ -170,7 +167,7 @@ mod tests {
                 "iacs_iec61850".to_string(),
                 "iacs_tcp".to_string(),
             ],
-            is_active: true,
+            state: RuleState::Active,
             require_mfa: false,
             require_approval: false,
         };

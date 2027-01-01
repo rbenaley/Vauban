@@ -1629,7 +1629,7 @@ async fn limit_a_server_name_too_long_once_stored_is_refused_first() {
             ("status", "online"),
         ];
         let said = flash_of(&post(app, &server, &f.admin, path, &form).await);
-        assert!(said.contains("The name is too long"), "{path}: {said}");
+        assert!(said.contains("at most 100 characters"), "{path}: {said}");
     }
     assert_eq!(all_lines(&log).len(), before, "nothing announced");
 

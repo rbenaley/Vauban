@@ -14,6 +14,7 @@ use super::*;
 /// (L1) and the SQL filter is applied loader-side (L2).
 pub async fn dashboard_home(
     State(state): State<AppState>,
+    incoming_flash: IncomingFlash,
     auth_user: WebAuthUser,
     perms: crate::auth::permissions::PermissionContext,
     browser_tz: BrowserTz,
@@ -23,7 +24,8 @@ pub async fn dashboard_home(
 
     let user = Some(user_context_from_auth(&auth_user));
     let base = BaseTemplate::new("Bastion Watch".to_string(), user.clone(), browser_tz.0)
-        .with_current_path("/");
+        .with_current_path("/")
+        .with_messages(flash_messages_for_template(&incoming_flash));
 
     let (title, user_ctx, vauban, messages, language_code, sidebar_content, header_user) =
         apply_sidebar_rbac(&state, &auth_user, base)
@@ -95,6 +97,7 @@ pub async fn dashboard_home(
 /// Dashboard admin page.
 pub async fn dashboard_admin(
     State(state): State<AppState>,
+    incoming_flash: IncomingFlash,
     auth_user: WebAuthUser,
     perms: crate::auth::PermissionContext,
     browser_tz: BrowserTz,
@@ -105,7 +108,8 @@ pub async fn dashboard_admin(
 
     let user = Some(user_context_from_auth(&auth_user));
     let base = BaseTemplate::new("Admin Dashboard".to_string(), user.clone(), browser_tz.0)
-        .with_current_path("/admin");
+        .with_current_path("/admin")
+        .with_messages(flash_messages_for_template(&incoming_flash));
     let (title, user_ctx, vauban, messages, language_code, sidebar_content, header_user) =
         apply_sidebar_rbac(&state, &auth_user, base)
             .await

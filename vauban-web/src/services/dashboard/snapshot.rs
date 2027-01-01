@@ -510,6 +510,29 @@ pub(crate) async fn load_evidence_chain(db_pool: &DbPool, scope: DashboardScope)
     }
 }
 
+/// How many access rules grant something now.
+pub async fn active_rule_count(conn: &mut crate::db::DbConnection) -> i64 {
+    let now = Utc::now();
+    access_rules::table
+        .filter(access_rules::is_active.eq(true))
+        // Those the access rules page shows as Active: not the scheduled
+        // ones, nor the ones that are over.
+        .filter(
+            access_rules::valid_from
+                .is_null()
+                .or(access_rules::valid_from.le(now)),
+        )
+        .filter(
+            access_rules::valid_until
+                .is_null()
+                .or(access_rules::valid_until.ge(now)),
+        )
+        .select(count_star())
+        .get_result(conn)
+        .await
+        .unwrap_or(0)
+}
+
 pub(crate) async fn load_access_posture(db_pool: &DbPool) -> AccessPosture {
     let mut conn = match db_pool.get().await {
         Ok(c) => c,
@@ -524,12 +547,7 @@ pub(crate) async fn load_access_posture(db_pool: &DbPool) -> AccessPosture {
             };
         }
     };
-    let active_rules: i64 = access_rules::table
-        .filter(access_rules::is_active.eq(true))
-        .select(count_star())
-        .get_result(&mut conn)
-        .await
-        .unwrap_or(0);
+    let active_rules = active_rule_count(&mut conn).await;
     // SCOPE: the MFA posture counts the real account population the
     // admin sees on /users, i.e. every NON-deleted, NON-service user
     // (active AND inactive). Filtering on `is_active` alone was wrong:

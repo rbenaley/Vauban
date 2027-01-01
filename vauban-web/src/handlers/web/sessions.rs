@@ -15,6 +15,7 @@ const APPROVAL_STATUSES: &[&str] = &[
 /// Session list page (admin-only).
 pub async fn session_list(
     State(state): State<AppState>,
+    incoming_flash: IncomingFlash,
     auth_user: WebAuthUser,
     perms: crate::auth::PermissionContext,
     browser_tz: BrowserTz,
@@ -30,7 +31,8 @@ pub async fn session_list(
 
     let user = Some(user_context_from_auth(&auth_user));
     let base = BaseTemplate::new("Sessions".to_string(), user.clone(), browser_tz.0)
-        .with_current_path("/sessions");
+        .with_current_path("/sessions")
+        .with_messages(flash_messages_for_template(&incoming_flash));
     let (title, user_ctx, vauban, messages, language_code, sidebar_content, header_user) =
         apply_sidebar_rbac(&state, &auth_user, base)
             .await
@@ -550,7 +552,8 @@ pub async fn session_detail(
     };
 
     let base = BaseTemplate::new(format!("Session #{}", s_id), user.clone(), browser_tz.0)
-        .with_current_path("/sessions");
+        .with_current_path("/sessions")
+        .with_messages(flash_messages_for_template(&incoming_flash));
     let (title, user_ctx, vauban, messages, language_code, sidebar_content, header_user) =
         apply_sidebar_rbac(&state, &auth_user, base)
             .await
@@ -579,6 +582,7 @@ pub async fn session_detail(
 /// Recording list page.
 pub async fn recording_list(
     State(state): State<AppState>,
+    incoming_flash: IncomingFlash,
     auth_user: WebAuthUser,
     perms: crate::auth::PermissionContext,
     browser_tz: BrowserTz,
@@ -596,7 +600,8 @@ pub async fn recording_list(
 
     let user = Some(user_context_from_auth(&auth_user));
     let base = BaseTemplate::new("Recordings".to_string(), user.clone(), browser_tz.0)
-        .with_current_path("/sessions/recordings");
+        .with_current_path("/sessions/recordings")
+        .with_messages(flash_messages_for_template(&incoming_flash));
     let (title, user_ctx, vauban, messages, language_code, sidebar_content, header_user) =
         apply_sidebar_rbac(&state, &auth_user, base)
             .await
@@ -934,7 +939,8 @@ pub async fn recording_play(
         user.clone(),
         browser_tz.0,
     )
-    .with_current_path("/sessions/recordings");
+    .with_current_path("/sessions/recordings")
+    .with_messages(flash_messages_for_template(&incoming_flash));
     let (title, user_ctx, vauban, messages, language_code, sidebar_content, header_user) =
         apply_sidebar_rbac(&state, &auth_user, base)
             .await
@@ -960,6 +966,7 @@ pub async fn recording_play(
 /// Approval list page.
 pub async fn approval_list(
     State(state): State<AppState>,
+    incoming_flash: IncomingFlash,
     auth_user: WebAuthUser,
     perms: crate::auth::PermissionContext,
     browser_tz: BrowserTz,
@@ -974,7 +981,8 @@ pub async fn approval_list(
 
     let user = Some(user_context_from_auth(&auth_user));
     let base = BaseTemplate::new("Approvals".to_string(), user.clone(), browser_tz.0)
-        .with_current_path("/sessions/approvals");
+        .with_current_path("/sessions/approvals")
+        .with_messages(flash_messages_for_template(&incoming_flash));
     let (title, user_ctx, vauban, messages, language_code, sidebar_content, header_user) =
         apply_sidebar_rbac(&state, &auth_user, base)
             .await
@@ -1556,18 +1564,12 @@ pub async fn submit_access_request(
     };
 
     // Justification is always required for JIT access requests
-    let justification = match crate::services::access_request::normalize_justification(
-        form.justification.as_deref(),
-    ) {
-        Some(j) => Some(j),
-        None => {
-            return htmx_or_redirect(
-                is_htmx,
-                crate::services::access_request::JUSTIFICATION_REQUIRED_MESSAGE,
-                "/assets",
-            );
-        }
-    };
+    let justification =
+        match crate::services::access_request::checked_justification(form.justification.as_deref())
+        {
+            Ok(j) => Some(j),
+            Err(said) => return htmx_or_redirect(is_htmx, &said, "/assets"),
+        };
 
     // Access rule check — applied uniformly to EVERY user, including
     // superusers and staff. The previous else-branch hardcoded
@@ -2303,6 +2305,13 @@ async fn dispatch_approval_decision(
     duration_override_seconds: Option<i32>,
     decision_reason: Option<String>,
 ) -> AppResult<ApprovalOutcome> {
+    use crate::services::text_limits::{JUSTIFICATION_MAX, too_long};
+    if let Some(said) = decision_reason
+        .as_deref()
+        .and_then(|reason| too_long("Reason", reason, JUSTIFICATION_MAX))
+    {
+        return Err(AppError::Validation(said));
+    }
     let session_uuid = ::uuid::Uuid::parse_str(uuid_str)
         .map_err(|_| AppError::Validation("Invalid request identifier".to_string()))?;
 
@@ -3283,6 +3292,7 @@ pub async fn my_requests(
 /// Active sessions page.
 pub async fn active_sessions(
     State(state): State<AppState>,
+    incoming_flash: IncomingFlash,
     auth_user: WebAuthUser,
     perms: crate::auth::PermissionContext,
     browser_tz: BrowserTz,
@@ -3297,7 +3307,8 @@ pub async fn active_sessions(
 
     let user = Some(user_context_from_auth(&auth_user));
     let base = BaseTemplate::new("Active Sessions".to_string(), user.clone(), browser_tz.0)
-        .with_current_path("/sessions/active");
+        .with_current_path("/sessions/active")
+        .with_messages(flash_messages_for_template(&incoming_flash));
     let (title, user_ctx, vauban, messages, language_code, sidebar_content, header_user) =
         apply_sidebar_rbac(&state, &auth_user, base)
             .await
@@ -3662,6 +3673,7 @@ fn parse_range_header(header: &str, file_size: u64) -> Option<(u64, u64)> {
 // viewer. The session_access seam scopes to live sessions only.
 pub async fn recording_detail(
     State(state): State<AppState>,
+    incoming_flash: IncomingFlash,
     auth_user: WebAuthUser,
     perms: crate::auth::PermissionContext,
     browser_tz: BrowserTz,
@@ -3995,7 +4007,8 @@ pub async fn recording_detail(
         user.clone(),
         browser_tz.0,
     )
-    .with_current_path("/sessions/recordings");
+    .with_current_path("/sessions/recordings")
+    .with_messages(flash_messages_for_template(&incoming_flash));
     let perms_for_template = perms.clone();
     let (title, user_ctx, vauban, messages, language_code, sidebar_content, header_user) =
         apply_sidebar_rbac(&state, &auth_user, base)
@@ -4721,6 +4734,7 @@ fn industrial_to_profile(p: &str) -> shared::iacs_protocol::ExpectedProfile {
 // allow-uuid-lookup: post-mortem recording inspector.
 pub async fn inspect_capture(
     State(state): State<AppState>,
+    incoming_flash: IncomingFlash,
     auth_user: WebAuthUser,
     perms: crate::auth::PermissionContext,
     browser_tz: BrowserTz,
@@ -4813,7 +4827,8 @@ pub async fn inspect_capture(
         user.clone(),
         browser_tz.0,
     )
-    .with_current_path("/sessions/recordings");
+    .with_current_path("/sessions/recordings")
+    .with_messages(flash_messages_for_template(&incoming_flash));
     let perms_for_template = perms.clone();
     let (title, user_ctx, vauban, messages, language_code, sidebar_content, header_user) =
         apply_sidebar_rbac(&state, &auth_user, base)

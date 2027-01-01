@@ -182,7 +182,7 @@ fn inv_api_create_session_builds_a_bounded_pending_request() {
         "max_session_duration: access_result.max_session_duration",
         "credential_id: PENDING_CREDENTIAL.to_string()",
         "credential_username: PENDING_CREDENTIAL.to_string()",
-        "normalize_justification(request.justification.as_deref())",
+        "checked_justification(request.justification.as_deref())",
         "crate::middleware::extract_client_ip(",
         "announce_access_request(",
     ] {
@@ -227,7 +227,7 @@ fn inv_web_submit_shares_the_request_seam() {
         "pub async fn submit_access_request(",
     ));
     for needle in [
-        "crate::services::access_request::normalize_justification(",
+        "crate::services::access_request::checked_justification(",
         "crate::services::access_request::PENDING_CREDENTIAL",
         "max_session_duration: access_result.max_session_duration",
         "announce_access_request(",
@@ -271,7 +271,7 @@ fn inv_api_create_session_checks_justification_after_authorization() {
         .find("if !perms.sessions_bypass_access_rules")
         .expect("bypass gate");
     let justification = body
-        .find("normalize_justification(request.justification.as_deref())")
+        .find("checked_justification(request.justification.as_deref())")
         .expect("justification check");
     let insert = body.find("insert_into(proxy_sessions)").expect("INSERT");
     assert!(

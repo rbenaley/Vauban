@@ -208,10 +208,11 @@ async fn attack_an_old_asset_page_overwrites_nothing() {
     test_db::cleanup(&mut conn).await;
 }
 
-/// The page of another asset carries no version, and saves as it did.
+/// The page of another asset carries its version too: saved over one that
+/// somebody changed since, nothing is written.
 #[tokio::test]
 #[serial]
-async fn e2e_the_edit_page_of_an_ssh_asset_is_as_before() {
+async fn attack_an_ssh_asset_saved_over_another_version_is_rejected() {
     let app = TestApp::spawn().await;
     let mut conn = app.get_conn().await;
     let admin = create_admin_user(&mut conn, &app.auth_service, &unique_name("cat_ssh")).await;
@@ -237,28 +238,35 @@ async fn e2e_the_edit_page_of_an_ssh_asset_is_as_before() {
         .add_header(COOKIE, cookie(&admin, &csrf))
         .await
         .text();
-    assert!(html.contains("name=\"hostname\"") && !html.contains("name=\"version\""));
+    assert!(html.contains("name=\"hostname\""));
+    let shown = html
+        .split_once("name=\"version\" value=\"")
+        .and_then(|(_, rest)| rest.split('"').next())
+        .expect("the page carries its version")
+        .to_string();
     let renamed = unique_name("cat-ssh-new");
-    let r = app
-        .server
-        .post(&edit)
-        .add_header(COOKIE, cookie(&admin, &csrf))
-        .form(&[
-            ("csrf_token", csrf.as_str()),
-            ("version", "1"),
-            ("name", renamed.as_str()),
-            ("hostname", hostname.as_str()),
-            ("port", "22"),
-            ("status", "online"),
-        ])
-        .await;
-    let name: String = assets::table
-        .filter(assets::id.eq(id))
-        .select(assets::name)
-        .first(&mut conn)
-        .await
-        .unwrap();
-    assert_eq!(name, renamed, "{}", flash_of(&r));
+    for (version, saved) in [("1".to_string(), false), (shown, true)] {
+        let r = app
+            .server
+            .post(&edit)
+            .add_header(COOKIE, cookie(&admin, &csrf))
+            .form(&[
+                ("csrf_token", csrf.as_str()),
+                ("version", version.as_str()),
+                ("name", renamed.as_str()),
+                ("hostname", hostname.as_str()),
+                ("port", "22"),
+                ("status", "online"),
+            ])
+            .await;
+        let name: String = assets::table
+            .filter(assets::id.eq(id))
+            .select(assets::name)
+            .first(&mut conn)
+            .await
+            .unwrap();
+        assert_eq!(name == renamed, saved, "{}", flash_of(&r));
+    }
     test_db::cleanup(&mut conn).await;
 }
 

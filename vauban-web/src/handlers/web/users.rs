@@ -1,6 +1,7 @@
-/// User management page handlers.
 use super::*;
 use crate::models::user::AuthSource;
+/// User management page handlers.
+use crate::services::text_limits::{LONG_NAME_MAX, NAME_MAX, PERSON_MAX, too_long};
 
 /// Validate a candidate password against the configured minimum length.
 ///
@@ -28,6 +29,7 @@ const USER_SORTS: &[&str] = &["last_login", "-last_login"];
 
 pub async fn user_list(
     State(state): State<AppState>,
+    incoming_flash: IncomingFlash,
     auth_user: WebAuthUser,
     perms: crate::auth::PermissionContext,
     browser_tz: BrowserTz,
@@ -42,7 +44,8 @@ pub async fn user_list(
 
     let user = Some(user_context_from_auth(&auth_user));
     let base = BaseTemplate::new("Users".to_string(), user.clone(), browser_tz.0)
-        .with_current_path("/accounts/users");
+        .with_current_path("/accounts/users")
+        .with_messages(flash_messages_for_template(&incoming_flash));
     let (title, user_ctx, vauban, messages, language_code, sidebar_content, header_user) =
         apply_sidebar_rbac(&state, &auth_user, base)
             .await
@@ -450,6 +453,7 @@ pub struct UpdateUserWebForm {
 /// User create form page (GET /accounts/users/new).
 pub async fn user_create_form(
     State(state): State<AppState>,
+    incoming_flash: IncomingFlash,
     auth_user: WebAuthUser,
     perms: crate::auth::PermissionContext,
     browser_tz: BrowserTz,
@@ -464,7 +468,8 @@ pub async fn user_create_form(
 
     let user = Some(user_context_from_auth(&auth_user));
     let base = BaseTemplate::new("New User".to_string(), user, browser_tz.0)
-        .with_current_path("/accounts/users");
+        .with_current_path("/accounts/users")
+        .with_messages(flash_messages_for_template(&incoming_flash));
 
     let password_min_length = state.config.security.password_min_length;
     let can_manage_superusers = perms.users_manage_admins;
@@ -613,6 +618,13 @@ pub async fn create_user_web(
     // Sanitize text fields to prevent stored XSS
     let sanitized_first_name = sanitize_opt(form.first_name.filter(|s| !s.is_empty()));
     let sanitized_last_name = sanitize_opt(form.last_name.filter(|s| !s.is_empty()));
+    if let Some(said) = person_too_long(
+        &form.email,
+        sanitized_first_name.as_deref(),
+        sanitized_last_name.as_deref(),
+    ) {
+        return flash_redirect(flash.error(said), "/accounts/users/new");
+    }
 
     let result = diesel::insert_into(users::table)
         .values((
@@ -1101,6 +1113,16 @@ pub async fn update_user_web(
     // Sanitize text fields to prevent stored XSS
     let sanitized_first_name = sanitize_opt_ref(form.first_name.as_ref().filter(|s| !s.is_empty()));
     let sanitized_last_name = sanitize_opt_ref(form.last_name.as_ref().filter(|s| !s.is_empty()));
+    if let Some(said) = person_too_long(
+        &form.email,
+        sanitized_first_name.as_deref(),
+        sanitized_last_name.as_deref(),
+    ) {
+        return flash_redirect(
+            flash.error(said),
+            &format!("/accounts/users/{}/edit", user_uuid),
+        );
+    }
 
     // Drop the pre-tx connection: `run_serializable` checks one out of
     // its own (potentially different to allow proper isolation) and
@@ -2048,6 +2070,7 @@ pub async fn profile(
 // allow-ungated: self-service; caller own MFA enrolment
 pub async fn mfa_setup(
     State(state): State<AppState>,
+    incoming_flash: IncomingFlash,
     auth_user: WebAuthUser,
     session_id: crate::middleware::auth::AuthSessionId,
     browser_tz: BrowserTz,
@@ -2056,7 +2079,8 @@ pub async fn mfa_setup(
 
     let user = Some(user_context_from_auth(&auth_user));
     let base = BaseTemplate::new("MFA Setup".to_string(), user.clone(), browser_tz.0)
-        .with_current_path("/accounts/mfa");
+        .with_current_path("/accounts/mfa")
+        .with_messages(flash_messages_for_template(&incoming_flash));
     let (title, user_ctx, vauban, messages, language_code, sidebar_content, header_user) =
         apply_sidebar_rbac(&state, &auth_user, base)
             .await
@@ -2121,6 +2145,7 @@ pub async fn mfa_setup(
 // allow-ungated: self-service; lists the caller own login sessions only
 pub async fn user_sessions(
     State(state): State<AppState>,
+    incoming_flash: IncomingFlash,
     auth_user: WebAuthUser,
     session_id: crate::middleware::auth::AuthSessionId,
     browser_tz: BrowserTz,
@@ -2129,7 +2154,8 @@ pub async fn user_sessions(
 
     let user = Some(user_context_from_auth(&auth_user));
     let base = BaseTemplate::new("My Login Sessions".to_string(), user.clone(), browser_tz.0)
-        .with_current_path("/accounts/login-sessions");
+        .with_current_path("/accounts/login-sessions")
+        .with_messages(flash_messages_for_template(&incoming_flash));
     let (title, user_ctx, vauban, messages, language_code, sidebar_content, header_user) =
         apply_sidebar_rbac(&state, &auth_user, base)
             .await
@@ -2217,6 +2243,7 @@ pub async fn user_sessions(
 // allow-ungated: self-service; lists the caller own API keys only
 pub async fn api_keys(
     State(state): State<AppState>,
+    incoming_flash: IncomingFlash,
     auth_user: WebAuthUser,
     browser_tz: BrowserTz,
 ) -> Result<impl IntoResponse, AppError> {
@@ -2224,7 +2251,8 @@ pub async fn api_keys(
 
     let user = Some(user_context_from_auth(&auth_user));
     let base = BaseTemplate::new("API Keys".to_string(), user.clone(), browser_tz.0)
-        .with_current_path("/accounts/apikeys");
+        .with_current_path("/accounts/apikeys")
+        .with_messages(flash_messages_for_template(&incoming_flash));
     let (title, user_ctx, vauban, messages, language_code, sidebar_content, header_user) =
         apply_sidebar_rbac(&state, &auth_user, base)
             .await
@@ -2636,6 +2664,13 @@ pub async fn create_api_key_form(
 /// refusal, why the last one was not accepted. A refusal the user can
 /// correct comes back as the form itself: HTMX swaps nothing on a 4xx,
 /// and the dialog would seem to do nothing.
+/// Why what names a person is refused, as it is stored.
+fn person_too_long(email: &str, first: Option<&str>, last: Option<&str>) -> Option<String> {
+    too_long("Email", email, LONG_NAME_MAX)
+        .or_else(|| too_long("First name", first.unwrap_or_default(), PERSON_MAX))
+        .or_else(|| too_long("Last name", last.unwrap_or_default(), PERSON_MAX))
+}
+
 fn api_key_form(
     perms: &crate::auth::PermissionContext,
     error: Option<String>,
@@ -2697,6 +2732,16 @@ pub async fn create_api_key(
         Err(refusal) => return api_key_form(&perms, Some(refusal.to_string())),
     };
 
+    let key_name = form.name.trim();
+    let refused = if key_name.is_empty() {
+        Some("Key name is required".to_string())
+    } else {
+        too_long("Key name", key_name, NAME_MAX)
+    };
+    if refused.is_some() {
+        return api_key_form(&perms, refused);
+    }
+
     let mut conn = state
         .db_pool
         .get()
@@ -2739,7 +2784,7 @@ pub async fn create_api_key(
     let new_key = NewApiKey {
         uuid: uuid::Uuid::new_v4(),
         user_id,
-        name: form.name.clone(),
+        name: key_name.to_string(),
         key_prefix,
         key_hash: hash,
         scopes: scopes_json,
@@ -2755,7 +2800,7 @@ pub async fn create_api_key(
 
     // Return success message with the key (only shown once)
     let template = ApikeyCreatedTemplate {
-        name: form.name.clone(),
+        name: key_name.to_string(),
         key: full_key,
     };
     let html = template
@@ -2768,6 +2813,7 @@ pub async fn create_api_key(
 /// Admin: list all users' auth sessions.
 pub async fn admin_user_sessions(
     State(state): State<AppState>,
+    incoming_flash: IncomingFlash,
     auth_user: WebAuthUser,
     session_id: crate::middleware::auth::AuthSessionId,
     perms: crate::auth::PermissionContext,
@@ -2784,7 +2830,8 @@ pub async fn admin_user_sessions(
 
     let user = Some(user_context_from_auth(&auth_user));
     let base = BaseTemplate::new("All Login Sessions".to_string(), user.clone(), browser_tz.0)
-        .with_current_path("/accounts/all-login-sessions");
+        .with_current_path("/accounts/all-login-sessions")
+        .with_messages(flash_messages_for_template(&incoming_flash));
     let (title, user_ctx, vauban, messages, language_code, sidebar_content, header_user) =
         apply_sidebar_rbac(&state, &auth_user, base)
             .await

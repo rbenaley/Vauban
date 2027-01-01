@@ -308,7 +308,7 @@ fn make_rule_detail(
             require_mfa: false,
             require_approval: false,
             max_session_duration: None,
-            is_active: true,
+            state: shared::rule_validity::RuleState::Active,
             priority: 10,
             created_at: "2026-04-30 10:00".to_string(),
             updated_at: "2026-04-30 11:00".to_string(),

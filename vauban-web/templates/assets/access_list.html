@@ -92,6 +92,8 @@
                         class="mt-1 block w-full rounded-md border-gray-300 shadow-sm focus:border-vauban-500 focus:ring-vauban-500 dark:bg-gray-700 dark:border-gray-600 dark:text-white sm:text-sm">
                     <option value="">All statuses</option>
                     <option value="active" {% if status_filter.as_deref() == Some("active") %}selected{% endif %}>Active</option>
+                    <option value="scheduled" {% if status_filter.as_deref() == Some("scheduled") %}selected{% endif %}>Scheduled</option>
+                    <option value="expired" {% if status_filter.as_deref() == Some("expired") %}selected{% endif %}>Expired</option>
                     <option value="inactive" {% if status_filter.as_deref() == Some("inactive") %}selected{% endif %}>Inactive</option>
                 </select>
             </div>
@@ -216,7 +218,7 @@
                         </td>
                         <td class="px-3 py-4 sm:px-4 lg:px-6 whitespace-nowrap align-top">
                             <span class="inline-flex items-center rounded-full px-2.5 py-0.5 text-xs font-medium {{ rule.status_class() }}">
-                                {% if rule.is_active %}Active{% else %}Inactive{% endif %}
+                                {{ rule.state.label() }}
                             </span>
                         </td>
                         <td class="px-3 py-4 sm:px-4 lg:px-6 whitespace-nowrap text-right text-sm font-medium align-top">

@@ -899,7 +899,7 @@ fn one_access_rule() -> AccessRuleListItem {
         user_group_name: "Ops".to_string(),
         asset_group_name: "Prod".to_string(),
         allowed_protocols: vec!["ssh".to_string()],
-        is_active: true,
+        state: shared::rule_validity::RuleState::Active,
         require_mfa: false,
         require_approval: false,
     }
@@ -1118,7 +1118,7 @@ fn one_secret_rule() -> SecretRuleItem {
         user_group_name: "Ops".to_string(),
         secret_group_name: "Prod credentials".to_string(),
         asset_group_name: "All assets".to_string(),
-        is_active: true,
+        state: shared::rule_validity::RuleState::Active,
         is_eclipsed: false,
     }
 }

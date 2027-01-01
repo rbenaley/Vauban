@@ -57,11 +57,7 @@
                     <td class="px-4 py-3 text-sm text-gray-700 dark:text-gray-300">{{ r.asset_group_name }}</td>
                     <td class="px-4 py-3 text-xs text-gray-500 dark:text-gray-400">{{ r.tools_summary }}</td>
                     <td class="px-4 py-3 text-sm">
-                        {% if r.is_active %}
-                        <span class="text-green-700 dark:text-green-300">Active</span>
-                        {% else %}
-                        <span class="text-gray-500">Inactive</span>
-                        {% endif %}
+                        <span class="inline-flex items-center rounded-full px-2.5 py-0.5 text-xs font-medium {{ crate::templates::rule_state_class(r.state) }}">{{ r.state.label() }}</span>
                     </td>
                     <td class="px-4 py-3 whitespace-nowrap text-right text-sm font-medium">
                         <a href="/sessions/mcp/access/{{ r.uuid }}/edit"

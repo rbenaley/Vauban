@@ -12,6 +12,7 @@ use shared::messages::{
     AssetGroupInfo, DEFAULT_IPC_PAGE_LIMIT, GroupOption, IpcPage, IpcPageParams,
     MAX_IPC_PAGE_LIMIT, VaubanGroupInfo,
 };
+use shared::rule_validity::{duration_refusal, window_refusal};
 use shared::session_token::{
     SessionToken, SessionTokenParams, TOKEN_TTL_SECONDS_MCP, TokenIssuerKey,
 };
@@ -590,12 +591,14 @@ pub async fn handle_access_request(pool: &DbPool, request: AccessRequest) -> Acc
             uuid,
             data,
             actor_uuid,
+            held,
         } => {
             crate::secrets::handle_update_secret_access_rule(
                 &mut conn,
                 &uuid,
                 data,
                 actor_uuid.as_deref(),
+                &held,
             )
             .await
         }
@@ -1699,25 +1702,35 @@ fn escape_sql_array_literal(s: &str) -> String {
     format!("'{sanitised}'")
 }
 
-/// The shortest duration of the rules that grant an access. On an MCP rule a
-/// limit of zero or less is no limit: it neither ends the visits at once nor
-/// hides the duration of another rule.
-fn shortest_duration(protocol: &str, durations: impl Iterator<Item = Option<i32>>) -> Option<i32> {
-    durations
-        .flatten()
-        .filter(|secs| protocol != "mcp" || *secs > 0)
-        .min()
-}
-
-#[cfg(test)]
-#[test]
-fn a_zero_duration_on_an_mcp_rule_hides_no_other() {
-    let of = |protocol: &str, all: &[Option<i32>]| shortest_duration(protocol, all.iter().copied());
-    assert_eq!(of("mcp", &[Some(0), Some(600), None]), Some(600));
-    assert_eq!(of("mcp", &[Some(-1), Some(0)]), None);
-    assert_eq!(of("mcp", &[Some(1), Some(600)]), Some(1));
-    assert_eq!(of("mcp", &[]), None);
-    assert_eq!(of("ssh", &[Some(0), Some(600)]), Some(0));
+/// What the rules that apply to one access say together, each given as
+/// `(require_mfa, require_approval, max_session_duration)`: the strictest
+/// setting of all. No rule grants nothing, and neither does one that leaves
+/// no time for a session (an older version let zero be stored).
+fn verdict(rules: impl IntoIterator<Item = (bool, bool, Option<i32>)>) -> AccessCheckResult {
+    let mut all = AccessCheckResult {
+        allowed: false,
+        require_mfa: false,
+        require_approval: false,
+        max_session_duration: None,
+    };
+    for (mfa, approval, duration) in rules {
+        if shared::rule_validity::opens_nothing(duration) {
+            return AccessCheckResult {
+                allowed: false,
+                require_mfa: false,
+                require_approval: false,
+                max_session_duration: None,
+            };
+        }
+        all.allowed = true;
+        all.require_mfa |= mfa;
+        all.require_approval |= approval;
+        all.max_session_duration = match (all.max_session_duration, duration) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+    }
+    all
 }
 
 async fn handle_check_access(
@@ -1747,40 +1760,20 @@ async fn handle_check_access(
         .await;
 
     match matching_rules {
-        Ok(rules) if rules.is_empty() => {
-            info!(
-                user_id,
-                asset_group_id, protocol, "Access denied: no matching rules"
-            );
-            AccessResponse::AccessChecked(AccessCheckResult {
-                allowed: false,
-                require_mfa: false,
-                require_approval: false,
-                max_session_duration: None,
-            })
-        }
         Ok(rules) => {
-            let require_mfa = rules.iter().any(|(mfa, _, _)| *mfa);
-            let require_approval = rules.iter().any(|(_, just, _)| *just);
-            let max_session_duration =
-                shortest_duration(protocol, rules.iter().map(|(_, _, dur)| *dur));
-
+            let rule_count = rules.len();
+            let result = verdict(rules);
             info!(
                 user_id,
                 asset_group_id,
                 protocol,
-                rule_count = rules.len(),
-                require_mfa,
-                require_approval,
-                "Access granted"
+                rule_count,
+                allowed = result.allowed,
+                require_mfa = result.require_mfa,
+                require_approval = result.require_approval,
+                "Access checked"
             );
-
-            AccessResponse::AccessChecked(AccessCheckResult {
-                allowed: true,
-                require_mfa,
-                require_approval,
-                max_session_duration,
-            })
+            AccessResponse::AccessChecked(result)
         }
         Err(e) => AccessResponse::Error(format!("Failed to check access: {}", e)),
     }
@@ -1850,32 +1843,8 @@ async fn handle_check_access_multi(
                     // asset). The OR/min semantics is identical to what
                     // the existing code does for overlapping static
                     // rules -- virtual rules just join the candidate set.
-                    let static_rules = group_map.get(&ag_id);
-                    let any_rule_applies =
-                        static_rules.is_some_and(|r| !r.is_empty()) || !virtual_rules.is_empty();
-                    let result = if any_rule_applies {
-                        let combined = static_rules
-                            .into_iter()
-                            .flatten()
-                            .chain(virtual_rules.iter());
-                        let combined: Vec<&(bool, bool, Option<i32>)> = combined.collect();
-                        AccessCheckResult {
-                            allowed: true,
-                            require_mfa: combined.iter().any(|(mfa, _, _)| *mfa),
-                            require_approval: combined.iter().any(|(_, just, _)| *just),
-                            max_session_duration: shortest_duration(
-                                protocol,
-                                combined.iter().map(|(_, _, dur)| *dur),
-                            ),
-                        }
-                    } else {
-                        AccessCheckResult {
-                            allowed: false,
-                            require_mfa: false,
-                            require_approval: false,
-                            max_session_duration: None,
-                        }
-                    };
+                    let static_rules = group_map.get(&ag_id).into_iter().flatten();
+                    let result = verdict(static_rules.chain(&virtual_rules).copied());
                     AccessCheckResultEntry {
                         asset_group_id: ag_id,
                         result,
@@ -2080,22 +2049,19 @@ pub(crate) async fn handle_check_access_by_uuid(
         .filter_map(|e| e.result.allowed.then_some(&e.result))
         .collect();
 
-    let require_mfa = granting.iter().any(|r| r.require_mfa);
-    let require_approval = granting.iter().any(|r| r.require_approval);
-    let max_session_duration =
-        shortest_duration(protocol, granting.iter().map(|r| r.max_session_duration));
+    let result = verdict(
+        granting
+            .iter()
+            .map(|r| (r.require_mfa, r.require_approval, r.max_session_duration)),
+    );
+    let (require_mfa, require_approval) = (result.require_mfa, result.require_approval);
 
     info!(
         user_uuid,
         asset_uuid, protocol, require_mfa, require_approval, "CheckAccessByUuid granted"
     );
 
-    AccessResponse::AccessChecked(AccessCheckResult {
-        allowed: true,
-        require_mfa,
-        require_approval,
-        max_session_duration,
-    })
+    AccessResponse::AccessChecked(result)
 }
 
 async fn handle_list_accessible_groups(
@@ -2213,6 +2179,13 @@ async fn handle_create_access_rule(
         Err(e) => return AccessResponse::AccessRule(Err(e)),
     };
 
+    // Refused here, so for the pages, the API and MCP alike.
+    let refusal = window_refusal(valid_from.as_ref(), valid_until.as_ref(), Some(&now))
+        .or_else(|| duration_refusal(data.max_session_duration));
+    if let Some(why) = refusal {
+        return AccessResponse::AccessRule(Err(why.to_string()));
+    }
+
     let protocols: Vec<Option<String>> = data.allowed_protocols.iter().cloned().map(Some).collect();
     // Issue #22 — stamp the audit pair so the Metadata UI on
     // `/assets/access/{uuid}` can surface "Created by" /
@@ -2324,6 +2297,15 @@ async fn handle_list_access_rules(conn: &mut DbConnection, page: IpcPageParams) 
     }
 }
 
+/// What an edit compares itself with: version, protocols, window, duration.
+type StoredRule = (
+    chrono::DateTime<Utc>,
+    Vec<Option<String>>,
+    Option<chrono::DateTime<Utc>>,
+    Option<chrono::DateTime<Utc>>,
+    Option<i32>,
+);
+
 async fn handle_update_access_rule(
     conn: &mut DbConnection,
     uuid_str: &str,
@@ -2360,15 +2342,33 @@ async fn handle_update_access_rule(
                 // Locked: the version read is the one written over. Without a
                 // version, the caller read a rule without MCP: one that has
                 // it now would lose it.
-                let now_is: Option<(chrono::DateTime<Utc>, Vec<Option<String>>)> =
-                    access_rules::table
-                        .filter(access_rules::uuid.eq(rule_uuid))
-                        .select((access_rules::updated_at, access_rules::allowed_protocols))
-                        .for_update()
-                        .first(conn)
-                        .await
-                        .optional()?;
-                let changed = now_is.is_some_and(|(at, protocols)| match &held {
+                let now_is: Option<StoredRule> = access_rules::table
+                    .filter(access_rules::uuid.eq(rule_uuid))
+                    .select((
+                        access_rules::updated_at,
+                        access_rules::allowed_protocols,
+                        access_rules::valid_from,
+                        access_rules::valid_until,
+                        access_rules::max_session_duration,
+                    ))
+                    .for_update()
+                    .first(conn)
+                    .await
+                    .optional()?;
+                // What an older version let in may stay, so that such a rule
+                // can still be renamed or switched off.
+                if let Some((_, _, from, until, duration)) = &now_is {
+                    let window = window_refusal(valid_from.as_ref(), valid_until.as_ref(), None)
+                        .filter(|_| (*from, *until) != (valid_from, valid_until));
+                    let refusal = window.or_else(|| {
+                        duration_refusal(data.max_session_duration)
+                            .filter(|_| *duration != data.max_session_duration)
+                    });
+                    if let Some(why) = refusal {
+                        return Err(RuleToolsError::Refused(why));
+                    }
+                }
+                let changed = now_is.is_some_and(|(at, protocols, ..)| match &held {
                     Some(held) => at.to_rfc3339() != *held,
                     None => {
                         protocols.iter().flatten().any(|p| p == "mcp")
@@ -2411,7 +2411,11 @@ async fn handle_update_access_rule(
         .await;
 
     match affected {
-        Err(e @ (RuleToolsError::NotApproved(_) | RuleToolsError::Changed)) => {
+        Err(
+            e @ (RuleToolsError::NotApproved(_)
+            | RuleToolsError::Changed
+            | RuleToolsError::Refused(_)),
+        ) => {
             warn!(uuid = %uuid_str, refusal = %e, "Access rule update refused");
             AccessResponse::AccessRule(Err(e.to_string()))
         }
@@ -9601,6 +9605,57 @@ mod tests {
                 cleanup_rule(&pool, &rule.uuid).await;
             }
             mcp_fixture_cleanup(&pool, &ug, &ag, asset_id).await;
+        }
+    }
+}
+
+#[cfg(test)]
+mod verdict_tests {
+    use super::verdict;
+    use proptest::prelude::*;
+
+    #[test]
+    fn the_strictest_setting_of_all_the_rules_wins() {
+        let all = verdict([
+            (false, true, Some(600)),
+            (true, false, None),
+            (false, false, Some(60)),
+        ]);
+        assert!(all.allowed && all.require_mfa && all.require_approval);
+        assert_eq!(all.max_session_duration, Some(60));
+        assert!(!verdict([]).allowed);
+        assert_eq!(verdict([(false, false, None)]).max_session_duration, None);
+    }
+
+    /// An older version let a duration of zero be stored: SSH and RDP closed
+    /// at once, SFTP, SQL and MCP read "no limit".
+    #[test]
+    fn attack_a_rule_of_zero_seconds_grants_nothing() {
+        for zero in [0, -1, i32::MIN] {
+            assert!(!verdict([(false, false, Some(zero))]).allowed, "{zero}");
+            let beside = [(false, false, Some(600)), (true, false, Some(zero))];
+            assert!(!verdict(beside).allowed, "another rule does not open it");
+        }
+    }
+
+    proptest! {
+        /// One more rule never makes an access laxer, whatever the order.
+        #[test]
+        fn prop_a_rule_more_is_never_laxer(
+            rules in prop::collection::vec((any::<bool>(), any::<bool>(), prop::option::of(-2i32..9)), 1..6),
+            more in (any::<bool>(), any::<bool>(), prop::option::of(-2i32..9)),
+        ) {
+            let before = verdict(rules.clone());
+            let after = verdict(rules.iter().copied().chain([more]));
+            let other = verdict([more].into_iter().chain(rules.iter().rev().copied()));
+            prop_assert_eq!(format!("{after:?}"), format!("{other:?}"));
+            if after.allowed {
+                prop_assert!(before.allowed);
+                prop_assert!(after.require_mfa >= before.require_mfa);
+                prop_assert!(after.require_approval >= before.require_approval);
+                let time = |d: Option<i32>| d.unwrap_or(i32::MAX);
+                prop_assert!(time(after.max_session_duration) <= time(before.max_session_duration));
+            }
         }
     }
 }

@@ -7,7 +7,9 @@
 /// The virtual "All secrets" group is guarded at three layers: the UUID
 /// short-circuit below, the IPC handlers in vauban-access, and the
 /// Postgres triggers.
+use super::rule_form::named_texts;
 use super::*;
+use crate::services::text_limits::NAME_MAX;
 
 use crate::templates::secrets::{
     GroupSecretItem, SecretGroupCreateTemplate, SecretGroupDetailData, SecretGroupDetailTemplate,
@@ -69,6 +71,7 @@ pub struct RemoveSecretFromGroupWebForm {
 
 pub async fn secret_group_list(
     State(state): State<AppState>,
+    incoming_flash: IncomingFlash,
     auth_user: WebAuthUser,
     perms: crate::auth::PermissionContext,
     browser_tz: BrowserTz,
@@ -84,7 +87,8 @@ pub async fn secret_group_list(
 
     let user = Some(user_context_from_auth(&auth_user));
     let base = BaseTemplate::new("Secret Groups".to_string(), user.clone(), browser_tz.0)
-        .with_current_path("/vault/secrets/groups");
+        .with_current_path("/vault/secrets/groups")
+        .with_messages(flash_messages_for_template(&incoming_flash));
     let (title, user_ctx, vauban, messages, language_code, sidebar_content, header_user) =
         apply_sidebar_rbac(&state, &auth_user, base)
             .await
@@ -163,7 +167,8 @@ pub async fn secret_group_create_form(
 
     let user = Some(user_context_from_auth(&auth_user));
     let base = BaseTemplate::new("New Secret Group".to_string(), user.clone(), browser_tz.0)
-        .with_current_path("/vault/secrets/groups");
+        .with_current_path("/vault/secrets/groups")
+        .with_messages(flash_messages_for_template(&incoming_flash));
     let (title, user_ctx, vauban, messages, language_code, sidebar_content, header_user) =
         apply_sidebar_rbac(&state, &auth_user, base)
             .await
@@ -233,9 +238,16 @@ pub async fn create_secret_group_web(
         return flash_redirect(flash.error(msg), "/vault/secrets/groups/new");
     }
 
-    let sanitized_name = sanitize(form.name.trim());
+    let (sanitized_name, sanitized_desc) = match named_texts(
+        ("Group name", NAME_MAX),
+        &form.name,
+        form.description.clone(),
+        None,
+    ) {
+        Ok(texts) => texts,
+        Err(said) => return flash_redirect(flash.error(said), "/vault/secrets/groups/new"),
+    };
     let sanitized_slug = sanitize(form.slug.trim());
-    let sanitized_desc = sanitize_opt(form.description.filter(|s| !s.trim().is_empty()));
 
     match state
         .access_client
@@ -387,7 +399,8 @@ pub async fn secret_group_detail(
         user.clone(),
         browser_tz.0,
     )
-    .with_current_path("/vault/secrets/groups");
+    .with_current_path("/vault/secrets/groups")
+    .with_messages(flash_messages_for_template(&incoming_flash));
     let (title, user_ctx, vauban, messages, language_code, sidebar_content, header_user) =
         apply_sidebar_rbac(&state, &auth_user, base)
             .await
@@ -463,7 +476,8 @@ pub async fn secret_group_edit(
         user.clone(),
         browser_tz.0,
     )
-    .with_current_path("/vault/secrets/groups");
+    .with_current_path("/vault/secrets/groups")
+    .with_messages(flash_messages_for_template(&incoming_flash));
     let (title, user_ctx, vauban, messages, language_code, sidebar_content, header_user) =
         apply_sidebar_rbac(&state, &auth_user, base)
             .await
@@ -544,9 +558,16 @@ pub async fn update_secret_group_web(
         return flash_redirect(flash.error(msg), &edit_url);
     }
 
-    let sanitized_name = sanitize(form.name.trim());
+    let (sanitized_name, sanitized_desc) = match named_texts(
+        ("Group name", NAME_MAX),
+        &form.name,
+        form.description.clone(),
+        None,
+    ) {
+        Ok(texts) => texts,
+        Err(said) => return flash_redirect(flash.error(said), &edit_url),
+    };
     let sanitized_slug = sanitize(form.slug.trim());
-    let sanitized_desc = sanitize_opt(form.description.filter(|s| !s.trim().is_empty()));
 
     match state
         .access_client

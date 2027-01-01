@@ -91,6 +91,7 @@ mod mcp;
 mod mcp_access;
 mod mcp_discover;
 mod mcp_hitl;
+pub(crate) mod rule_form;
 pub use access_contestation::*;
 pub use mcp::*;
 pub use mcp_access::*;
@@ -546,9 +547,11 @@ pub async fn login_page(
     State(state): State<AppState>,
     jar: CookieJar,
     Query(query): Query<LoginPageQuery>,
+    incoming_flash: IncomingFlash,
     browser_tz: BrowserTz,
 ) -> Result<impl IntoResponse, AppError> {
-    let base = BaseTemplate::new("Login".to_string(), None, browser_tz.0);
+    let base = BaseTemplate::new("Login".to_string(), None, browser_tz.0)
+        .with_messages(flash_messages_for_template(&incoming_flash));
     let (title, user_ctx, vauban, messages, language_code, sidebar_content, header_user) =
         base.into_fields();
 

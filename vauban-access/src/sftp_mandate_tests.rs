@@ -415,8 +415,9 @@ fn window_clamps_an_out_of_range_length() {
 #[test]
 fn deadline_is_absent_without_any_term() {
     assert_eq!(connection_deadline(t0(), None, None), None);
-    assert_eq!(connection_deadline(t0(), Some(0), None), None);
-    assert_eq!(connection_deadline(t0(), Some(-3), None), None);
+    // No time at all is over at once.
+    assert_eq!(connection_deadline(t0(), Some(0), None), Some(t0()));
+    assert_eq!(connection_deadline(t0(), Some(-3), None), Some(t0()));
 }
 
 #[test]

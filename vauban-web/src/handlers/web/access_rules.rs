@@ -1,4 +1,7 @@
 /// Web CRUD handlers for access rules.
+use super::rule_form::{
+    Draft, draft_of, refused_by_access, rule_state, rule_texts, state_wanted, validity_from_form,
+};
 use super::*;
 
 use crate::services::mcp_rule_audit::RuleChange;
@@ -77,8 +80,9 @@ async fn live_virtual_asset_count(state: &AppState) -> Option<i64> {
 // Form structs
 // ============================================================================
 
-#[derive(Debug, serde::Deserialize)]
+#[derive(Debug, serde::Deserialize, serde::Serialize)]
 pub struct CreateAccessRuleWebForm {
+    #[serde(skip_serializing)]
     pub csrf_token: String,
     pub name: String,
     pub description: Option<String>,
@@ -113,9 +117,13 @@ pub struct CreateAccessRuleWebForm {
     pub priority: Option<String>,
 }
 
-#[derive(Debug, serde::Deserialize)]
+#[derive(Debug, serde::Deserialize, serde::Serialize)]
 pub struct UpdateAccessRuleWebForm {
+    #[serde(skip_serializing)]
     pub csrf_token: String,
+    /// The version of the rule the page showed.
+    #[serde(skip_serializing)]
+    pub version: Option<String>,
     pub name: String,
     pub description: Option<String>,
     pub user_group_id: i32,
@@ -324,6 +332,7 @@ pub(crate) fn to_rfc3339_opt(dt: &Option<chrono::DateTime<chrono::Utc>>) -> Opti
 
 pub async fn access_rules_list(
     State(state): State<AppState>,
+    incoming_flash: IncomingFlash,
     auth_user: WebAuthUser,
     perms: crate::auth::PermissionContext,
     browser_tz: BrowserTz,
@@ -335,31 +344,38 @@ pub async fn access_rules_list(
 
     let user = Some(user_context_from_auth(&auth_user));
     let base = BaseTemplate::new("Access Rules".to_string(), user.clone(), browser_tz.0)
-        .with_current_path("/assets/access");
+        .with_current_path("/assets/access")
+        .with_messages(flash_messages_for_template(&incoming_flash));
     let (title, user_ctx, vauban, messages, language_code, sidebar_content, header_user) =
         apply_sidebar_rbac(&state, &auth_user, base)
             .await
             .into_fields();
 
     use crate::services::list_filters::{
-        matches_bool, matches_search, opt_filter, paginate, parse_active_inactive, parse_page,
-        protocol_matches, slice_page,
+        matches_search, opt_filter, paginate, parse_page, protocol_matches, slice_page,
     };
 
     // Live filters (issue #28 pattern): search over name / user group /
     // asset group, protocol select (ssh / rdp / iacs family), status
-    // select (active / inactive). Filtering happens in memory on the
+    // select (the state shown). Filtering happens in memory on the
     // IPC-returned catalogue, exactly like /accounts/groups.
     let search_filter = opt_filter(&params, "search");
     let protocol_filter = opt_filter(&params, "protocol");
     let status_filter = opt_filter(&params, "status");
-    let active_wanted = parse_active_inactive(status_filter.as_deref());
 
     let client = &state.access_client;
     let rules: Vec<AccessRuleListItem> = {
         let list = client.list_access_rules().await?;
         list.into_iter()
-            .filter(|info| {
+            .map(|info| {
+                let state = rule_state(
+                    info.is_active,
+                    info.valid_from.as_deref(),
+                    info.valid_until.as_deref(),
+                );
+                (info, state)
+            })
+            .filter(|(info, state)| {
                 matches_search(
                     &[
                         info.name.as_str(),
@@ -368,15 +384,15 @@ pub async fn access_rules_list(
                     ],
                     search_filter.as_deref(),
                 ) && protocol_matches(&info.allowed_protocols, protocol_filter.as_deref())
-                    && matches_bool(info.is_active, active_wanted)
+                    && state_wanted(status_filter.as_deref(), *state)
             })
-            .map(|info| AccessRuleListItem {
+            .map(|(info, state)| AccessRuleListItem {
                 uuid: info.uuid,
                 name: info.name,
                 user_group_name: info.user_group_name,
                 asset_group_name: info.asset_group_name,
                 allowed_protocols: info.allowed_protocols,
-                is_active: info.is_active,
+                state,
                 require_mfa: info.require_mfa,
                 require_approval: info.require_approval,
             })
@@ -482,6 +498,11 @@ pub async fn access_rule_detail(
         }
     };
 
+    let rule_state = rule_state(
+        info.is_active,
+        info.valid_from.as_deref(),
+        info.valid_until.as_deref(),
+    );
     let detail = AccessRuleDetailData {
         uuid: info.uuid,
         name: info.name,
@@ -494,7 +515,7 @@ pub async fn access_rule_detail(
         require_mfa: info.require_mfa,
         require_approval: info.require_approval,
         max_session_duration: info.max_session_duration,
-        is_active: info.is_active,
+        state: rule_state,
         priority: info.priority,
         created_at: format_rfc3339_str_to_display(&info.created_at, browser_tz.0),
         updated_at: format_rfc3339_str_to_display(&info.updated_at, browser_tz.0),
@@ -508,7 +529,8 @@ pub async fn access_rule_detail(
         user.clone(),
         browser_tz.0,
     )
-    .with_current_path("/assets/access");
+    .with_current_path("/assets/access")
+    .with_messages(flash_messages_for_template(&incoming_flash));
     let (title, user_ctx, vauban, messages, language_code, sidebar_content, header_user) =
         apply_sidebar_rbac(&state, &auth_user, base)
             .await
@@ -544,6 +566,7 @@ pub async fn access_rule_create_form(
     auth_user: WebAuthUser,
     perms: crate::auth::PermissionContext,
     browser_tz: BrowserTz,
+    Query(typed): Query<HashMap<String, String>>,
 ) -> Response {
     let flash = incoming_flash.flash();
 
@@ -569,7 +592,8 @@ pub async fn access_rule_create_form(
 
     let user = Some(user_context_from_auth(&auth_user));
     let base = BaseTemplate::new("New Access Rule".to_string(), user.clone(), browser_tz.0)
-        .with_current_path("/assets/access");
+        .with_current_path("/assets/access")
+        .with_messages(flash_messages_for_template(&incoming_flash));
     let (title, user_ctx, vauban, messages, language_code, sidebar_content, header_user) =
         apply_sidebar_rbac(&state, &auth_user, base)
             .await
@@ -583,13 +607,7 @@ pub async fn access_rule_create_form(
         language_code,
         sidebar_content,
         header_user,
-        form: AccessRuleCreateForm {
-            is_active: true,
-            allowed_ssh: true,
-            allowed_rdp: true,
-            allowed_iacs: false,
-            ..Default::default()
-        },
+        form: create_form_fields(Draft::read(typed)),
         user_groups,
         asset_groups,
         industrial_enabled: state.config.industrial.enabled,
@@ -604,6 +622,61 @@ pub async fn access_rule_create_form(
             flash_redirect(flash.error("Failed to render form"), "/assets/access")
         }
     }
+}
+
+/// The create form as it is shown: what was typed, when a refused form
+/// comes back. No protocol is ticked in advance: each one is a choice.
+fn create_form_fields(draft: Option<Draft>) -> AccessRuleCreateForm {
+    let Some(typed) = draft else {
+        return AccessRuleCreateForm {
+            is_active: true,
+            ..Default::default()
+        };
+    };
+    AccessRuleCreateForm {
+        name: typed.text("name"),
+        description: typed.text("description"),
+        user_group_id: typed.text("user_group_id"),
+        asset_group_id: typed.text("asset_group_id"),
+        allowed_ssh: typed.ticked("allowed_ssh"),
+        allowed_rdp: typed.ticked("allowed_rdp"),
+        allowed_sftp: typed.ticked("allowed_sftp"),
+        allowed_mysql: typed.ticked("allowed_mysql"),
+        allowed_postgres: typed.ticked("allowed_postgres"),
+        allowed_iacs: typed.ticked("allowed_iacs"),
+        valid_from: typed.text("valid_from"),
+        valid_until: typed.text("valid_until"),
+        require_mfa: typed.ticked("require_mfa"),
+        require_approval: typed.ticked("require_approval"),
+        duration_value: typed.number("duration_value"),
+        duration_unit: typed.text("duration_unit"),
+        is_active: typed.ticked("is_active"),
+        priority: typed.text("priority"),
+    }
+}
+
+/// Put what was typed over the stored rule, when a refused edit comes back.
+fn keep_typed(rule: &mut AccessRuleEdit, typed: &Draft) {
+    rule.name = typed.text("name");
+    rule.description = typed.text("description");
+    rule.user_group_id = typed.number("user_group_id").unwrap_or(rule.user_group_id);
+    rule.asset_group_id = typed
+        .number("asset_group_id")
+        .unwrap_or(rule.asset_group_id);
+    rule.allowed_ssh = typed.ticked("allowed_ssh");
+    rule.allowed_rdp = typed.ticked("allowed_rdp");
+    rule.allowed_sftp = typed.ticked("allowed_sftp");
+    rule.allowed_mysql = typed.ticked("allowed_mysql");
+    rule.allowed_postgres = typed.ticked("allowed_postgres");
+    rule.allowed_iacs = typed.ticked("allowed_iacs");
+    rule.valid_from = typed.text("valid_from");
+    rule.valid_until = typed.text("valid_until");
+    rule.require_mfa = typed.ticked("require_mfa");
+    rule.require_approval = typed.ticked("require_approval");
+    rule.duration_value = typed.number("duration_value");
+    rule.duration_unit = typed.text("duration_unit");
+    rule.is_active = typed.ticked("is_active");
+    rule.priority = typed.text("priority");
 }
 
 // ============================================================================
@@ -637,9 +710,12 @@ pub async fn create_access_rule_web(
         );
     }
 
-    if form.name.trim().is_empty() {
-        return flash_redirect(flash.error("Rule name is required"), "/assets/access/new");
-    }
+    let new_url = draft_of("/assets/access/new", &form);
+    let (sanitized_name, sanitized_desc) =
+        match rule_texts(&form.name, form.description.clone(), None) {
+            Ok(texts) => texts,
+            Err(said) => return flash_redirect(flash.error(said), &new_url),
+        };
 
     // Industrial kill-switch (layer 4 of 4): refuse to create an
     // access rule that would grant IACS protocols while the master
@@ -662,7 +738,7 @@ pub async fn create_access_rule_web(
                     "IACS protocols cannot be added to an access rule while \
                      industrial.enabled = false",
                 ),
-                "/assets/access/new",
+                &new_url,
             );
         }
         None
@@ -672,7 +748,7 @@ pub async fn create_access_rule_web(
     if form.allowed_sftp.is_some() && !state.config.ssh.sftp.enabled {
         return flash_redirect(
             flash.error("SFTP cannot be added to an access rule while ssh.sftp.enabled = false"),
-            "/assets/access/new",
+            &new_url,
         );
     }
     // Same rule for the SQL protocols: hidden while their listener is
@@ -685,7 +761,7 @@ pub async fn create_access_rule_web(
                 "MySQL and PostgreSQL cannot be added to an access rule while \
                  ssh.database.enabled = false",
             ),
-            "/assets/access/new",
+            &new_url,
         );
     }
     let mut protocols = build_protocols(
@@ -698,21 +774,22 @@ pub async fn create_access_rule_web(
     if protocols.is_empty() {
         return flash_redirect(
             flash.error("At least one protocol must be selected"),
-            "/assets/access/new",
+            &new_url,
         );
     }
 
-    let sanitized_name = sanitize(form.name.trim());
-    let sanitized_desc = sanitize_opt(form.description.filter(|s| !s.trim().is_empty()));
-    let valid_from = parse_datetime(&form.valid_from, browser_tz.0);
-    let valid_until = parse_datetime(&form.valid_until, browser_tz.0);
+    let (valid_from, valid_until) =
+        match validity_from_form(&form.valid_from, &form.valid_until, browser_tz.0) {
+            Ok(window) => window,
+            Err(said) => return flash_redirect(flash.error(said), &new_url),
+        };
     let max_dur: Option<i32> = match crate::utils::resolve_duration_seconds(
         form.duration_value,
         form.duration_unit.as_deref(),
     ) {
         Ok(d) => d,
         Err(msg) => {
-            return flash_redirect(flash.error(msg), "/assets/access/new");
+            return flash_redirect(flash.error(msg), &new_url);
         }
     };
     let priority: i32 = form
@@ -728,8 +805,8 @@ pub async fn create_access_rule_web(
         user_group_id: form.user_group_id,
         asset_group_id: form.asset_group_id,
         allowed_protocols: protocols.clone(),
-        valid_from: to_rfc3339_opt(&valid_from),
-        valid_until: to_rfc3339_opt(&valid_until),
+        valid_from,
+        valid_until,
         require_mfa: form.require_mfa.is_some(),
         require_approval: form.require_approval.is_some(),
         max_session_duration: max_dur,
@@ -773,14 +850,14 @@ pub async fn create_access_rule_web(
         {
             flash_redirect(
                 flash.error("A rule for this user group / asset group combination already exists"),
-                "/assets/access/new",
+                &new_url,
             )
         }
         Err(e) => {
             tracing::error!("Failed to create access rule: {}", e);
             flash_redirect(
-                flash.error("Failed to create access rule"),
-                "/assets/access/new",
+                flash.error(refused_by_access(&e).unwrap_or("Failed to create access rule")),
+                &new_url,
             )
         }
     }
@@ -797,6 +874,7 @@ pub async fn access_rule_edit(
     perms: crate::auth::PermissionContext,
     browser_tz: BrowserTz,
     axum::extract::Path(uuid_str): axum::extract::Path<String>,
+    Query(typed): Query<HashMap<String, String>>,
 ) -> Response {
     let flash = incoming_flash.flash();
 
@@ -846,7 +924,7 @@ pub async fn access_rule_edit(
         };
 
         let (dur_val, dur_unit) = crate::utils::duration_to_value_unit(info.max_session_duration);
-        let rule_edit = AccessRuleEdit {
+        let mut rule_edit = AccessRuleEdit {
             uuid: info.uuid.clone(),
             name: info.name.clone(),
             description: info.description.clone().unwrap_or_default(),
@@ -875,7 +953,11 @@ pub async fn access_rule_edit(
             duration_unit: dur_unit.to_string(),
             is_active: info.is_active,
             priority: info.priority.to_string(),
+            version: info.updated_at,
         };
+        if let Some(typed) = Draft::read(typed) {
+            keep_typed(&mut rule_edit, &typed);
+        }
         (rule_edit, info.name, ug, ag)
     };
 
@@ -885,7 +967,8 @@ pub async fn access_rule_edit(
         user.clone(),
         browser_tz.0,
     )
-    .with_current_path("/assets/access");
+    .with_current_path("/assets/access")
+    .with_messages(flash_messages_for_template(&incoming_flash));
     let (title, user_ctx, vauban, messages, language_code, sidebar_content, header_user) =
         apply_sidebar_rbac(&state, &auth_user, base)
             .await
@@ -959,14 +1042,14 @@ pub async fn update_access_rule_web(
     // This form knows neither MCP nor its tools: saved from here (a page
     // opened before the rule had MCP), the rule would lose both.
     // A rule that cannot be read may be one of those: nothing is saved.
-    match state.access_client.get_access_rule(&uuid_str).await {
+    let existing = match state.access_client.get_access_rule(&uuid_str).await {
         Ok(existing) if protocols_include_mcp(&existing.allowed_protocols) => {
             return flash_redirect(
                 flash.error("This rule grants MCP: nothing was saved, edit it here"),
                 &mcp_access_edit_path(&uuid_str),
             );
         }
-        Ok(_) => {}
+        Ok(existing) => existing,
         Err(AppError::Ipc(ref msg)) if msg.to_lowercase().contains("not found") => {
             return flash_redirect(flash.error("Access rule not found"), "/assets/access");
         }
@@ -977,14 +1060,27 @@ pub async fn update_access_rule_web(
                 &format!("/assets/access/{}/edit", uuid_str),
             );
         }
-    }
-
-    if form.name.trim().is_empty() {
+    };
+    // Saved over another version than the one it shows, the page would put
+    // back what somebody changed since.
+    if form
+        .version
+        .as_ref()
+        .is_some_and(|v| *v != existing.updated_at)
+    {
         return flash_redirect(
-            flash.error("Rule name is required"),
+            flash.error(RULE_CHANGED_MESSAGE),
             &format!("/assets/access/{}/edit", uuid_str),
         );
     }
+
+    let edit_url = draft_of(&format!("/assets/access/{}/edit", uuid_str), &form);
+    let held = (existing.name.as_str(), existing.description.as_deref());
+    let (sanitized_name, sanitized_desc) =
+        match rule_texts(&form.name, form.description.clone(), Some(held)) {
+            Ok(texts) => texts,
+            Err(said) => return flash_redirect(flash.error(said), &edit_url),
+        };
 
     // Industrial kill-switch (layer 4 of 4): on edit we have to
     // distinguish three cases:
@@ -1016,7 +1112,7 @@ pub async fn update_access_rule_web(
                     "IACS protocols cannot be added to an access rule while \
                      industrial.enabled = false",
                 ),
-                &format!("/assets/access/{}/edit", uuid_str),
+                &edit_url,
             );
         }
         None
@@ -1024,7 +1120,7 @@ pub async fn update_access_rule_web(
     if form.allowed_sftp.is_some() && !state.config.ssh.sftp.enabled {
         return flash_redirect(
             flash.error("SFTP cannot be added to an access rule while ssh.sftp.enabled = false"),
-            &format!("/assets/access/{}/edit", uuid_str),
+            &edit_url,
         );
     }
     if (form.allowed_mysql.is_some() || form.allowed_postgres.is_some())
@@ -1035,7 +1131,7 @@ pub async fn update_access_rule_web(
                 "MySQL and PostgreSQL cannot be added to an access rule while \
                  ssh.database.enabled = false",
             ),
-            &format!("/assets/access/{}/edit", uuid_str),
+            &edit_url,
         );
     }
     let mut protocols = build_protocols(
@@ -1045,9 +1141,7 @@ pub async fn update_access_rule_web(
         &allowed_iacs_form,
     );
     push_sql_protocols(&mut protocols, &form.allowed_mysql, &form.allowed_postgres);
-    if !state.config.ssh.database.enabled
-        && let Ok(existing) = state.access_client.get_access_rule(&uuid_str).await
-    {
+    if !state.config.ssh.database.enabled {
         keep_hidden_sql_protocols(&mut protocols, &existing.allowed_protocols);
     }
 
@@ -1055,7 +1149,6 @@ pub async fn update_access_rule_web(
     // checkbox is hidden, so an edit must not strip `sftp` from a rule
     // that already carries it.
     if !state.config.ssh.sftp.enabled
-        && let Ok(existing) = state.access_client.get_access_rule(&uuid_str).await
         && existing
             .allowed_protocols
             .iter()
@@ -1070,9 +1163,7 @@ pub async fn update_access_rule_web(
     // Frozen-but-preserved: when industrial is off, fetch the rule's
     // current `iacs_*` protocols and merge them back in so a no-op
     // edit does not strip them.
-    if !state.config.industrial.enabled
-        && let Ok(existing) = state.access_client.get_access_rule(&uuid_str).await
-    {
+    if !state.config.industrial.enabled {
         for p in existing.allowed_protocols.iter() {
             if p.starts_with("iacs_") && !protocols.contains(p) {
                 protocols.push(p.clone());
@@ -1083,15 +1174,15 @@ pub async fn update_access_rule_web(
     if protocols.is_empty() {
         return flash_redirect(
             flash.error("At least one protocol must be selected"),
-            &format!("/assets/access/{}/edit", uuid_str),
+            &edit_url,
         );
     }
 
-    let sanitized_name = sanitize(form.name.trim());
-    let sanitized_desc = sanitize_opt(form.description.filter(|s| !s.trim().is_empty()));
-    let valid_from = parse_datetime(&form.valid_from, browser_tz.0);
-    let valid_until = parse_datetime(&form.valid_until, browser_tz.0);
-    let edit_url = format!("/assets/access/{}/edit", uuid_str);
+    let (valid_from, valid_until) =
+        match validity_from_form(&form.valid_from, &form.valid_until, browser_tz.0) {
+            Ok(window) => window,
+            Err(said) => return flash_redirect(flash.error(said), &edit_url),
+        };
     let max_dur: Option<i32> = match crate::utils::resolve_duration_seconds(
         form.duration_value,
         form.duration_unit.as_deref(),
@@ -1114,8 +1205,8 @@ pub async fn update_access_rule_web(
         user_group_id: form.user_group_id,
         asset_group_id: form.asset_group_id,
         allowed_protocols: protocols.clone(),
-        valid_from: to_rfc3339_opt(&valid_from),
-        valid_until: to_rfc3339_opt(&valid_until),
+        valid_from,
+        valid_until,
         require_mfa: form.require_mfa.is_some(),
         require_approval: form.require_approval.is_some(),
         max_session_duration: max_dur,
@@ -1129,7 +1220,12 @@ pub async fn update_access_rule_web(
     // Issue #22 — forward the operator UUID so vauban-access
     // re-stamps `updated_by_id` on the row.
     match client
-        .update_access_rule(&uuid_str, data, Some(auth_user.uuid.clone()))
+        .update_access_rule(
+            &uuid_str,
+            data,
+            Some(auth_user.uuid.clone()),
+            Some(existing.updated_at.clone()),
+        )
         .await
     {
         Ok(_) => {
@@ -1151,9 +1247,9 @@ pub async fn update_access_rule_web(
                 &format!("/assets/access/{}", uuid_str),
             )
         }
-        // It was given MCP since it was read above.
-        Err(AppError::Conflict(ref said)) => flash_redirect(
-            flash.error(said.clone()),
+        // Changed since it was read above: the page shows it as it is now.
+        Err(AppError::Conflict(_)) => flash_redirect(
+            flash.error(RULE_CHANGED_MESSAGE),
             &format!("/assets/access/{}/edit", uuid_str),
         ),
         Err(AppError::Ipc(ref msg)) if msg.to_lowercase().contains("not found") => {
@@ -1171,7 +1267,8 @@ pub async fn update_access_rule_web(
         }
         Err(e) => {
             tracing::error!("Failed to update access rule: {}", e);
-            flash_redirect(flash.error("Failed to update access rule"), &edit_url)
+            let said = refused_by_access(&e).unwrap_or("Failed to update access rule");
+            flash_redirect(flash.error(said), &edit_url)
         }
     }
 }

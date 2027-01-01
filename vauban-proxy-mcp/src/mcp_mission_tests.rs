@@ -649,7 +649,11 @@ async fn battle_a_request_never_opens_after_the_end_that_closed_it() {
             opening = started.elapsed();
         } else {
             // From before the call to a little after its opening.
-            tokio::time::sleep(opening * (turn - 1) / 30).await;
+            // Counted here: a timer of tokio is a millisecond late, and the
+            // opening of a fast machine is over by then.
+            while started.elapsed() < opening * (turn - 1) / 30 {
+                tokio::task::yield_now().await;
+            }
         }
         e.state.terminate_session(&e.sid, "user_terminated");
         call.await.unwrap();

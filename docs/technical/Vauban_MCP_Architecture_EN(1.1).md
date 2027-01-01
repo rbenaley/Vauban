@@ -981,8 +981,9 @@ tell (`attack_a_drift_goes_on_when_access_dies_in_the_middle`).
 Lost access, an expired rule, a soft-deleted user or an empty effective
 set terminates the visit. A visit whose approver granted it a duration
 keeps it: the rule's own limit cuts it only once it is stricter than it was
-at the open. A duration of zero or less limits nothing; the API refuses to
-write one on an MCP rule, one kept from another protocol included. If a shrunk allow-list cannot be pushed to
+at the open. A duration of zero or less is refused on every rule; one an
+older version stored leaves no time for a visit, so the rule grants nothing,
+whatever the protocol. If a shrunk allow-list cannot be pushed to
 the proxy, the visit is terminated too: a stale allow-list is never
 kept. This check is a safety net, not the normal path. It also covers
 the case where the message to the proxy was lost (the proxy was

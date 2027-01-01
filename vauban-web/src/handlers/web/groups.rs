@@ -1,10 +1,12 @@
 /// Vauban group management page handlers.
+use super::rule_form::named_texts;
 use super::*;
 use crate::services::mcp_lost_answer::Fate;
 use crate::services::mcp_rule_audit::{
     GROUP_DELETION_UNKNOWN, GroupJoin, RuleChange, announce_group_deletion, announce_group_join,
     announced_rules, late_group_deletion, late_group_leave,
 };
+use crate::services::text_limits::NAME_MAX;
 use shared::messages::VaubanGroupInfo as IpcVaubanGroupInfo;
 
 /// Format RFC3339 date string to display format in the caller's timezone.
@@ -25,6 +27,7 @@ fn format_rfc3339_datetime(s: &str, tz: chrono_tz::Tz) -> String {
 
 pub async fn group_list(
     State(state): State<AppState>,
+    incoming_flash: IncomingFlash,
     auth_user: WebAuthUser,
     perms: crate::auth::PermissionContext,
     browser_tz: BrowserTz,
@@ -36,7 +39,8 @@ pub async fn group_list(
 
     let user = Some(user_context_from_auth(&auth_user));
     let base = BaseTemplate::new("Groups".to_string(), user.clone(), browser_tz.0)
-        .with_current_path("/accounts/groups");
+        .with_current_path("/accounts/groups")
+        .with_messages(flash_messages_for_template(&incoming_flash));
     let (title, user_ctx, vauban, messages, language_code, sidebar_content, header_user) =
         apply_sidebar_rbac(&state, &auth_user, base)
             .await
@@ -309,6 +313,7 @@ pub struct CreateGroupWebForm {
 /// Vauban group create form page (GET /accounts/groups/new).
 pub async fn vauban_group_create_form(
     State(state): State<AppState>,
+    incoming_flash: IncomingFlash,
     auth_user: WebAuthUser,
     perms: crate::auth::PermissionContext,
     jar: CookieJar,
@@ -328,7 +333,8 @@ pub async fn vauban_group_create_form(
 
     let user = Some(user_context_from_auth(&auth_user));
     let base = BaseTemplate::new("Create Group".to_string(), user, browser_tz.0)
-        .with_current_path("/accounts/groups");
+        .with_current_path("/accounts/groups")
+        .with_messages(flash_messages_for_template(&incoming_flash));
 
     let (title, user_ctx, vauban, messages, language_code, sidebar_content, header_user) =
         apply_sidebar_rbac(&state, &auth_user, base)
@@ -385,16 +391,23 @@ pub async fn create_vauban_group_web(
     }
 
     // Validate name
-    if form.name.trim().is_empty() || form.name.len() > 100 {
+    if form.name.trim().is_empty() {
         return flash_redirect(
-            flash.error("Group name must be between 1 and 100 characters"),
+            flash.error("Group name is required"),
             "/accounts/groups/new",
         );
     }
 
     // Sanitize text fields to prevent stored XSS
-    let sanitized_name = sanitize(&form.name);
-    let sanitized_description = sanitize_opt(form.description.filter(|d| !d.trim().is_empty()));
+    let (sanitized_name, sanitized_description) = match named_texts(
+        ("Group name", NAME_MAX),
+        &form.name,
+        form.description.clone(),
+        None,
+    ) {
+        Ok(texts) => texts,
+        Err(said) => return flash_redirect(flash.error(said), "/accounts/groups/new"),
+    };
 
     let client = &state.access_client;
     match client
@@ -434,6 +447,7 @@ pub async fn create_vauban_group_web(
 /// Vauban group edit form page (GET /accounts/groups/{uuid}/edit).
 pub async fn vauban_group_edit_form(
     State(state): State<AppState>,
+    incoming_flash: IncomingFlash,
     auth_user: WebAuthUser,
     perms: crate::auth::PermissionContext,
     jar: CookieJar,
@@ -466,7 +480,8 @@ pub async fn vauban_group_edit_form(
 
     let user = Some(user_context_from_auth(&auth_user));
     let base = BaseTemplate::new(format!("Edit {} - Group", group.name), user, browser_tz.0)
-        .with_current_path("/accounts/groups");
+        .with_current_path("/accounts/groups")
+        .with_messages(flash_messages_for_template(&incoming_flash));
 
     let (title, user_ctx, vauban, messages, language_code, sidebar_content, header_user) =
         apply_sidebar_rbac(&state, &auth_user, base)
@@ -525,17 +540,28 @@ pub async fn update_vauban_group_web(
     }
 
     // Validate name
-    if form.name.trim().is_empty() || form.name.len() > 100 {
+    if form.name.trim().is_empty() {
         return flash_redirect(
-            flash.error("Group name must be between 1 and 100 characters"),
+            flash.error("Group name is required"),
             &format!("/accounts/groups/{}/edit", uuid_str),
         );
     }
 
     // Sanitize text fields to prevent stored XSS
-    let sanitized_name = sanitize(form.name.trim());
-    let sanitized_description =
-        sanitize_opt_ref(form.description.as_ref().filter(|s| !s.is_empty()));
+    let (sanitized_name, sanitized_description) = match named_texts(
+        ("Group name", NAME_MAX),
+        &form.name,
+        form.description.clone(),
+        None,
+    ) {
+        Ok(texts) => texts,
+        Err(said) => {
+            return flash_redirect(
+                flash.error(said),
+                &format!("/accounts/groups/{}/edit", uuid_str),
+            );
+        }
+    };
 
     let client = &state.access_client;
     match client
@@ -566,6 +592,7 @@ pub async fn update_vauban_group_web(
 /// Add member form page (GET /accounts/groups/{uuid}/members/add).
 pub async fn group_add_member_form(
     State(state): State<AppState>,
+    incoming_flash: IncomingFlash,
     auth_user: WebAuthUser,
     perms: crate::auth::PermissionContext,
     browser_tz: BrowserTz,
@@ -623,7 +650,8 @@ pub async fn group_add_member_form(
 
     let user = Some(user_context_from_auth(&auth_user));
     let base = BaseTemplate::new(format!("Add Member - {}", group.name), user, browser_tz.0)
-        .with_current_path("/accounts/groups");
+        .with_current_path("/accounts/groups")
+        .with_messages(flash_messages_for_template(&incoming_flash));
 
     let (title, user_ctx, vauban, messages, language_code, sidebar_content, header_user) =
         apply_sidebar_rbac(&state, &auth_user, base)

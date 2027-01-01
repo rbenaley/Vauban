@@ -185,6 +185,7 @@ async fn attack_direct_ipc_rule_write_naming_a_pending_tool_is_refused() {
                 &uuid.to_string(),
                 data(vec!["echo".into(), "create_task".into()]),
                 None,
+                None,
             )
             .await
             .map(|_| ()),
@@ -324,6 +325,7 @@ async fn attack_rule_form_refusals_create_nothing() {
         r.headers()
             .get(axum::http::header::LOCATION)
             .and_then(|h| h.to_str().ok())
+            .and_then(|h| h.split("?draft=1").next())
             .unwrap_or_default()
             .to_string()
     };

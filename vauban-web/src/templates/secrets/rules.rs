@@ -25,7 +25,7 @@ pub struct SecretRuleItem {
     pub user_group_name: String,
     pub secret_group_name: String,
     pub asset_group_name: String,
-    pub is_active: bool,
+    pub state: shared::rule_validity::RuleState,
     /// Eclipse lint: `true` when another ACTIVE rule with the same user
     /// group, a covering secret group and the virtual "All assets"
     /// provenance makes this rule's asset-group restriction moot.
@@ -135,7 +135,7 @@ pub struct SecretRuleDetailData {
     pub asset_group_is_virtual: bool,
     pub valid_from: Option<String>,
     pub valid_until: Option<String>,
-    pub is_active: bool,
+    pub state: shared::rule_validity::RuleState,
     pub priority: i32,
     /// Eclipse lint (see [`SecretRuleItem::is_eclipsed`]): drives the
     /// amber callout on the detail page.
@@ -171,6 +171,8 @@ pub struct SecretRuleEditData {
     pub valid_until: String,
     pub is_active: bool,
     pub priority: String,
+    /// The version of the rule the page shows, sent back with the form.
+    pub version: String,
 }
 
 #[derive(Template)]
@@ -254,7 +256,7 @@ mod tests {
                 user_group_name: "Ops".to_string(),
                 secret_group_name: "Prod credentials".to_string(),
                 asset_group_name: "Prod servers".to_string(),
-                is_active: true,
+                state: shared::rule_validity::RuleState::Active,
                 is_eclipsed: false,
             }],
             pagination: None,
@@ -298,7 +300,7 @@ mod tests {
                 user_group_name: "Ops".to_string(),
                 secret_group_name: "Prod credentials".to_string(),
                 asset_group_name: "One box".to_string(),
-                is_active: true,
+                state: shared::rule_validity::RuleState::Active,
                 is_eclipsed: true,
             }],
             pagination: None,

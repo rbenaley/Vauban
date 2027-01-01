@@ -8,7 +8,9 @@ use super::*;
 
 use crate::handlers::web::access_rules::{
     format_rfc3339_str_to_display, format_rfc3339_to_display, format_rfc3339_to_local,
-    parse_datetime, to_rfc3339_opt,
+};
+use crate::handlers::web::rule_form::{
+    Draft, draft_of, refused_by_access, rule_state, rule_texts, state_wanted, validity_from_form,
 };
 use crate::templates::secrets::{
     SecretGroupOption, SecretRuleCreateTemplate, SecretRuleDetailData, SecretRuleDetailTemplate,
@@ -104,9 +106,13 @@ pub(crate) fn eclipsed_rule_uuids(
 // Form structs
 // ============================================================================
 
-#[derive(Debug, serde::Deserialize)]
+#[derive(Debug, serde::Deserialize, serde::Serialize)]
 pub struct SecretAccessRuleWebForm {
+    #[serde(skip_serializing)]
     pub csrf_token: String,
+    /// The version of the rule the page showed (edit only).
+    #[serde(skip_serializing)]
+    pub version: Option<String>,
     pub name: String,
     pub description: Option<String>,
     pub user_group_id: i32,
@@ -129,6 +135,7 @@ pub struct DeleteSecretAccessRuleWebForm {
 
 pub async fn secret_access_rules_list(
     State(state): State<AppState>,
+    incoming_flash: IncomingFlash,
     auth_user: WebAuthUser,
     perms: crate::auth::PermissionContext,
     browser_tz: BrowserTz,
@@ -136,7 +143,7 @@ pub async fn secret_access_rules_list(
 ) -> Result<impl IntoResponse, AppError> {
     use crate::services::list_filters::{
         distinct_sorted, matches_bool, matches_search, matches_select, opt_filter, paginate,
-        parse_active_inactive, parse_page, slice_page,
+        parse_page, slice_page,
     };
 
     if !perms.vault_secrets_manage {
@@ -149,7 +156,8 @@ pub async fn secret_access_rules_list(
         user.clone(),
         browser_tz.0,
     )
-    .with_current_path("/vault/secrets/access");
+    .with_current_path("/vault/secrets/access")
+    .with_messages(flash_messages_for_template(&incoming_flash));
     let (title, user_ctx, vauban, messages, language_code, sidebar_content, header_user) =
         apply_sidebar_rbac(&state, &auth_user, base)
             .await
@@ -164,7 +172,6 @@ pub async fn secret_access_rules_list(
     let asset_group_filter = opt_filter(&params, "asset_group");
     let status_filter = opt_filter(&params, "status");
     let eclipsed_filter = opt_filter(&params, "eclipsed");
-    let active_wanted = parse_active_inactive(status_filter.as_deref());
     let eclipsed_wanted = crate::services::list_filters::parse_yes_no(eclipsed_filter.as_deref());
 
     let mut infos = state.access_client.list_secret_access_rules().await?;
@@ -184,14 +191,18 @@ pub async fn secret_access_rules_list(
             user_group_name: r.user_group_name,
             secret_group_name: r.secret_group_name,
             asset_group_name: r.asset_group_name,
-            is_active: r.is_active,
+            state: rule_state(
+                r.is_active,
+                r.valid_from.as_deref(),
+                r.valid_until.as_deref(),
+            ),
         })
         .filter(|r| {
             matches_search(&[r.name.as_str()], search_filter.as_deref())
                 && matches_select(&r.user_group_name, user_group_filter.as_deref())
                 && matches_select(&r.secret_group_name, secret_group_filter.as_deref())
                 && matches_select(&r.asset_group_name, asset_group_filter.as_deref())
-                && matches_bool(r.is_active, active_wanted)
+                && state_wanted(status_filter.as_deref(), r.state)
                 && matches_bool(r.is_eclipsed, eclipsed_wanted)
         })
         .collect();
@@ -240,6 +251,7 @@ pub async fn secret_access_rule_create_form(
     auth_user: WebAuthUser,
     perms: crate::auth::PermissionContext,
     browser_tz: BrowserTz,
+    Query(typed): Query<HashMap<String, String>>,
 ) -> Response {
     let flash = incoming_flash.flash();
 
@@ -267,7 +279,8 @@ pub async fn secret_access_rule_create_form(
         user.clone(),
         browser_tz.0,
     )
-    .with_current_path("/vault/secrets/access");
+    .with_current_path("/vault/secrets/access")
+    .with_messages(flash_messages_for_template(&incoming_flash));
     let (title, user_ctx, vauban, messages, language_code, sidebar_content, header_user) =
         apply_sidebar_rbac(&state, &auth_user, base)
             .await
@@ -281,10 +294,23 @@ pub async fn secret_access_rule_create_form(
         language_code,
         sidebar_content,
         header_user,
-        form: SecretRuleForm {
-            is_active: true,
-            ..Default::default()
-        },
+        form: Draft::read(typed).map_or_else(
+            || SecretRuleForm {
+                is_active: true,
+                ..Default::default()
+            },
+            |typed| SecretRuleForm {
+                name: typed.text("name"),
+                description: typed.text("description"),
+                user_group_id: typed.text("user_group_id"),
+                secret_group_id: typed.text("secret_group_id"),
+                asset_group_id: typed.text("asset_group_id"),
+                valid_from: typed.text("valid_from"),
+                valid_until: typed.text("valid_until"),
+                is_active: typed.ticked("is_active"),
+                priority: typed.text("priority"),
+            },
+        ),
         user_groups,
         secret_groups,
         asset_groups,
@@ -332,17 +358,17 @@ pub async fn create_secret_access_rule_web(
         );
     }
 
-    if form.name.trim().is_empty() {
-        return flash_redirect(
-            flash.error("Rule name is required"),
-            "/vault/secrets/access/new",
-        );
-    }
-
-    let sanitized_name = sanitize(form.name.trim());
-    let sanitized_desc = sanitize_opt(form.description.filter(|s| !s.trim().is_empty()));
-    let valid_from = parse_datetime(&form.valid_from, browser_tz.0);
-    let valid_until = parse_datetime(&form.valid_until, browser_tz.0);
+    let new_url = draft_of("/vault/secrets/access/new", &form);
+    let (sanitized_name, sanitized_desc) =
+        match rule_texts(&form.name, form.description.clone(), None) {
+            Ok(texts) => texts,
+            Err(said) => return flash_redirect(flash.error(said), &new_url),
+        };
+    let (valid_from, valid_until) =
+        match validity_from_form(&form.valid_from, &form.valid_until, browser_tz.0) {
+            Ok(window) => window,
+            Err(said) => return flash_redirect(flash.error(said), &new_url),
+        };
     let priority: i32 = form
         .priority
         .as_deref()
@@ -355,8 +381,8 @@ pub async fn create_secret_access_rule_web(
         user_group_id: form.user_group_id,
         secret_group_id: form.secret_group_id,
         asset_group_id: form.asset_group_id,
-        valid_from: to_rfc3339_opt(&valid_from),
-        valid_until: to_rfc3339_opt(&valid_until),
+        valid_from,
+        valid_until,
         is_active: form.is_active.is_some(),
         priority,
     };
@@ -389,14 +415,16 @@ pub async fn create_secret_access_rule_web(
                 flash.error(
                     "A rule for this user group / secret group / asset group combination already exists",
                 ),
-                "/vault/secrets/access/new",
+                &new_url,
             )
         }
         Err(e) => {
             tracing::error!("Failed to create secret access rule: {}", e);
             flash_redirect(
-                flash.error("Failed to create secret access rule"),
-                "/vault/secrets/access/new",
+                flash.error(
+                    refused_by_access(&e).unwrap_or("Failed to create secret access rule"),
+                ),
+                &new_url,
             )
         }
     }
@@ -470,7 +498,11 @@ pub async fn secret_access_rule_detail(
         asset_group_is_virtual: info.asset_group_kind == ASSET_GROUP_KIND_ALL,
         valid_from: format_rfc3339_to_display(&info.valid_from, browser_tz.0),
         valid_until: format_rfc3339_to_display(&info.valid_until, browser_tz.0),
-        is_active: info.is_active,
+        state: rule_state(
+            info.is_active,
+            info.valid_from.as_deref(),
+            info.valid_until.as_deref(),
+        ),
         priority: info.priority,
         is_eclipsed,
         created_at: format_rfc3339_str_to_display(&info.created_at, browser_tz.0),
@@ -483,7 +515,8 @@ pub async fn secret_access_rule_detail(
         user.clone(),
         browser_tz.0,
     )
-    .with_current_path("/vault/secrets/access");
+    .with_current_path("/vault/secrets/access")
+    .with_messages(flash_messages_for_template(&incoming_flash));
     let (title, user_ctx, vauban, messages, language_code, sidebar_content, header_user) =
         apply_sidebar_rbac(&state, &auth_user, base)
             .await
@@ -523,6 +556,7 @@ pub async fn secret_access_rule_edit(
     perms: crate::auth::PermissionContext,
     browser_tz: BrowserTz,
     axum::extract::Path(uuid_str): axum::extract::Path<String>,
+    Query(typed): Query<HashMap<String, String>>,
 ) -> Response {
     let flash = incoming_flash.flash();
 
@@ -570,7 +604,7 @@ pub async fn secret_access_rule_edit(
         }
     };
 
-    let rule_edit = SecretRuleEditData {
+    let mut rule_edit = SecretRuleEditData {
         uuid: info.uuid.clone(),
         name: info.name.clone(),
         description: info.description.clone().unwrap_or_default(),
@@ -581,7 +615,27 @@ pub async fn secret_access_rule_edit(
         valid_until: format_rfc3339_to_local(&info.valid_until, browser_tz.0),
         is_active: info.is_active,
         priority: info.priority.to_string(),
+        version: info.updated_at.clone(),
     };
+    if let Some(typed) = Draft::read(typed) {
+        rule_edit = SecretRuleEditData {
+            uuid: rule_edit.uuid,
+            name: typed.text("name"),
+            description: typed.text("description"),
+            user_group_id: typed.number("user_group_id").unwrap_or(info.user_group_id),
+            secret_group_id: typed
+                .number("secret_group_id")
+                .unwrap_or(info.secret_group_id),
+            asset_group_id: typed
+                .number("asset_group_id")
+                .unwrap_or(info.asset_group_id),
+            valid_from: typed.text("valid_from"),
+            valid_until: typed.text("valid_until"),
+            is_active: typed.ticked("is_active"),
+            priority: typed.text("priority"),
+            version: rule_edit.version,
+        };
+    }
 
     let user = Some(user_context_from_auth(&auth_user));
     let base = BaseTemplate::new(
@@ -589,7 +643,8 @@ pub async fn secret_access_rule_edit(
         user.clone(),
         browser_tz.0,
     )
-    .with_current_path("/vault/secrets/access");
+    .with_current_path("/vault/secrets/access")
+    .with_messages(flash_messages_for_template(&incoming_flash));
     let (title, user_ctx, vauban, messages, language_code, sidebar_content, header_user) =
         apply_sidebar_rbac(&state, &auth_user, base)
             .await
@@ -655,14 +710,42 @@ pub async fn update_secret_access_rule_web(
         return flash_redirect(flash.error("Invalid identifier"), "/vault/secrets/access");
     }
 
-    if form.name.trim().is_empty() {
-        return flash_redirect(flash.error("Rule name is required"), &edit_url);
+    let existing = match state.access_client.get_secret_access_rule(&uuid_str).await {
+        Ok(existing) => existing,
+        Err(AppError::Ipc(ref msg)) if msg.to_lowercase().contains("not found") => {
+            return flash_redirect(
+                flash.error("Secret access rule not found"),
+                "/vault/secrets/access",
+            );
+        }
+        Err(e) => {
+            tracing::error!("Secret access rule not saved, it could not be read: {}", e);
+            return flash_redirect(
+                flash.error("The rule could not be read: nothing was saved, try again"),
+                &edit_url,
+            );
+        }
+    };
+    if form
+        .version
+        .as_ref()
+        .is_some_and(|v| *v != existing.updated_at)
+    {
+        return flash_redirect(flash.error(RULE_CHANGED_MESSAGE), &edit_url);
     }
+    let typed_url = draft_of(&edit_url, &form);
+    let held = (existing.name.as_str(), existing.description.as_deref());
+    let (sanitized_name, sanitized_desc) =
+        match rule_texts(&form.name, form.description.clone(), Some(held)) {
+            Ok(texts) => texts,
+            Err(said) => return flash_redirect(flash.error(said), &typed_url),
+        };
 
-    let sanitized_name = sanitize(form.name.trim());
-    let sanitized_desc = sanitize_opt(form.description.filter(|s| !s.trim().is_empty()));
-    let valid_from = parse_datetime(&form.valid_from, browser_tz.0);
-    let valid_until = parse_datetime(&form.valid_until, browser_tz.0);
+    let (valid_from, valid_until) =
+        match validity_from_form(&form.valid_from, &form.valid_until, browser_tz.0) {
+            Ok(window) => window,
+            Err(said) => return flash_redirect(flash.error(said), &typed_url),
+        };
     let priority: i32 = form
         .priority
         .as_deref()
@@ -675,15 +758,20 @@ pub async fn update_secret_access_rule_web(
         user_group_id: form.user_group_id,
         secret_group_id: form.secret_group_id,
         asset_group_id: form.asset_group_id,
-        valid_from: to_rfc3339_opt(&valid_from),
-        valid_until: to_rfc3339_opt(&valid_until),
+        valid_from,
+        valid_until,
         is_active: form.is_active.is_some(),
         priority,
     };
 
     match state
         .access_client
-        .update_secret_access_rule(&uuid_str, data, Some(auth_user.uuid.clone()))
+        .update_secret_access_rule(
+            &uuid_str,
+            data,
+            Some(auth_user.uuid.clone()),
+            existing.updated_at,
+        )
         .await
     {
         Ok(_) => {
@@ -700,6 +788,9 @@ pub async fn update_secret_access_rule_web(
                 &format!("/vault/secrets/access/{}", uuid_str),
             )
         }
+        Err(AppError::Conflict(_)) => {
+            flash_redirect(flash.error(RULE_CHANGED_MESSAGE), &edit_url)
+        }
         Err(AppError::Ipc(ref msg)) if msg.to_lowercase().contains("not found") => flash_redirect(
             flash.error("Secret access rule not found"),
             "/vault/secrets/access",
@@ -713,14 +804,16 @@ pub async fn update_secret_access_rule_web(
                 flash.error(
                     "A rule for this user group / secret group / asset group combination already exists",
                 ),
-                &edit_url,
+                &typed_url,
             )
         }
         Err(e) => {
             tracing::error!("Failed to update secret access rule: {}", e);
             flash_redirect(
-                flash.error("Failed to update secret access rule"),
-                &edit_url,
+                flash.error(
+                    refused_by_access(&e).unwrap_or("Failed to update secret access rule"),
+                ),
+                &typed_url,
             )
         }
     }

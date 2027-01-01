@@ -34,6 +34,8 @@ pub struct AccessRuleEdit {
     pub duration_unit: String,
     pub is_active: bool,
     pub priority: String,
+    /// The version of the rule the page shows, sent back with the form.
+    pub version: String,
 }
 
 #[derive(Template)]
@@ -90,6 +92,7 @@ mod tests {
             duration_unit: "hours".to_string(),
             is_active: true,
             priority: "0".to_string(),
+            version: String::new(),
         }
     }
 

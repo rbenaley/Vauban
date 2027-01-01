@@ -6,7 +6,7 @@
     </div>
     <div>
         <label for="description" class="block text-sm font-medium text-gray-700 dark:text-gray-300">Description</label>
-        <textarea name="description" id="description" rows="2"
+        <textarea name="description" id="description" maxlength="2000" rows="2"
                   class="mt-1 block w-full rounded-md border-gray-300 shadow-sm focus:border-vauban-500 focus:ring-vauban-500 dark:bg-gray-700 dark:border-gray-600 dark:text-white sm:text-sm">{{ form.description }}</textarea>
     </div>
     <div class="grid grid-cols-1 gap-6 sm:grid-cols-2">
@@ -74,6 +74,9 @@
                    class="mt-1 block w-full rounded-md border-gray-300 shadow-sm focus:border-vauban-500 focus:ring-vauban-500 dark:bg-gray-700 dark:border-gray-600 dark:text-white sm:text-sm">
         </div>
     </div>
+    <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">
+        Times are in your time zone. When clocks go back, an hour happens twice: the first one is meant.
+    </p>
     <fieldset>
         <legend class="text-sm font-medium text-gray-700 dark:text-gray-300">Security Requirements</legend>
         <div class="mt-2 space-y-3">

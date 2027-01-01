@@ -18,7 +18,7 @@
 //! "not allowed" / an empty page rather than an error the caller could
 //! interpret loosely.
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use diesel::dsl::sql;
 use diesel::prelude::*;
 use diesel::sql_types::Bool as SqlBool;
@@ -27,6 +27,7 @@ use shared::messages::{
     AccessibleSecretGroupEntry, GroupOption, IpcPage, IpcPageParams, SECRET_GROUP_KIND_STATIC,
     SecretAccessRuleData, SecretAccessRuleInfo, SecretGroupInfo,
 };
+use shared::rule_validity::window_refusal;
 use std::collections::HashMap;
 use tracing::{info, warn};
 use uuid::Uuid;
@@ -453,6 +454,9 @@ pub async fn handle_create_secret_access_rule(
         Ok(v) => v,
         Err(e) => return AccessResponse::SecretAccessRule(Err(e)),
     };
+    if let Some(why) = window_refusal(valid_from.as_ref(), valid_until.as_ref(), Some(&now)) {
+        return AccessResponse::SecretAccessRule(Err(why.to_string()));
+    }
     let actor_id = resolve_actor_id(conn, actor_uuid).await;
 
     let result = diesel::insert_into(secret_access_rules::table)
@@ -543,6 +547,7 @@ pub async fn handle_update_secret_access_rule(
     uuid_str: &str,
     data: SecretAccessRuleData,
     actor_uuid: Option<&str>,
+    held: &str,
 ) -> AccessResponse {
     let rule_uuid = match parse_uuid(uuid_str) {
         Ok(u) => u,
@@ -556,31 +561,67 @@ pub async fn handle_update_secret_access_rule(
         Ok(v) => v,
         Err(e) => return AccessResponse::SecretAccessRule(Err(e)),
     };
+    let stored = secret_access_rules::table
+        .filter(secret_access_rules::uuid.eq(rule_uuid))
+        .select((
+            secret_access_rules::updated_at,
+            secret_access_rules::valid_from,
+            secret_access_rules::valid_until,
+        ))
+        .first::<(DateTime<Utc>, Option<DateTime<Utc>>, Option<DateTime<Utc>>)>(conn)
+        .await
+        .optional();
+    let (version, from, until) = match stored {
+        Ok(Some(row)) => row,
+        Ok(None) => {
+            return AccessResponse::SecretAccessRule(Err(format!(
+                "Secret access rule {uuid_str} not found"
+            )));
+        }
+        Err(e) => {
+            return AccessResponse::SecretAccessRule(Err(format!(
+                "Failed to read secret access rule: {e}"
+            )));
+        }
+    };
+    let changed =
+        || AccessResponse::SecretAccessRule(Err(shared::mcp_policy::RULE_CHANGED_SINCE.into()));
+    if version.to_rfc3339() != held {
+        return changed();
+    }
+    // Dates an older version let in may stay, so that the rule can still be
+    // renamed or switched off.
+    if let Some(why) = window_refusal(valid_from.as_ref(), valid_until.as_ref(), None)
+        .filter(|_| (from, until) != (valid_from, valid_until))
+    {
+        return AccessResponse::SecretAccessRule(Err(why.to_string()));
+    }
     let now = Utc::now();
     let actor_id = resolve_actor_id(conn, actor_uuid).await;
 
-    let affected =
-        diesel::update(secret_access_rules::table.filter(secret_access_rules::uuid.eq(rule_uuid)))
-            .set((
-                secret_access_rules::name.eq(&data.name),
-                secret_access_rules::description.eq(&data.description),
-                secret_access_rules::user_group_id.eq(data.user_group_id),
-                secret_access_rules::secret_group_id.eq(data.secret_group_id),
-                secret_access_rules::asset_group_id.eq(data.asset_group_id),
-                secret_access_rules::valid_from.eq(valid_from),
-                secret_access_rules::valid_until.eq(valid_until),
-                secret_access_rules::is_active.eq(data.is_active),
-                secret_access_rules::priority.eq(data.priority),
-                secret_access_rules::updated_at.eq(now),
-                secret_access_rules::updated_by_id.eq(actor_id),
-            ))
-            .execute(conn)
-            .await;
+    // Over the version just compared, and no other.
+    let this_version = secret_access_rules::table
+        .filter(secret_access_rules::uuid.eq(rule_uuid))
+        .filter(secret_access_rules::updated_at.eq(version));
+    let affected = diesel::update(this_version)
+        .set((
+            secret_access_rules::name.eq(&data.name),
+            secret_access_rules::description.eq(&data.description),
+            secret_access_rules::user_group_id.eq(data.user_group_id),
+            secret_access_rules::secret_group_id.eq(data.secret_group_id),
+            secret_access_rules::asset_group_id.eq(data.asset_group_id),
+            secret_access_rules::valid_from.eq(valid_from),
+            secret_access_rules::valid_until.eq(valid_until),
+            secret_access_rules::is_active.eq(data.is_active),
+            secret_access_rules::priority.eq(data.priority),
+            secret_access_rules::updated_at.eq(now),
+            secret_access_rules::updated_by_id.eq(actor_id),
+        ))
+        .execute(conn)
+        .await;
 
     match affected {
-        Ok(0) => AccessResponse::SecretAccessRule(Err(format!(
-            "Secret access rule {uuid_str} not found"
-        ))),
+        Ok(0) => changed(),
         Ok(_) => {
             info!(uuid = %uuid_str, "Secret access rule updated");
             match load_secret_access_rule_by_uuid(conn, rule_uuid).await {

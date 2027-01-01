@@ -14,7 +14,9 @@
 ///   rotation.
 /// - Plaintext is capped at 16 KiB.
 /// - Delete is a hard delete; the WORM audit trail is the trace.
+use super::rule_form::named_texts;
 use super::*;
+use crate::services::text_limits::LONG_NAME_MAX;
 
 use crate::templates::secrets::{
     SecretCreateForm, SecretCreateTemplate, SecretDetailData, SecretDetailTemplate, SecretEditData,
@@ -74,6 +76,7 @@ async fn seal_secret_value(state: &AppState, plaintext: &str) -> Result<String, 
 
 pub async fn vault_secrets_list(
     State(state): State<AppState>,
+    incoming_flash: IncomingFlash,
     auth_user: WebAuthUser,
     perms: crate::auth::PermissionContext,
     browser_tz: BrowserTz,
@@ -88,7 +91,8 @@ pub async fn vault_secrets_list(
 
     let user = Some(user_context_from_auth(&auth_user));
     let base = BaseTemplate::new("Vault Secrets".to_string(), user.clone(), browser_tz.0)
-        .with_current_path("/vault/secrets");
+        .with_current_path("/vault/secrets")
+        .with_messages(flash_messages_for_template(&incoming_flash));
     let (title, user_ctx, vauban, messages, language_code, sidebar_content, header_user) =
         apply_sidebar_rbac(&state, &auth_user, base)
             .await
@@ -214,7 +218,8 @@ pub async fn vault_secret_create_form(
 
     let user = Some(user_context_from_auth(&auth_user));
     let base = BaseTemplate::new("New Vault Secret".to_string(), user.clone(), browser_tz.0)
-        .with_current_path("/vault/secrets");
+        .with_current_path("/vault/secrets")
+        .with_messages(flash_messages_for_template(&incoming_flash));
     let (title, user_ctx, vauban, messages, language_code, sidebar_content, header_user) =
         apply_sidebar_rbac(&state, &auth_user, base)
             .await
@@ -291,8 +296,15 @@ pub async fn create_vault_secret_web(
         );
     }
 
-    let sanitized_name = sanitize(form.name.trim());
-    let sanitized_desc = sanitize_opt(form.description.filter(|s| !s.trim().is_empty()));
+    let (sanitized_name, sanitized_desc) = match named_texts(
+        ("Secret name", LONG_NAME_MAX),
+        &form.name,
+        form.description.clone(),
+        None,
+    ) {
+        Ok(texts) => texts,
+        Err(said) => return flash_redirect(flash.error(said), "/vault/secrets/new"),
+    };
 
     let ciphertext = match seal_secret_value(&state, &form.value).await {
         Ok(ct) => ct,
@@ -464,7 +476,8 @@ pub async fn vault_secret_detail(
         user.clone(),
         browser_tz.0,
     )
-    .with_current_path("/vault/secrets");
+    .with_current_path("/vault/secrets")
+    .with_messages(flash_messages_for_template(&incoming_flash));
     let (title, user_ctx, vauban, messages, language_code, sidebar_content, header_user) =
         apply_sidebar_rbac(&state, &auth_user, base)
             .await
@@ -543,7 +556,8 @@ pub async fn vault_secret_edit(
         user.clone(),
         browser_tz.0,
     )
-    .with_current_path("/vault/secrets");
+    .with_current_path("/vault/secrets")
+    .with_messages(flash_messages_for_template(&incoming_flash));
     let (title, user_ctx, vauban, messages, language_code, sidebar_content, header_user) =
         apply_sidebar_rbac(&state, &auth_user, base)
             .await
@@ -627,8 +641,15 @@ pub async fn update_vault_secret_web(
         );
     }
 
-    let sanitized_name = sanitize(form.name.trim());
-    let sanitized_desc = sanitize_opt(form.description.filter(|s| !s.trim().is_empty()));
+    let (sanitized_name, sanitized_desc) = match named_texts(
+        ("Secret name", LONG_NAME_MAX),
+        &form.name,
+        form.description.clone(),
+        None,
+    ) {
+        Ok(texts) => texts,
+        Err(said) => return flash_redirect(flash.error(said), &edit_url),
+    };
     let is_active = form.is_active.is_some();
 
     let mut conn = match state.db_pool.get().await {

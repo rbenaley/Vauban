@@ -2644,6 +2644,8 @@ pub enum AccessRequest {
         data: SecretAccessRuleData,
         #[serde(default)]
         actor_uuid: Option<String>,
+        /// The version (`updated_at`) the caller read.
+        held: String,
     },
     DeleteSecretAccessRule {
         uuid: String,

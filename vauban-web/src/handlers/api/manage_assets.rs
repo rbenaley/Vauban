@@ -48,6 +48,7 @@ use crate::schema::asset_asset_groups::dsl as aag;
 use crate::schema::assets::dsl::*;
 use crate::services::mcp_lost_answer::{ASSET_CHANGE_UNKNOWN, Fate, answer_lost_in};
 use crate::services::mcp_rule_audit::RuleChange;
+use crate::services::text_limits::{DESCRIPTION_MAX, NAME_MAX, grown_too_long};
 use crate::services::{asset_credentials, connection_test, provision_scope};
 
 /// Get asset by UUID handler (admin zone).
@@ -265,8 +266,16 @@ pub async fn create_asset(
     };
     let sanitized_name = strip(&request.name);
     let sanitized_description = request.description.map(|d| strip(&d));
-    if request.asset_type == AssetType::Mcp && !name_fits(&sanitized_name) {
+    if !name_fits(&sanitized_name) {
         return Err(AppError::Validation(NAME_TOO_LONG.to_string()));
+    }
+    if let Some(said) = grown_too_long(
+        "Description",
+        sanitized_description.as_deref(),
+        None,
+        DESCRIPTION_MAX,
+    ) {
+        return Err(AppError::Validation(said));
     }
 
     let mut group_ids: Vec<i32> = request.group_ids.clone();
@@ -486,15 +495,15 @@ pub async fn create_asset(
     Ok(Json(detail_of(&mut conn, asset).await))
 }
 
-/// Whether an MCP server's name fits its column as it is stored, where an
+/// Whether an asset's name fits its column as it is stored, where an
 /// escaped character counts for more than one: told before anything is
 /// announced to the audit log.
-pub(crate) fn name_fits(stored: &str) -> bool {
-    stored.chars().count() <= 100
+fn name_fits(stored: &str) -> bool {
+    stored.chars().count() <= NAME_MAX
 }
 
 /// The refusal of a name that does not.
-pub(crate) const NAME_TOO_LONG: &str =
+const NAME_TOO_LONG: &str =
     "The name is too long: 100 characters at most, where `&`, `<` and `>` count for four or five.";
 
 /// Announce that the MCP server `asset` joins each of `groups`; `joins`
@@ -905,8 +914,17 @@ pub async fn update_asset(
         .name
         .map(|n| strip(&n))
         .unwrap_or_else(|| existing.name.clone());
-    if existing.asset_type == AssetType::Mcp && !name_fits(&sanitized_name) {
+    if !name_fits(&sanitized_name) {
         handle_error!(StatusCode::BAD_REQUEST, NAME_TOO_LONG);
+    }
+    let sanitized_description = request.description.map(|d| strip(&d));
+    if let Some(said) = grown_too_long(
+        "Description",
+        sanitized_description.as_deref(),
+        existing.description.as_deref(),
+        DESCRIPTION_MAX,
+    ) {
+        handle_error!(StatusCode::BAD_REQUEST, &said);
     }
     // An outage while an MCP server moves is not the caller's mistake: a
     // script reads 503 and tries again.
@@ -941,10 +959,7 @@ pub async fn update_asset(
     };
     let change = change.map(|change| change.over_the_api(caller.key_uuid));
 
-    let sanitized_description = request
-        .description
-        .map(|d| strip(&d))
-        .or(existing.description);
+    let sanitized_description = sanitized_description.or(existing.description);
 
     // Issue #22 — re-stamp the audit actor on every successful
     // mutation so the "Updated by" cell on `/assets/manage/{uuid}`

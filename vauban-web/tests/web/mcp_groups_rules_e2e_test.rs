@@ -512,12 +512,12 @@ async fn e2e_a_rule_without_mcp_is_changed_over_the_api_as_before() {
         assert_eq!(made.status_code().as_u16(), 200, "{}", made.text());
         made.json::<Value>()["uuid"].as_str().unwrap().to_string()
     };
-    let id = make("ssh", 0).await;
+    let id = make("ssh", 120).await;
     let r = api
         .put(
             app,
             &id,
-            json!({"name": "ssh 2", "max_session_duration": 0}),
+            json!({"name": "ssh 2", "max_session_duration": 60}),
         )
         .await;
     assert_eq!(r.status_code().as_u16(), 200, "{}", r.text());
@@ -605,11 +605,12 @@ async fn limit_the_api_refuses_an_mcp_rule_of_zero_seconds() {
     test_db::cleanup(&mut conn).await;
 }
 
-/// A zero written before it was refused: it ends no visit, and does not
-/// hide the limit of another rule on the same server.
+/// A zero written before it was refused leaves no time for a visit: the
+/// rule grants nothing, for MCP as for the other protocols, and another rule
+/// on the same server does not open what it closes.
 #[tokio::test]
 #[serial]
-async fn attack_an_old_zero_duration_neither_cuts_nor_hides_a_limit() {
+async fn attack_an_old_zero_duration_grants_no_visit() {
     use vauban_web::services::policy_recheck::{FailureTracker, recheck_tick};
     let app = TestApp::spawn().await;
     let mut conn = app.get_conn().await;
@@ -630,20 +631,7 @@ async fn attack_an_old_zero_duration_neither_cuts_nor_hides_a_limit() {
         .execute(&mut conn)
         .await
         .unwrap();
-    let (_, visit) =
-        create_test_session_with_uuid(&mut conn, user.user.id, asset.id, "mcp", "active").await;
-    let state_of = async |conn: &mut vauban_web::db::DbConnection| {
-        proxy_sessions::table
-            .filter(proxy_sessions::uuid.eq(visit))
-            .select((proxy_sessions::status, proxy_sessions::expires_at))
-            .first::<(String, Option<chrono::DateTime<chrono::Utc>>)>(conn)
-            .await
-            .unwrap()
-    };
-    recheck_tick(&app.app_state, &mut FailureTracker::default()).await;
-    assert_eq!(state_of(&mut conn).await, ("active".into(), None));
-
-    // Another group of the same user limits the visit to ten minutes.
+    // Another group of the same user has a limit of ten minutes.
     let second = create_test_vauban_group(&mut conn, &unique_name("gr-old0-2")).await;
     add_user_to_vauban_group(&mut conn, user.user.id, &second).await;
     let ug_id = vauban_groups::table
@@ -659,20 +647,31 @@ async fn attack_an_old_zero_duration_neither_cuts_nor_hides_a_limit() {
         .execute(&mut conn)
         .await
         .unwrap();
-    recheck_tick(&app.app_state, &mut FailureTracker::default()).await;
-    let (status, end) = state_of(&mut conn).await;
-    assert_eq!(status, "active");
-    let left = end.expect("the ten minutes apply") - chrono::Utc::now();
-    assert!(left.num_seconds() <= 600 && left.num_seconds() > 500);
+    for (zero_is, status) in [(0, "terminated"), (600, "active")] {
+        diesel::update(access_rules::table.filter(access_rules::uuid.eq(zero)))
+            .set(access_rules::max_session_duration.eq(zero_is))
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        let (_, visit) =
+            create_test_session_with_uuid(&mut conn, user.user.id, asset.id, "mcp", "active").await;
+        recheck_tick(&app.app_state, &mut FailureTracker::default()).await;
+        let now: String = proxy_sessions::table
+            .filter(proxy_sessions::uuid.eq(visit))
+            .select(proxy_sessions::status)
+            .first(&mut conn)
+            .await
+            .unwrap();
+        assert_eq!(now, status, "a limit of {zero_is} s");
+    }
     test_db::cleanup(&mut conn).await;
 }
 
-/// An SSH rule may have a duration of zero; made an MCP rule, it would have
-/// no limit. The API asks for one, and an old MCP rule without a limit can
-/// still be switched off.
+/// A duration of zero is refused whatever the protocol, and one that an older
+/// version stored does not keep the rule from being switched off.
 #[tokio::test]
 #[serial]
-async fn limit_a_rule_that_becomes_an_mcp_rule_never_keeps_no_limit() {
+async fn attack_a_zero_duration_of_another_protocol_is_rejected() {
     let app = TestApp::spawn().await;
     let f = fixture(app, "gr_zero").await;
     let api = Api::new(app, &f);
@@ -683,28 +682,22 @@ async fn limit_a_rule_that_becomes_an_mcp_rule_never_keeps_no_limit() {
         .first(&mut conn)
         .await
         .unwrap();
-    let made = api
-        .server
-        .post("/api/v1/access-rules")
-        .add_header(AUTHORIZATION, app.api_key_header(&api.key))
-        .json(
-            &json!({"name": "was ssh", "user_group_uuid": ug, "asset_group_uuid": f.ag_uuid,
-            "allowed_protocols": ["ssh"], "max_session_duration": 0}),
-        )
-        .await;
+    let make = async |secs: i32| {
+        api.server
+            .post("/api/v1/access-rules")
+            .add_header(AUTHORIZATION, app.api_key_header(&api.key))
+            .json(&json!({"name": "was ssh", "user_group_uuid": ug,
+                "asset_group_uuid": f.ag_uuid, "allowed_protocols": ["ssh"],
+                "max_session_duration": secs}))
+            .await
+    };
+    assert_eq!(make(0).await.status_code().as_u16(), 400);
+    let made = make(600).await;
     assert_eq!(made.status_code().as_u16(), 200, "{}", made.text());
     let id = made.json::<Value>()["uuid"].as_str().unwrap().to_string();
-    let mcp = json!({"allowed_protocols": ["mcp"]});
-    let r = api.put(app, &id, mcp).await;
+    let zero = json!({"allowed_protocols": ["mcp"], "max_session_duration": 0});
+    let r = api.put(app, &id, zero).await;
     assert_eq!(r.status_code().as_u16(), 400, "{}", r.text());
-    let r = api
-        .put(
-            app,
-            &id,
-            json!({"allowed_protocols": ["mcp"], "max_session_duration": 600}),
-        )
-        .await;
-    assert_eq!(r.status_code().as_u16(), 200, "{}", r.text());
 
     use vauban_web::schema::access_rules;
     diesel::update(

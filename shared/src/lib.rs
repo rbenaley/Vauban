@@ -40,6 +40,7 @@ pub mod recording_open;
 pub mod recording_paths;
 #[cfg(feature = "json-redact")]
 mod redact_pairs;
+pub mod rule_validity;
 pub mod sandbox;
 pub mod smtp;
 pub mod totp;

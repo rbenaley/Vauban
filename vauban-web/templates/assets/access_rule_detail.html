@@ -39,7 +39,7 @@
                     {{ rule.name }}
                 </h2>
                 <span class="ml-3 inline-flex items-center rounded-full px-2.5 py-0.5 text-xs font-medium {{ rule.status_class() }}">
-                    {% if rule.is_active %}Active{% else %}Inactive{% endif %}
+                    {{ rule.state.label() }}
                 </span>
             </div>
         </div>

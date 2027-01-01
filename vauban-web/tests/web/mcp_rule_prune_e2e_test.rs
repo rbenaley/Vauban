@@ -616,6 +616,7 @@ async fn gwt_an_update_vauban_access_refuses_is_flashed_and_writes_nothing() {
         .headers()
         .get(axum::http::header::LOCATION)
         .and_then(|h| h.to_str().ok())
+        .and_then(|h| h.split("?draft=1").next())
         .unwrap_or_default()
         .to_string();
     assert_eq!(location, format!("/sessions/mcp/access/{rule}/edit"));

@@ -653,8 +653,10 @@ async fn battle_the_general_form_never_takes_mcp_from_a_rule_just_given_it() {
         .await
         .unwrap();
     let give = |p: &'static str| {
-        diesel::update(access_rules::table.filter(access_rules::id.eq(id)))
-            .set(access_rules::allowed_protocols.eq(vec![Some(p)]))
+        diesel::update(access_rules::table.filter(access_rules::id.eq(id))).set((
+            access_rules::allowed_protocols.eq(vec![Some(p)]),
+            access_rules::updated_at.eq(chrono::Utc::now()),
+        ))
     };
     give("ssh").execute(&mut conn).await.unwrap();
     let mut hold = RowHold::take(app, "access_rules", id).await;
@@ -676,7 +678,7 @@ async fn battle_the_general_form_never_takes_mcp_from_a_rule_just_given_it() {
     };
     let (answer, ()) = tokio::join!(late, given);
     let said = flash_of(&answer);
-    assert!(said.contains("changed since it was read"), "{said}");
+    assert!(said.contains("changed since the page was loaded"), "{said}");
     let kept: Vec<Option<String>> = access_rules::table
         .filter(access_rules::id.eq(id))
         .select(access_rules::allowed_protocols)
@@ -967,10 +969,7 @@ async fn limit_the_description_of_an_mcp_rule_is_bounded() {
     assert_eq!(rules_of(app, &f).await, 1);
     assert!(log.lock().unwrap().is_empty(), "nothing is announced");
     assert_eq!(put(&fits).await, 200);
-    // A rule of other protocols is as it was; its pair takes one rule.
-    api_delete(app, &server, &f, r).await;
-    let made = create("ssh").await;
-    assert!(matches!(made, 200 | 201), "{made}");
+    assert_eq!(create("ssh").await, 400, "whatever the protocol");
     let mut conn = app.get_conn().await;
     test_db::cleanup(&mut conn).await;
 }

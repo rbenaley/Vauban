@@ -252,9 +252,7 @@ pub async fn create_session(
     ApiJson(request): ApiJson<CreateSessionRequest>,
 ) -> AppResult<Json<ProxySession>> {
     use crate::handlers::web::{AccessRequestNotice, announce_access_request};
-    use crate::services::access_request::{
-        JUSTIFICATION_REQUIRED_MESSAGE, PENDING_CREDENTIAL, normalize_justification,
-    };
+    use crate::services::access_request::{PENDING_CREDENTIAL, checked_justification};
 
     // NOTE: We do NOT gate on `perms.sessions_write` here. Regular users do
     // not hold that permission, yet they MUST be able to open sessions on
@@ -357,8 +355,8 @@ pub async fn create_session(
     // protocol guard so a caller without access learns nothing from it.
     // Locals are prefixed `req_` because the `proxy_sessions::dsl::*` glob
     // at the top of this file brings the column tokens into scope.
-    let req_justification = normalize_justification(request.justification.as_deref())
-        .ok_or_else(|| AppError::Validation(JUSTIFICATION_REQUIRED_MESSAGE.to_string()))?;
+    let req_justification =
+        checked_justification(request.justification.as_deref()).map_err(AppError::Validation)?;
 
     let trusted = state.config.security.parsed_trusted_proxies();
     let req_client_ip =

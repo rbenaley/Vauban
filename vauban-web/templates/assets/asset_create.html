@@ -133,7 +133,7 @@
                 <div class="grid grid-cols-1 gap-6 sm:grid-cols-2">
                     <div>
                         <label for="name" class="block text-sm font-medium text-gray-700 dark:text-gray-300">Name *</label>
-                        <input type="text" name="name" id="name" value="{{ form.name }}"
+                        <input type="text" name="name" maxlength="100" id="name" value="{{ form.name }}"
                                class="mt-1 block w-full rounded-md border-gray-300 shadow-sm focus:border-vauban-500 focus:ring-vauban-500 dark:bg-gray-700 dark:border-gray-600 dark:text-white sm:text-sm"
                                required maxlength="100" placeholder="Production Server">
                     </div>
@@ -158,7 +158,7 @@
                 <div class="grid grid-cols-1 gap-6 sm:grid-cols-2">
                     <div>
                         <label for="hostname" class="block text-sm font-medium text-gray-700 dark:text-gray-300">Hostname *</label>
-                        <input type="text" name="hostname" id="hostname" value="{{ form.hostname }}"
+                        <input type="text" name="hostname" maxlength="255" id="hostname" value="{{ form.hostname }}"
                                class="mt-1 block w-full rounded-md border-gray-300 shadow-sm focus:border-vauban-500 focus:ring-vauban-500 dark:bg-gray-700 dark:border-gray-600 dark:text-white sm:text-sm font-mono"
                                required maxlength="255" placeholder="server.example.com">
                     </div>
@@ -535,7 +535,7 @@
             <div class="px-4 py-5 sm:p-6">
                 <div>
                     <label for="description" class="block text-sm font-medium text-gray-700 dark:text-gray-300">Description</label>
-                    <textarea name="description" id="description" rows="3"
+                    <textarea name="description" maxlength="2000" id="description" rows="3"
                               class="mt-1 block w-full rounded-md border-gray-300 shadow-sm focus:border-vauban-500 focus:ring-vauban-500 dark:bg-gray-700 dark:border-gray-600 dark:text-white sm:text-sm"
                               placeholder="Enter a description for this asset...">{{ form.description.as_deref().unwrap_or_default() }}</textarea>
                 </div>

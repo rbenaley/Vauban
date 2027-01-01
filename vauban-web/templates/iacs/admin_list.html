@@ -83,7 +83,7 @@
                                     </p>
                                     <form method="post" action="/iacs/admin/request/{{ req.request_uuid }}/reject">
                                         <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
-                                        <textarea name="reason" x-model="rejectReason" required minlength="5"
+                                        <textarea name="reason" maxlength="1000" x-model="rejectReason" required minlength="5"
                                                   rows="3" placeholder="Reason for rejection..."
                                                   class="w-full rounded-md border-gray-300 shadow-sm focus:border-vauban-500 focus:ring-vauban-500 dark:bg-gray-700 dark:border-gray-600 dark:text-white sm:text-sm"></textarea>
                                         <div class="mt-4 flex justify-end gap-2">

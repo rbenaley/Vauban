@@ -26,13 +26,14 @@
 //! template) never references `connect-rdp`, `connect_ssh`, `/connect"`,
 //! `submit_access_request`, `request-access`, `/sessions/request`,
 //! `wss://` or `WebSocket`. The admin zone is structurally session-free.
+use super::rule_form::named_texts;
 use super::*;
-use crate::handlers::api::manage_assets::{NAME_TOO_LONG, name_fits};
 use crate::models::asset::{Asset, AssetStatus, AssetType};
 use crate::services::asset_credentials::{KeyPair, apply_mcp_transport, seal, seal_failure};
 use crate::services::mcp_lost_answer::{ASSET_CHANGE_UNKNOWN, Fate};
 use crate::services::mcp_rule_audit::OUTCOME_UNKNOWN;
 use crate::services::mcp_rule_audit::RuleChange;
+use crate::services::text_limits::NAME_MAX;
 
 const ASSETS_PER_PAGE: i64 = 30;
 
@@ -441,12 +442,15 @@ pub async fn create_asset_web(
 
     let now = chrono::Utc::now();
 
-    let sanitized_name = sanitize(form.name.trim());
-    if parsed_asset_type == AssetType::Mcp && !name_fits(&sanitized_name) {
-        return flash_redirect(flash.error(NAME_TOO_LONG), &create_form_draft_path(&form));
-    }
-    let sanitized_description =
-        sanitize_opt(form.description.as_ref().filter(|s| !s.is_empty()).cloned());
+    let (sanitized_name, sanitized_description) = match named_texts(
+        ("Asset name", NAME_MAX),
+        &form.name,
+        form.description.clone(),
+        None,
+    ) {
+        Ok(texts) => texts,
+        Err(said) => return flash_redirect(flash.error(said), &create_form_draft_path(&form)),
+    };
 
     let mut connection_config = build_connection_config(
         parsed_asset_type,
@@ -727,6 +731,7 @@ pub async fn create_asset_web(
 /// View/Edit/Delete.
 pub async fn manage_asset_list(
     State(state): State<AppState>,
+    incoming_flash: IncomingFlash,
     auth_user: WebAuthUser,
     perms: crate::auth::PermissionContext,
     browser_tz: BrowserTz,
@@ -743,7 +748,8 @@ pub async fn manage_asset_list(
 
     let user = Some(user_context_from_auth(&auth_user));
     let base = BaseTemplate::new("Manage Assets".to_string(), user.clone(), browser_tz.0)
-        .with_current_path("/assets/manage");
+        .with_current_path("/assets/manage")
+        .with_messages(flash_messages_for_template(&incoming_flash));
     let (title, user_ctx, vauban, messages, language_code, sidebar_content, header_user) =
         apply_sidebar_rbac(&state, &auth_user, base)
             .await
@@ -972,6 +978,7 @@ pub async fn manage_asset_list(
 /// legitimate need to see.
 pub async fn asset_deleted_list(
     State(state): State<AppState>,
+    incoming_flash: IncomingFlash,
     auth_user: WebAuthUser,
     perms: crate::auth::PermissionContext,
     browser_tz: BrowserTz,
@@ -988,7 +995,8 @@ pub async fn asset_deleted_list(
 
     let user = Some(user_context_from_auth(&auth_user));
     let base = BaseTemplate::new("Deleted Assets".to_string(), user.clone(), browser_tz.0)
-        .with_current_path("/assets/manage/deleted");
+        .with_current_path("/assets/manage/deleted")
+        .with_messages(flash_messages_for_template(&incoming_flash));
     let (title, user_ctx, vauban, messages, language_code, sidebar_content, header_user) =
         apply_sidebar_rbac(&state, &auth_user, base)
             .await
@@ -1619,6 +1627,25 @@ pub async fn asset_edit(
         asset_updated_at,
     ) = asset_row;
 
+    let page_version = edit_page_version(&ShownAsset {
+        asset_type: asset_type_val,
+        updated_at: asset_updated_at,
+        texts: [
+            &asset_name,
+            &asset_hostname,
+            &asset_status,
+            asset_description.as_deref().unwrap_or_default(),
+            &ssh_username,
+        ],
+        port: asset_port,
+        route: (
+            db_route_mode.as_deref(),
+            db_gateway_id,
+            db_tls_server_name.as_deref(),
+        ),
+        config: &asset_connection_config,
+    });
+
     // Route of a SQL asset, as stored. The gateway is shown by UUID,
     // the way the form names it.
     let (sql_route, sql_gateways) = if asset_type_val.is_sql() {
@@ -1767,7 +1794,7 @@ pub async fn asset_edit(
         mcp_forward_identity: crate::services::mcp_session::mcp_forward_identity(
             &asset_connection_config,
         ),
-        version: (asset_type_val == AssetType::Mcp).then(|| edit_page_version(asset_updated_at)),
+        version: Some(page_version),
         mcp_identity_public_key: crate::services::mcp_identity_key::identity_public_key(
             &asset_connection_config,
         ),
@@ -1889,11 +1916,38 @@ pub struct CsrfOnlyForm {
     pub csrf_token: String,
 }
 
-/// What names the version of an asset an edit page shows: `updated_at`,
-/// stamped by every edit and every pin, to the microsecond the database
-/// keeps.
-fn edit_page_version(updated_at: chrono::DateTime<chrono::Utc>) -> String {
-    updated_at.timestamp_micros().to_string()
+/// The fields of an asset its edit page shows, and would write back.
+struct ShownAsset<'a> {
+    asset_type: AssetType,
+    updated_at: chrono::DateTime<chrono::Utc>,
+    texts: [&'a str; 5],
+    port: i32,
+    route: (Option<&'a str>, Option<i32>, Option<&'a str>),
+    config: &'a serde_json::Value,
+}
+
+/// What names the version of an asset an edit page shows.
+///
+/// An MCP server: `updated_at`, stamped by every edit and every pin. The
+/// others: a digest of what the page would write back. Their page pins the
+/// host key and pushes the public key by itself, which stamps the asset too,
+/// and must not make its own save fail.
+fn edit_page_version(shown: &ShownAsset<'_>) -> String {
+    use sha2::{Digest, Sha256};
+    if shown.asset_type == AssetType::Mcp {
+        return shown.updated_at.timestamp_micros().to_string();
+    }
+    let mut config = shown.config.clone();
+    if let Some(fields) = config.as_object_mut() {
+        fields.remove("ssh_pubkey_pushed");
+        for flag in crate::models::asset::TrustAnchorFlag::ALL {
+            for key in [flag.key(), flag.pin_key(), flag.fingerprint_key()] {
+                fields.remove(key);
+            }
+        }
+    }
+    let all = serde_json::json!([shown.texts, shown.port, shown.route, config]);
+    hex::encode(Sha256::digest(all.to_string().as_bytes()))
 }
 
 /// Update asset handler (admin zone).
@@ -2018,11 +2072,28 @@ pub async fn update_asset_web(
             );
         }
     };
-    // The page shows one version of the MCP server. Saved over another one,
-    // it would put back what somebody changed since.
-    if existing.asset_type == AssetType::Mcp
-        && let Some(shown) = form.version.as_deref()
-        && shown != edit_page_version(existing.updated_at)
+    // The page shows one version of the asset. Saved over another one, it
+    // would put back what somebody changed since.
+    let version = edit_page_version(&ShownAsset {
+        asset_type: existing.asset_type,
+        updated_at: existing.updated_at,
+        texts: [
+            &existing.name,
+            &existing.hostname,
+            &existing.status,
+            existing.description.as_deref().unwrap_or_default(),
+            &existing.connection_username,
+        ],
+        port: existing.port,
+        route: (
+            existing.db_route_mode.as_deref(),
+            existing.ssh_gateway_asset_id,
+            existing.db_tls_server_name.as_deref(),
+        ),
+        config: &existing.connection_config,
+    });
+    if let Some(shown) = form.version.as_deref()
+        && shown != version
     {
         return htmx_or_flash_redirect(
             &headers,
@@ -2328,10 +2399,15 @@ pub async fn update_asset_web(
     {
         return htmx_or_flash_redirect(&headers, flash.error(e.to_string()), &edit_path);
     }
-    let sanitized_name = sanitize(&form.name);
-    if effective_asset_type == AssetType::Mcp && !name_fits(&sanitized_name) {
-        return htmx_or_flash_redirect(&headers, flash.error(NAME_TOO_LONG), &edit_path);
-    }
+    let (sanitized_name, sanitized_description) = match named_texts(
+        ("Asset name", NAME_MAX),
+        &form.name,
+        form.description.clone(),
+        existing.description.as_deref(),
+    ) {
+        Ok(texts) => texts,
+        Err(said) => return htmx_or_flash_redirect(&headers, flash.error(said), &edit_path),
+    };
     // A forwarding asset gets its identity signing pair only when the vault
     // can seal it: a private key never rests in clear in the database.
     // Without a vault the open is refused until a key is sealed.
@@ -2377,8 +2453,6 @@ pub async fn update_asset_web(
             &format!("/assets/manage/{asset_uuid}/edit"),
         );
     }
-
-    let sanitized_description = sanitize_opt(form.description.clone());
 
     let mut new_route_columns: Option<(String, Option<i32>, Option<String>, i32)> = None;
     let mut conn = match state.db_pool.get().await {

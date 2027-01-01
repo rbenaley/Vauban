@@ -62,9 +62,9 @@ pub fn connection_deadline(
     max_session_duration: Option<i32>,
     approval_expires_at: Option<DateTime<Utc>>,
 ) -> Option<DateTime<Utc>> {
+    // No time at all is over at once: it never reads as "no limit".
     let by_duration = max_session_duration
-        .filter(|d| *d > 0)
-        .and_then(|d| opened_at.checked_add_signed(Duration::seconds(i64::from(d))));
+        .and_then(|d| opened_at.checked_add_signed(Duration::seconds(i64::from(d.max(0)))));
     match (by_duration, approval_expires_at) {
         (Some(a), Some(b)) => Some(a.min(b)),
         (a, b) => a.or(b),
@@ -246,12 +246,17 @@ mod tests {
             connection_deadline(at(0), Some(3600), Some(at(900))),
             Some(at(900))
         );
-        // A zero or negative duration is no duration.
-        assert_eq!(connection_deadline(at(0), Some(0), None), None);
-        assert_eq!(
-            connection_deadline(at(0), Some(-5), Some(at(9))),
-            Some(at(9))
-        );
+    }
+
+    #[test]
+    fn attack_a_duration_of_zero_is_never_no_limit() {
+        for none in [0, -5, i32::MIN] {
+            assert_eq!(connection_deadline(at(3), Some(none), None), Some(at(3)));
+            assert_eq!(
+                connection_deadline(at(3), Some(none), Some(at(9))),
+                Some(at(3))
+            );
+        }
     }
 
     /// Opening later on the same transport does not move its deadline:

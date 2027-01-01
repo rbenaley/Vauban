@@ -26,7 +26,7 @@ pub struct AccessRuleDetailData {
     pub require_mfa: bool,
     pub require_approval: bool,
     pub max_session_duration: Option<i32>,
-    pub is_active: bool,
+    pub state: shared::rule_validity::RuleState,
     pub priority: i32,
     pub created_at: String,
     pub updated_at: String,
@@ -35,12 +35,8 @@ pub struct AccessRuleDetailData {
 }
 
 impl AccessRuleDetailData {
-    pub fn status_class(&self) -> &str {
-        if self.is_active {
-            "bg-green-100 text-green-800 dark:bg-green-900/50 dark:text-green-300"
-        } else {
-            "bg-red-100 text-red-800 dark:bg-red-900/50 dark:text-red-300"
-        }
+    pub fn status_class(&self) -> &'static str {
+        crate::templates::rule_state_class(&self.state)
     }
 
     pub fn protocols_display(&self) -> String {
@@ -82,6 +78,7 @@ pub struct AccessRuleDetailTemplate {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use shared::rule_validity::RuleState;
 
     fn create_test_rule() -> AccessRuleDetailData {
         AccessRuleDetailData {
@@ -96,7 +93,7 @@ mod tests {
             require_mfa: false,
             require_approval: false,
             max_session_duration: None,
-            is_active: true,
+            state: RuleState::Active,
             priority: 0,
             created_at: "2026-01-01 00:00:00".to_string(),
             updated_at: "2026-01-02 00:00:00".to_string(),
@@ -161,8 +158,8 @@ mod tests {
     #[test]
     fn test_status_class_inactive() {
         let mut rule = create_test_rule();
-        rule.is_active = false;
-        assert!(rule.status_class().contains("red"));
+        rule.state = RuleState::Inactive;
+        assert!(rule.status_class().contains("gray"));
     }
 
     #[test]

@@ -83,6 +83,8 @@ pub enum RuleToolsError {
     NotApproved(BTreeSet<String>),
     /// Somebody changed the rule since the edit was made.
     Changed,
+    /// Its dates or its duration make no sense.
+    Refused(&'static str),
     Db(diesel::result::Error),
 }
 
@@ -101,6 +103,7 @@ impl std::fmt::Display for RuleToolsError {
                 names.iter().cloned().collect::<Vec<_>>().join(", ")
             ),
             Self::Changed => f.write_str(shared::mcp_policy::RULE_CHANGED_SINCE),
+            Self::Refused(why) => f.write_str(why),
             Self::Db(e) => write!(f, "{e}"),
         }
     }

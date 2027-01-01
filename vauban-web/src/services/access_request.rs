@@ -47,6 +47,13 @@ pub fn normalize_justification(raw: Option<&str>) -> Option<String> {
     Some(clean.to_string())
 }
 
+/// [`normalize_justification`], or the sentence that refuses it.
+pub fn checked_justification(raw: Option<&str>) -> Result<String, String> {
+    use crate::services::text_limits::{JUSTIFICATION_MAX, too_long};
+    let text = normalize_justification(raw).ok_or(JUSTIFICATION_REQUIRED_MESSAGE)?;
+    too_long("Justification", &text, JUSTIFICATION_MAX).map_or(Ok(text), Err)
+}
+
 /// What an approved request grants to the session opened under it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ApprovedGrant {

@@ -52,6 +52,7 @@ async fn attack_an_unreadable_end_date_never_becomes_no_end() {
         r.headers()
             .get(LOCATION)
             .and_then(|h| h.to_str().ok())
+            .and_then(|h| h.split("?draft=1").next())
             .unwrap_or_default()
             .to_string()
     };

@@ -69,12 +69,13 @@
                         <input type="hidden" name="asset_uuid" :value="$store.accessModal.asset_uuid" />
                         <input type="hidden" name="session_type" :value="$store.accessModal.sessionType()" />
 
-                        <div>
+                        <div x-data="{ typed: '' }">
                             <label for="access-modal-justification" class="block text-sm font-medium text-gray-700 dark:text-gray-300">
                                 Justification <span class="text-red-500">*</span>
                             </label>
                             <textarea id="access-modal-justification"
                                       name="justification"
+                                      x-model="typed"
                                       rows="3"
                                       required
                                       minlength="10"
@@ -83,6 +84,7 @@
                                       class="mt-1 block w-full rounded-md border-gray-300 shadow-sm focus:border-vauban-500 focus:ring-vauban-500 dark:bg-gray-700 dark:border-gray-600 dark:text-white sm:text-sm"></textarea>
                             <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">
                                 Minimum 10 characters. This will be reviewed by an administrator.
+                                <span class="whitespace-nowrap"><span x-text="typed.length">0</span> / 1000</span>
                             </p>
                         </div>
 

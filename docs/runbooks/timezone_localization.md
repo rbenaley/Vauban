@@ -104,8 +104,10 @@ so the server owns BOTH ends of the conversion. For the access-rule
   the operator's `BrowserTz` -> `YYYY-MM-DDTHH:MM` wall clock.
 - **submit** (`parse_datetime`): the submitted wall clock is
   interpreted in the SAME `BrowserTz` and converted back to UTC for
-  storage. DST fall-back picks the earliest instant; a spring-forward
-  gap value is treated as unset.
+  storage. DST fall-back picks the earliest instant, and the form says
+  so. A value that does not exist (spring-forward gap) or cannot be
+  read refuses the whole form (`rule_form::read_datetime`): it is
+  never stored as "no date".
 
 When the cookie is absent the timezone is `UTC`, so the round-trip
 degrades to the historical UTC behavior (no surprise for clients

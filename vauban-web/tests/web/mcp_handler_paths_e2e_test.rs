@@ -315,10 +315,12 @@ async fn post_form(
         .await
 }
 
+/// Where it leads, without what was typed (`?draft=1&...`).
 fn location(r: &TestResponse) -> String {
     r.headers()
         .get("location")
         .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split("?draft=1").next())
         .unwrap_or("")
         .to_string()
 }

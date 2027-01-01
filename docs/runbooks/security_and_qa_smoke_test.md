@@ -60,6 +60,45 @@ Restart Vauban to bring the service back.
 **Fail:** the log shows a stop of every service. The supervisor signalled its
 own process group.
 
+## 2. Rules and forms (*security*)
+
+### 2.1 A rule refused comes back filled
+
+1. Open *New Access Rule*. No protocol is ticked.
+2. Fill the form with an end that is already past, and save.
+
+**Pass:** the page shows `"Valid until" is already past`, and every field holds
+what was typed. Nothing was saved.
+
+### 2.2 The state follows the dates
+
+1. Create a rule that begins tomorrow.
+
+**Pass:** the list and the page of the rule show `Scheduled`, the dashboard does
+not count it, and a user of the group cannot open a session with it.
+
+### 2.3 Two people edit one rule
+
+1. Open the edit page of one rule in two browsers.
+2. Save in the first one, then in the second one.
+
+**Pass:** the second save is refused with *This rule was changed since the page
+was loaded*. The same on the edit page of an asset.
+
+### 2.4 The host key taken from the edit page does not block its save
+
+1. On the edit page of an SSH asset, fetch the host key.
+2. Change the description and save, without reloading.
+
+**Pass:** the asset is saved.
+
+### 2.5 A rule that is narrowed cuts at once
+
+1. Open an SSH session and an RDP session under one rule.
+2. Remove SSH and RDP from the rule.
+
+**Pass:** both sessions end within a few seconds, not at the next periodic check.
+
 ## Related
 
 - [Adversarial review](adversarial_review.md)

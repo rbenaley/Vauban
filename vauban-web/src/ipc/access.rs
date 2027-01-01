@@ -939,29 +939,10 @@ impl AccessIpcClient {
         .await
     }
 
+    /// Write the rule over the version `held` (its `updated_at`) and no
+    /// other: `Conflict` when somebody changed it since. Without a version,
+    /// the caller read a rule without MCP: one that has it now is refused.
     pub async fn update_access_rule(
-        &self,
-        uuid: &str,
-        data: AccessRuleData,
-        actor_uuid: Option<String>,
-    ) -> AppResult<AccessRuleInfo> {
-        self.write_access_rule(uuid, data, actor_uuid, None).await
-    }
-
-    /// [`Self::update_access_rule`] of the version `held` (its `updated_at`)
-    /// and no other: `Conflict` when somebody changed the rule since.
-    pub async fn update_mcp_access_rule(
-        &self,
-        uuid: &str,
-        data: AccessRuleData,
-        actor_uuid: Option<String>,
-        held: String,
-    ) -> AppResult<AccessRuleInfo> {
-        self.write_access_rule(uuid, data, actor_uuid, Some(held))
-            .await
-    }
-
-    async fn write_access_rule(
         &self,
         uuid: &str,
         data: AccessRuleData,
@@ -1555,21 +1536,27 @@ impl AccessIpcClient {
         .await
     }
 
+    /// Over the version `held` and no other, as [`Self::update_access_rule`].
     pub async fn update_secret_access_rule(
         &self,
         uuid: &str,
         data: SecretAccessRuleData,
         actor_uuid: Option<String>,
+        held: String,
     ) -> AppResult<SecretAccessRuleInfo> {
         let resp = self
             .send_access_request(AccessReq::UpdateSecretAccessRule {
                 uuid: uuid.to_string(),
                 data,
                 actor_uuid,
+                held,
             })
             .await?;
         match resp {
             AccessResp::SecretAccessRule(Ok(info)) => Ok(info),
+            AccessResp::SecretAccessRule(Err(e)) if e == shared::mcp_policy::RULE_CHANGED_SINCE => {
+                Err(AppError::Conflict(e))
+            }
             AccessResp::SecretAccessRule(Err(e)) => Err(AppError::Ipc(e)),
             AccessResp::Error(e) => Err(AppError::Ipc(e)),
             _ => Err(AppError::Ipc("unexpected response".to_string())),

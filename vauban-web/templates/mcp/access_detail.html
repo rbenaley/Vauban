@@ -49,7 +49,7 @@
             </div>
             <div>
                 <dt class="text-sm text-gray-500">Status</dt>
-                <dd class="mt-1 text-sm text-gray-900 dark:text-white">{% if is_active %}Active{% else %}Inactive{% endif %}</dd>
+                <dd class="mt-1 text-sm text-gray-900 dark:text-white"><span class="inline-flex items-center rounded-full px-2.5 py-0.5 text-xs font-medium {{ crate::templates::rule_state_class(state) }}">{{ state.label() }}</span></dd>
             </div>
             <div>
                 <dt class="text-sm text-gray-500">Priority</dt>
