@@ -554,7 +554,7 @@ impl McpRecording {
         let header_bytes = header.as_bytes();
         off_the_workers(|| {
             cast.write_all(header_bytes)?;
-            cast.sync_all()
+            to_disk(&cast)
         })?;
 
         let mut cast_hasher = blake3::Hasher::new();
@@ -819,8 +819,8 @@ impl McpRecording {
 
         rec.jsonl.write_all(jsonl_bytes)?;
         rec.cast.write_all(cast_bytes)?;
-        rec.jsonl.sync_all()?;
-        rec.cast.sync_all()?;
+        to_disk(&rec.jsonl)?;
+        to_disk(&rec.cast)?;
         rec.hasher.update(jsonl_bytes);
         rec.cast_hasher.update(cast_bytes);
         rec.total_bytes += jsonl_bytes.len() as u64;
@@ -849,7 +849,7 @@ impl McpRecording {
 
         let mut fj = OpenOptions::new().create(true).append(true).open(&abs_j)?;
         fj.write_all(jsonl_bytes)?;
-        fj.sync_all()?;
+        to_disk(&fj)?;
 
         let cast_exists = abs_c.exists() && abs_c.metadata().map(|m| m.len() > 0).unwrap_or(false);
         let mut fc = OpenOptions::new().create(true).append(true).open(&abs_c)?;
@@ -864,7 +864,7 @@ impl McpRecording {
         let t_rel = n_events as f64 * CAST_EVENT_SPACING_SECS;
         let cast_line = cast_frame_line(t_rel, payload)?;
         fc.write_all(cast_line.as_bytes())?;
-        fc.sync_all()?;
+        to_disk(&fc)?;
         debug!(session_id = %session_id, "MCP JSONL+cast appended via lab local-open path");
         Ok(())
     }
@@ -1090,7 +1090,7 @@ impl McpRecording {
                 Ok(Ok(Ok(mut file))) => {
                     return off_the_workers(|| {
                         file.write_all(&payload)?;
-                        file.sync_all()
+                        to_disk(&file)
                     });
                 }
                 Ok(Ok(Err(e))) => {
@@ -1127,8 +1127,8 @@ struct Reread {
 
 /// Read both files again, whole, against what this proxy wrote.
 fn reread(session_id: &str, rec: &mut ActiveRecording, partial: bool) -> Reread {
-    let _ = rec.jsonl.sync_all();
-    let _ = rec.cast.sync_all();
+    let _ = to_disk(&rec.jsonl);
+    let _ = to_disk(&rec.cast);
 
     let written = (
         rec.hasher.finalize().to_hex().to_string(),
@@ -1208,6 +1208,23 @@ fn create_parent_dir(path: &Path) -> io::Result<()> {
     path.parent().map_or(Ok(()), fs::create_dir_all)
 }
 
+/// Return once what was written to `file` is on the disk.
+#[cfg(not(all(test, target_os = "macos")))]
+fn to_disk(file: &File) -> io::Result<()> {
+    file.sync_all()
+}
+
+/// macOS alone also empties the cache of the drive in `sync_all`: several
+/// milliseconds for each line the unit tests record. They call `fsync`, which
+/// is what `sync_all` is on every other system.
+#[cfg(all(test, target_os = "macos"))]
+fn to_disk(file: &File) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    // SAFETY: the descriptor is the one of an open file, borrowed here.
+    let synced = unsafe { libc::fsync(file.as_raw_fd()) } == 0;
+    synced.then_some(()).ok_or_else(io::Error::last_os_error)
+}
+
 fn write_bytes_synced(path: &Path, bytes: &[u8]) -> io::Result<()> {
     create_parent_dir(path)?;
     let mut f = OpenOptions::new()
@@ -1216,8 +1233,7 @@ fn write_bytes_synced(path: &Path, bytes: &[u8]) -> io::Result<()> {
         .write(true)
         .open(path)?;
     f.write_all(bytes)?;
-    f.sync_all()?;
-    Ok(())
+    to_disk(&f)
 }
 
 /// Rebuild a cast file from JSONL lines (orphan / recovery). Timestamps are

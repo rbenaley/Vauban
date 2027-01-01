@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 # Cargo runner of `just test`: Cargo hands it each test program and its
-# arguments. The two large ones of vauban-web are split between processes,
-# every other program runs as it is.
+# arguments. The two large ones of vauban-web and the one of vauban-supervisor
+# are split between processes, every other program runs as it is.
 #
 # Processes, not threads: inside each one the tests still run one by one, so
 # what they share (a database, the environment, the statics) stays theirs.
-# `integration_tests` takes one process for each numbered database that
-# test_databases.sh lists, and leaves the default one alone; the unit tests of
-# the library use none, and always take four.
+# Those that use a database take one process for each numbered one that
+# test_databases.sh lists, and leave the default one alone; the unit tests of
+# the vauban-web library use none, and always take four.
 #
 # A filter or an option (`just test gwt_`) runs the program as it is.
 set -euo pipefail
@@ -21,7 +21,7 @@ fi
 
 urls=()
 case "${name}" in
-integration_tests-*)
+integration_tests-* | vauban_supervisor-*)
     while IFS= read -r url; do
         urls+=("${url}")
     done < <(bash "$(dirname "$0")/test_databases.sh" | tail -n +2)

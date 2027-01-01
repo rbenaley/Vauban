@@ -60,7 +60,8 @@ while IFS= read -r hit; do
     echo "ERROR: ${hit#"${REPO_DIR}/"}: build the subscriber with tracing_subscriber::fmt() or fmt::layer() and shared::log_line::SingleLine"
     status=1
 done < <(grep -rn -E 'tracing_subscriber::fmt::(init|try_init|Subscriber|SubscriberBuilder|Layer|format)\b|use tracing_subscriber::fmt\b|\.map_writer\(|set_global_default\(' \
-    --include='*.rs' "${REPO_DIR}" 2>/dev/null \
+    --include='*.rs' --exclude-dir=target --exclude-dir='target-*' --exclude-dir=.git \
+    --exclude-dir=.cursor --exclude-dir=.claude "${REPO_DIR}" 2>/dev/null \
     | grep -v -E '/(target|target-[^/]*|\.git|\.cursor|\.claude|tests)/' || true)
 
 if [ "${found}" -eq 0 ]; then

@@ -23,9 +23,9 @@ check *ARGS:
 # throwaway database and runs with the other crates at Cargo's default
 # parallelism. vauban-web exposes a single integration crate
 # (`integration_tests`) so two binaries cannot race on the same catalog.
-# Its tests, and the unit tests of its library, are split between processes
-# by vauban-web/scripts/test_runner.sh, each on a numbered database once
-# `just create-test-databases` has run.
+# Its tests, the unit tests of its library and those of vauban-supervisor are
+# split between processes by vauban-web/scripts/test_runner.sh, each on a
+# numbered database once `just create-test-databases` has run.
 # `--all-features` turns on shared's optional features while that crate is
 # the test root (`mcp-mandate`, `session-token`, `json-redact`, and the
 # rest). Without it, Cargo skips every `required-features` suite. A filter
