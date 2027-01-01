@@ -157,6 +157,11 @@ ironrdp-session = { git = "https://github.com/Devolutions/IronRDP", rev = "a8da5
 ironrdp-svc = { git = "https://github.com/Devolutions/IronRDP", rev = "a8da54ba4d849370bc92e1d5230cc18e99cf5ff1" }
 ironrdp-tokio = { git = "https://github.com/Devolutions/IronRDP", rev = "a8da54ba4d849370bc92e1d5230cc18e99cf5ff1" }
 
+# The hostile texts of `json_redact` are read byte by byte, for minutes when
+# nothing is optimized. Its tests count reads, not seconds.
+[profile.dev.package.shared]
+opt-level = 2
+
 [profile.release]
 opt-level = 3
 lto = true

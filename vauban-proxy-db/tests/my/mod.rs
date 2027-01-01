@@ -4,7 +4,7 @@
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -29,8 +29,8 @@ pub const SERVER_NAME: &str = "db01.contoso.com";
 
 static SEQ: AtomicUsize = AtomicUsize::new(0);
 
-/// One data directory is created at a time: the tools that do it are
-/// not written to run side by side.
+/// One template is made at a time: the tools that do it are not written to
+/// run side by side.
 static INIT: Mutex<()> = Mutex::new(());
 
 /// Which engine a cluster runs.
@@ -96,6 +96,65 @@ impl Flavor {
                 && (self == Flavor::Mariadb || !dir.join("mariadbd").is_file())
         })
     }
+
+    /// The data directory every server of this engine starts from a copy of:
+    /// making one takes seconds, copying it does not. Made once for each
+    /// version, kept in the `tmp` of the target directory, and never started.
+    fn template(self, bindir: &Path) -> PathBuf {
+        let _one_at_a_time = INIT.lock().unwrap_or_else(|e| e.into_inner());
+        let version = Command::new(bindir.join(self.server()))
+            .args(["--no-defaults", "--version"])
+            .output()
+            .unwrap();
+        // The program's path and its version, as one file name.
+        let version: String = String::from_utf8_lossy(&version.stdout)
+            .trim()
+            .chars()
+            .map(|c| match c {
+                c if c.is_ascii_alphanumeric() || c == '.' => c,
+                _ => '-',
+            })
+            .take(200)
+            .collect();
+        let root = Path::new(env!("CARGO_TARGET_TMPDIR"));
+        let kept = root.join(format!("sql-{self:?}-{version}"));
+        if kept.is_dir() {
+            return kept;
+        }
+
+        // Made aside, then renamed: a run that is stopped leaves no half of
+        // a template under the name the next one looks for.
+        let making = root.join(format!("sql-{self:?}-making-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&making);
+        let (data, tmp) = (making.join("data"), making.join("tmp"));
+        // A temporary directory of its own: the engines put work files
+        // there, under names that are not unique across processes.
+        std::fs::create_dir_all(&tmp).unwrap();
+        let init = match self {
+            Flavor::Mysql => Command::new(bindir.join("mysqld"))
+                .args(["--no-defaults", "--initialize-insecure"])
+                .arg(format!("--datadir={}", data.display()))
+                .arg(format!("--tmpdir={}", tmp.display()))
+                .env("TMPDIR", &tmp)
+                .output(),
+            Flavor::Mariadb => Command::new(bindir.join("mariadb-install-db"))
+                .args(["--no-defaults", "--auth-root-authentication-method=normal"])
+                .arg(format!("--datadir={}", data.display()))
+                .arg(format!("--tmpdir={}", tmp.display()))
+                .env("TMPDIR", &tmp)
+                .output(),
+        }
+        .unwrap();
+        let renamed = init.status.success() && std::fs::rename(&data, &kept).is_ok();
+        let _ = std::fs::remove_dir_all(&making);
+        // Another run may have put its own there first.
+        assert!(
+            renamed || kept.is_dir(),
+            "{self:?} init: {}",
+            String::from_utf8_lossy(&init.stderr)
+        );
+        kept
+    }
 }
 
 fn free_port() -> u16 {
@@ -122,6 +181,7 @@ impl Cluster {
     /// `None` when the host has no such engine: the caller skips.
     pub fn start(flavor: Flavor) -> Option<Self> {
         let bindir = flavor.bindir()?;
+        let template = flavor.template(&bindir);
         let dir = PathBuf::from(format!(
             "/tmp/vb-my-{}-{}",
             std::process::id(),
@@ -153,28 +213,19 @@ impl Cluster {
         // processes.
         let tmp = dir.join("tmp");
         std::fs::create_dir_all(&tmp).unwrap();
-        let init = {
-            let _one_at_a_time = INIT.lock().unwrap_or_else(|e| e.into_inner());
-            match flavor {
-                Flavor::Mysql => Command::new(bindir.join("mysqld"))
-                    .args(["--no-defaults", "--initialize-insecure"])
-                    .arg(format!("--datadir={}", data.display()))
-                    .arg(format!("--tmpdir={}", tmp.display()))
-                    .env("TMPDIR", &tmp)
-                    .output(),
-                Flavor::Mariadb => Command::new(bindir.join("mariadb-install-db"))
-                    .args(["--no-defaults", "--auth-root-authentication-method=normal"])
-                    .arg(format!("--datadir={}", data.display()))
-                    .arg(format!("--tmpdir={}", tmp.display()))
-                    .env("TMPDIR", &tmp)
-                    .output(),
-            }
-            .unwrap()
-        };
-        if !init.status.success() {
+        let copied = Command::new("cp")
+            .arg("-R")
+            .arg(&template)
+            .arg(&data)
+            .output()
+            .unwrap();
+        if !copied.status.success() {
             // Nothing is left behind by a start that failed.
             let _ = std::fs::remove_dir_all(&dir);
-            panic!("{flavor:?} init: {}", String::from_utf8_lossy(&init.stderr));
+            panic!(
+                "{flavor:?} copy: {}",
+                String::from_utf8_lossy(&copied.stderr)
+            );
         }
 
         let mut command = Command::new(bindir.join(flavor.server()));

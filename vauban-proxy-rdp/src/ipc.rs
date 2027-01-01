@@ -294,8 +294,9 @@ mod proptests {
                     async_ch.recv().await,
                     Err(IpcError::ConnectionClosed)
                 ));
+                // Short: each of the 256 cases waits for it.
                 let parked =
-                    tokio::time::timeout(Duration::from_millis(200), async_ch.recv()).await;
+                    tokio::time::timeout(Duration::from_millis(5), async_ch.recv()).await;
                 assert!(parked.is_err());
             });
         }
