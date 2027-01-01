@@ -5,6 +5,8 @@
 
 # Workspace config/ for recipes that boot or load conf (not a global export).
 repo_config_dir := justfile_directory() / "config"
+# Splits the large suites of vauban-web between processes.
+test_runner := "target.'cfg(all())'.runner=['bash','" + justfile_directory() + "/vauban-web/scripts/test_runner.sh']"
 
 # Build all crates
 build *ARGS:
@@ -21,6 +23,9 @@ check *ARGS:
 # throwaway database and runs with the other crates at Cargo's default
 # parallelism. vauban-web exposes a single integration crate
 # (`integration_tests`) so two binaries cannot race on the same catalog.
+# Its tests, and the unit tests of its library, are split between processes
+# by vauban-web/scripts/test_runner.sh, each on a numbered database once
+# `just create-test-databases` has run.
 # `--all-features` turns on shared's optional features while that crate is
 # the test root (`mcp-mandate`, `session-token`, `json-redact`, and the
 # rest). Without it, Cargo skips every `required-features` suite. A filter
@@ -30,19 +35,27 @@ check *ARGS:
 # Run all tests, after migrating the test database.
 test *ARGS: migrate-test
     cargo test --workspace --all-features --exclude vauban-web --exclude vauban-access --exclude vauban-supervisor {{ARGS}}
-    cargo test --all-features -p vauban-web -p vauban-access -p vauban-supervisor {{ARGS}} -- --test-threads=1
+    cargo test --config "{{test_runner}}" --all-features -p vauban-web -p vauban-access -p vauban-supervisor {{ARGS}} -- --test-threads=1
 
 # Uses the supervisor's own runner (`vauban-supervisor migrate`, the
 # embedded migrations of vauban-db). In production the supervisor does
 # this at boot; the test database has no supervisor. The database is the
 # one the tests use: DATABASE_URL, else the URL of config/testing.toml.
-# Idempotent: with nothing pending it changes nothing.
-# Apply the pending schema migrations to the test database.
+# Idempotent: with nothing pending it changes nothing. The copies made by
+# `create-test-databases` are migrated too.
+# Apply the pending schema migrations to the test databases.
 migrate-test:
     #!/usr/bin/env bash
     set -euo pipefail
-    url="${DATABASE_URL:-postgresql://vauban_test:vauban_test@localhost/vauban_test}"
-    cargo run --quiet -p vauban-supervisor -- migrate --database-url "${url}"
+    while IFS= read -r url; do
+        cargo run --quiet -p vauban-supervisor -- migrate --database-url "${url}" </dev/null
+    done < <(bash vauban-web/scripts/test_databases.sh)
+
+# To run once, while no test runs. PSQL connects as a PostgreSQL superuser:
+# `just create-test-databases sudo -u postgres psql`.
+# Make the test database, and the copies that `just test` runs side by side.
+create-test-databases *PSQL:
+    bash vauban-web/scripts/create_test_databases.sh {{PSQL}}
 
 # Coverage gate for the MCP security fixes (MCP Arch §13.1):
 # 100 % on the fix modules, diff coverage on every other changed line.

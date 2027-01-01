@@ -592,10 +592,16 @@ just run -- migrate --database-url postgresql://vauban_test:vauban_test@localhos
 
 **Note**: Test configuration is in `config/testing.toml`. No environment variables needed.
 
+2. Optional, once: make four copies of the test database (and that database itself, if it is missing), `vauban_test_1` to `vauban_test_4`, so that `just test` runs the `vauban-web` suites in four processes. The command raises `max_connections` to 500; restart PostgreSQL afterwards. Without the copies, the tests run one by one.
+```bash
+just create-test-databases                        # your account is a superuser
+just create-test-databases sudo -u postgres psql  # otherwise
+```
+
 ### Running Tests
 
 ```bash
-# Full gate (workspace --all-features; --test-threads=1 on web, access, supervisor)
+# Full gate (workspace --all-features; one test at a time per database)
 just test
 
 # Workspace unit/lib tests only

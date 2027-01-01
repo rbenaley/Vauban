@@ -322,15 +322,12 @@ pub(crate) fn show_recording_of_ended_visit(state: &AppState, session_pk: i32) {
         {
             tracing::warn!(session_pk, error = %e, "place of an MCP recording not written; the next start of web or daily pass writes it");
         }
+        let secs = std::time::Duration::from_secs;
         for wait in [
-            recording.hydration_enqueue_delay_secs,
-            recording.hydration_missing_meta_grace_secs + 5,
+            secs(recording.hydration_enqueue_delay_secs),
+            secs(recording.hydration_missing_meta_grace_secs) + crate::waits::wait(secs(5)),
         ] {
-            std::mem::drop(enqueue_hydration(
-                &state,
-                session_pk,
-                std::time::Duration::from_secs(wait),
-            ));
+            std::mem::drop(enqueue_hydration(&state, session_pk, wait));
         }
     }));
 }

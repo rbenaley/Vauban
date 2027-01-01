@@ -3482,7 +3482,7 @@ async fn live_send(
     sender: &mut futures_util::stream::SplitSink<WebSocket, Message>,
     message: Message,
 ) -> Result<(), live_observation::EndCause> {
-    match tokio::time::timeout(LIVE_SEND_TIMEOUT, sender.send(message)).await {
+    match tokio::time::timeout(crate::waits::wait(LIVE_SEND_TIMEOUT), sender.send(message)).await {
         Ok(Ok(())) => Ok(()),
         Ok(Err(_)) => Err(live_observation::EndCause::OperatorDisconnected),
         Err(_) => Err(live_observation::EndCause::SlowObserver),

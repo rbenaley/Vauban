@@ -731,7 +731,7 @@ async fn a_connection_ends_at_its_deadline() {
 async fn a_tunnel_is_idle_only_without_a_connection() {
     let bench = Bench::start_with(
         Engines::new().with(SqlEngine::Postgres, Arc::new(Relay)),
-        Duration::from_secs(2),
+        Duration::from_secs(1),
     )
     .await;
     let client = bench.login().await;
@@ -742,7 +742,7 @@ async fn a_tunnel_is_idle_only_without_a_connection() {
         .into_stream();
     echo(&mut stream, b"one").await;
 
-    tokio::time::sleep(Duration::from_secs(4)).await;
+    tokio::time::sleep(Duration::from_millis(2_500)).await;
     assert_eq!(
         bench.listener.transports(),
         1,
