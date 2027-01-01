@@ -463,13 +463,11 @@ pub async fn resolve_caller_asset(
             state,
             crate::ipc::AuditEvent::new(
                 shared::messages::AuditEventType::VaultHostIdentityMismatch,
-                format!(
-                    r#"{{"asset":"{}","source_ip":"{}","expected":"{}","observed":"{}"}}"#,
-                    c.uuid,
-                    source_ip,
-                    pinned.replace('"', ""),
-                    observed.replace('"', "")
-                ),
+                serde_json::json!({
+                    "asset": c.uuid, "source_ip": source_ip, "expected": pinned,
+                    "observed": observed,
+                })
+                .to_string(),
             )
             .user(user_uuid.to_string()),
         )

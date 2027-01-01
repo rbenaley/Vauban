@@ -4792,7 +4792,7 @@ mod tests {
     async fn announced_with(pool: &DbPool, uuid: &str) -> Vec<AnnouncedRule> {
         let mut conn = pool.get().await.unwrap();
         let of = Uuid::parse_str(uuid).unwrap();
-        let rules: Vec<(Uuid, chrono::DateTime<Utc>, Vec<Option<String>>)> = access_rules::table
+        let rules: Vec<(Uuid, chrono::DateTime<Utc>)> = access_rules::table
             .filter(
                 access_rules::uuid
                     .eq(of)
@@ -4807,18 +4807,13 @@ mod tests {
                             .select(asset_groups::id),
                     )),
             )
-            .select((
-                access_rules::uuid,
-                access_rules::updated_at,
-                access_rules::allowed_protocols,
-            ))
+            .select((access_rules::uuid, access_rules::updated_at))
             .load(&mut conn)
             .await
             .unwrap();
         rules
             .into_iter()
-            .filter(|(_, _, protocols)| protocols.iter().flatten().any(|p| p == "mcp"))
-            .map(|(uuid, at, _)| AnnouncedRule {
+            .map(|(uuid, at)| AnnouncedRule {
                 uuid: uuid.to_string(),
                 updated_at: at.to_rfc3339(),
             })
@@ -4888,7 +4883,7 @@ mod tests {
     /// said nothing of it, or announced another version. Everything stays.
     /// Announced as it is, it goes; a rule without MCP needs no announcement.
     #[tokio::test]
-    async fn attack_no_unannounced_mcp_rule_is_deleted() {
+    async fn attack_no_unannounced_rule_is_deleted() {
         let pool = test_pool().await;
         for what in ["rule", "user group", "asset group"] {
             for protocol in ["mcp", "ssh"] {
@@ -4901,7 +4896,7 @@ mod tests {
                     "user group" => &ug.uuid,
                     _ => &ag.uuid,
                 };
-                if protocol == "mcp" {
+                {
                     let old = AnnouncedRule {
                         uuid: rule.uuid.clone(),
                         updated_at: (Utc::now() - chrono::Duration::days(1)).to_rfc3339(),
@@ -4921,7 +4916,7 @@ mod tests {
                     }
                 }
                 let announced = announced_with(&pool, going).await;
-                assert_eq!(announced.len(), usize::from(protocol == "mcp"), "{what}");
+                assert_eq!(announced.len(), 1, "{what} {protocol}");
                 deleted(&pool, deletion(what, going, announced))
                     .await
                     .unwrap();

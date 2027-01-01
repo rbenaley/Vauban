@@ -57,6 +57,14 @@ async fn ensure_test_user_exists() -> i32 {
 
 // ==================== Vauban Groups CRUD via IPC ====================
 
+/// The deletion of `rule`, as the audit log would have it.
+fn said(rule: &shared::messages::AccessRuleInfo) -> Option<shared::messages::AnnouncedRule> {
+    Some(shared::messages::AnnouncedRule {
+        uuid: rule.uuid.clone(),
+        updated_at: rule.updated_at.clone(),
+    })
+}
+
 #[tokio::test]
 #[serial]
 async fn test_ipc_create_and_get_vauban_group() {
@@ -254,7 +262,7 @@ async fn test_ipc_create_and_get_access_rule() {
     assert!(list.iter().any(|r| r.uuid == rule.uuid));
 
     client
-        .delete_access_rule(&rule.uuid, None)
+        .delete_access_rule(&rule.uuid, said(&rule))
         .await
         .expect("cleanup rule");
     client
@@ -392,7 +400,10 @@ async fn test_ipc_check_access_allowed_and_protocol_filter() {
     assert!(!rdp_result.allowed, "RDP should be denied (SSH-only rule)");
 
     client.remove_group_member(ug.id, user_id).await.ok();
-    client.delete_access_rule(&rule.uuid, None).await.ok();
+    client
+        .delete_access_rule(&rule.uuid, said(&rule))
+        .await
+        .ok();
     client.delete_asset_group(&ag.uuid, Vec::new()).await.ok();
     client.delete_vauban_group(&ug.uuid, Vec::new()).await.ok();
 }
@@ -456,7 +467,10 @@ async fn test_ipc_list_accessible_groups() {
     assert!(entry.protocols.contains(&"rdp".to_string()));
 
     client.remove_group_member(ug.id, user_id).await.ok();
-    client.delete_access_rule(&rule.uuid, None).await.ok();
+    client
+        .delete_access_rule(&rule.uuid, said(&rule))
+        .await
+        .ok();
     client.delete_asset_group(&ag.uuid, Vec::new()).await.ok();
     client.delete_vauban_group(&ug.uuid, Vec::new()).await.ok();
 }

@@ -169,5 +169,13 @@ pub async fn revoke_auth_sessions(
         kept_current = keep.is_some(),
         "Revoked login sessions"
     );
+    if deleted > 0 {
+        let details = serde_json::json!({
+            "target": user_uuid, "sessions": deleted, "reason": reason,
+        });
+        let kind = shared::messages::AuditEventType::AuthSessionRevoked;
+        let line = crate::ipc::AuditEvent::new(kind, details.to_string());
+        crate::services::audit::correct_apart(state, line);
+    }
     deleted
 }

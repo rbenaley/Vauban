@@ -4631,8 +4631,8 @@ fn ensure_audit_signing_key(config: &crate::config::SupervisorConfig) {
 /// Confinement: the path is `<audit_base>/<segment_name>` with `segment_name`
 /// validated by [`validate_audit_segment_name`]. `audit_base` is the dedicated
 /// `[audit] log_path` tree (separate from session recordings). The file is
-/// opened `create(true).append(true)` -- NEVER `truncate`/`O_TRUNC` -- so an
-/// existing WORM log can only ever be extended, preserving the hash chain.
+/// opened `create_new(true).append(true)`: a name that exists is refused, so
+/// that no run ever writes after the lines of another one.
 fn handle_audit_log_file_request(
     request_id: u64,
     segment_name: &str,
@@ -4667,9 +4667,9 @@ fn handle_audit_log_file_request(
         return;
     }
 
-    // APPEND-ONLY: create if absent, append otherwise, NEVER truncate.
+    // APPEND-ONLY, and new: a segment belongs to one run.
     let file = match std::fs::OpenOptions::new()
-        .create(true)
+        .create_new(true)
         .append(true)
         .open(&full_path)
     {

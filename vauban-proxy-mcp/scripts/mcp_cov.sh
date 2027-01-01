@@ -75,7 +75,6 @@ MCP_FILES=(
   vauban-web/src/handlers/web/mcp_hitl.rs
   vauban-web/src/handlers/api/mcp_sessions.rs
   vauban-web/src/ipc/proxy_mcp.rs
-  vauban-web/src/ipc/mcp_pipe_writer.rs
   vauban-web/src/templates/mcp/mod.rs
   vauban-web/src/templates/sessions/mcp_hitl_list.rs
   vauban-web/src/templates/assets/mcp_tool_option.rs

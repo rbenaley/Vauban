@@ -14,6 +14,66 @@ use shared::messages::{
 use tracing::{error, info};
 use uuid::Uuid;
 
+/// The audit line of a command that changes an account; `None` for the others,
+/// which read, seal what is stored, or fill a new installation.
+fn audit_line(command: &AdminCommand) -> Option<super::AuditEvent> {
+    use shared::messages::AuditEventType as Event;
+    let (kind, details) = match command {
+        AdminCommand::CreateUser {
+            username,
+            is_superuser,
+            is_staff,
+            ..
+        } => (
+            Event::UserCreated,
+            serde_json::json!({
+                "username": username, "is_staff": is_staff, "is_superuser": is_superuser,
+                "via": "cli",
+            }),
+        ),
+        AdminCommand::ResetPassword { username, .. } => (
+            Event::PasswordChanged,
+            serde_json::json!({"username": username, "by": "cli", "via": "cli"}),
+        ),
+        AdminCommand::ResetMfa { username } => (
+            Event::MfaReset,
+            serde_json::json!({"username": username, "via": "cli"}),
+        ),
+        _ => return None,
+    };
+    Some(super::AuditEvent::new(kind, details.to_string()))
+}
+
+/// [`handle_admin_command`], in the audit log first: refused when the log does
+/// not confirm it, and corrected when it was not done.
+pub async fn handle_announced(
+    pool: &DbPool,
+    audit: &super::AuditClient,
+    command: AdminCommand,
+) -> AdminResponse {
+    let Some(line) = audit_line(&command) else {
+        return handle_admin_command(pool, command).await;
+    };
+    if let Err(e) = audit.emit_confirmed(line.clone()).await {
+        error!(error = %e, "admin command refused: the audit did not confirm it");
+        return AdminResponse::Error(
+            "Nothing was done: the audit log did not confirm this action".to_string(),
+        );
+    }
+    let answer = handle_admin_command(pool, command).await;
+    if let AdminResponse::Error(why) = &answer {
+        let mut details: serde_json::Value =
+            serde_json::from_str(&line.details).unwrap_or_default();
+        details["applied"] = false.into();
+        details["reason"] = why.as_str().into();
+        audit.emit(super::AuditEvent {
+            details: details.to_string(),
+            ..line
+        });
+    }
+    answer
+}
+
 /// Process an AdminCommand and return the corresponding AdminResponse.
 pub async fn handle_admin_command(pool: &DbPool, command: AdminCommand) -> AdminResponse {
     match command {

@@ -163,7 +163,9 @@ mod tests {
             if accepted {
                 prop_assert!((now..=51).any(holds));
             } else {
-                prop_assert!(!(now + 1..=60).any(holds), "{:?} {:?}", from, until);
+                // At most the one instant where it begins and ends.
+                let held = (now + 1..=60).filter(|t| holds(*t)).count();
+                prop_assert!(held <= 1, "{:?} {:?}", from, until);
             }
             // Never active outside its bounds, never at all when it is off.
             if holds(at) {

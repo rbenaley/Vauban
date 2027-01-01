@@ -1,7 +1,9 @@
 use super::*;
 use crate::models::user::AuthSource;
+use crate::services::announced::Announced;
 /// User management page handlers.
 use crate::services::text_limits::{LONG_NAME_MAX, NAME_MAX, PERSON_MAX, too_long};
+use shared::messages::AuditEventType;
 
 /// Validate a candidate password against the configured minimum length.
 ///
@@ -626,6 +628,29 @@ pub async fn create_user_web(
         return flash_redirect(flash.error(said), "/accounts/users/new");
     }
 
+    // The audit takes its time: no connection waits for it.
+    drop(conn);
+    let announced = match Announced::one(
+        &state,
+        AuditEventType::UserCreated,
+        serde_json::json!({"target": user_uuid, "username": form.username, "is_staff": is_staff, "is_superuser": wants_superuser}),
+        &auth_user.uuid,
+    )
+    .await
+    {
+        Ok(said) => said,
+        Err(said) => return flash_redirect(flash.error(said), "/accounts/users/new"),
+    };
+    let mut conn = match state.db_pool.get().await {
+        Ok(conn) => conn,
+        Err(_) => {
+            announced.not_done();
+            return flash_redirect(
+                flash.error("Database connection error. Please try again."),
+                "/accounts/users/new",
+            );
+        }
+    };
     let result = diesel::insert_into(users::table)
         .values((
             users::uuid.eq(user_uuid),
@@ -643,24 +668,12 @@ pub async fn create_user_web(
         .execute(&mut conn)
         .await;
 
+    announced.settle_rows(&result);
     match result {
-        Ok(_) => {
-            crate::services::emit_audit(
-                &state,
-                crate::ipc::AuditEvent::new(
-                    shared::messages::AuditEventType::UserCreated,
-                    format!(
-                        r#"{{"target":"{}","is_staff":{},"is_superuser":{}}}"#,
-                        user_uuid, is_staff, wants_superuser
-                    ),
-                )
-                .user(auth_user.uuid.to_string()),
-            );
-            flash_redirect(
-                flash.success(format!("User '{}' created successfully", form.username)),
-                &format!("/accounts/users/{}", user_uuid),
-            )
-        }
+        Ok(_) => flash_redirect(
+            flash.success(format!("User '{}' created successfully", form.username)),
+            &format!("/accounts/users/{}", user_uuid),
+        ),
         Err(e) => {
             tracing::error!(
                 username = %form.username,
@@ -1130,6 +1143,40 @@ pub async fn update_user_web(
     // when the pool is at its `max_connections` cap.
     drop(conn);
 
+    // In the audit log first, in as many lines as it changes things.
+    let role_changed = target_is_superuser != wants_superuser || target_is_staff != is_staff;
+    let mut lines = vec![(
+        AuditEventType::UserUpdated,
+        serde_json::json!({"target": parsed_uuid}),
+    )];
+    if role_changed {
+        let role = serde_json::json!({
+            "target": parsed_uuid, "is_staff": is_staff, "is_superuser": wants_superuser,
+        });
+        lines.push((AuditEventType::RoleChanged, role));
+    }
+    if old_is_active != is_active {
+        let kind = if is_active {
+            AuditEventType::UserActivated
+        } else {
+            AuditEventType::UserDeactivated
+        };
+        lines.push((kind, serde_json::json!({"target": parsed_uuid})));
+    }
+    if password_hash.is_some() {
+        let by = serde_json::json!({"target": parsed_uuid, "by": "admin"});
+        lines.push((AuditEventType::PasswordChanged, by));
+    }
+    let announced = match Announced::all(&state, lines, &auth_user.uuid).await {
+        Ok(said) => said,
+        Err(said) => {
+            return flash_redirect(
+                flash.error(said),
+                &format!("/accounts/users/{}/edit", user_uuid),
+            );
+        }
+    };
+
     // Run the UPDATE inside a SERIALIZABLE transaction so the in-tx
     // count(other active superusers) and the UPDATE form one atomic
     // unit. Two concurrent demotions of two different last superusers
@@ -1185,6 +1232,12 @@ pub async fn update_user_web(
                     return Ok(false);
                 }
             };
+            // What was announced, and the permission to edit a superuser, were
+            // judged on the first reading: nothing is written over another.
+            if (b_super, b_staff, b_active) != (target_is_superuser, target_is_staff, old_is_active)
+            {
+                return Ok(false);
+            }
             let in_tx_before = RoleSnapshot {
                 is_superuser: b_super,
                 is_staff: b_staff,
@@ -1253,64 +1306,13 @@ pub async fn update_user_web(
             .await;
     }
 
+    match &tx_outcome {
+        Ok(true) => announced.done(),
+        Ok(false) | Err(CheckError::Violation(_)) => announced.not_done(),
+        Err(CheckError::Db(e)) => announced.db_failed(e),
+    }
     match tx_outcome {
         Ok(true) => {
-            // Audit: role/privilege change is a privileged escalation -> emit
-            // critical (durable ack) so it is never lost; fail the request
-            // closed if the audit log cannot record it.
-            let role_changed =
-                target_is_superuser != wants_superuser || target_is_staff != is_staff;
-            if role_changed
-                && let Err(e) = crate::services::emit_audit_critical(
-                    &state,
-                    crate::ipc::AuditEvent::new(
-                        shared::messages::AuditEventType::RoleChanged,
-                        format!(
-                            r#"{{"target":"{}","is_staff":{},"is_superuser":{}}}"#,
-                            user_uuid, is_staff, wants_superuser
-                        ),
-                    )
-                    .user(auth_user.uuid.to_string()),
-                )
-                .await
-            {
-                tracing::error!(error = %e, "update_user_web: critical audit emit failed");
-                return flash_redirect(
-                    flash.error("Audit log unavailable; change not recorded. Please retry."),
-                    &format!("/accounts/users/{}/edit", user_uuid),
-                );
-            }
-            // Activation transitions + a general update record (fire-and-forget).
-            if old_is_active != is_active {
-                let ev = if is_active {
-                    shared::messages::AuditEventType::UserActivated
-                } else {
-                    shared::messages::AuditEventType::UserDeactivated
-                };
-                crate::services::emit_audit(
-                    &state,
-                    crate::ipc::AuditEvent::new(ev, format!(r#"{{"target":"{}"}}"#, user_uuid))
-                        .user(auth_user.uuid.to_string()),
-                );
-            }
-            if password_hash.is_some() {
-                crate::services::emit_audit(
-                    &state,
-                    crate::ipc::AuditEvent::new(
-                        shared::messages::AuditEventType::PasswordChanged,
-                        format!(r#"{{"target":"{}","by":"admin"}}"#, user_uuid),
-                    )
-                    .user(auth_user.uuid.to_string()),
-                );
-            }
-            crate::services::emit_audit(
-                &state,
-                crate::ipc::AuditEvent::new(
-                    shared::messages::AuditEventType::UserUpdated,
-                    format!(r#"{{"target":"{}"}}"#, user_uuid),
-                )
-                .user(auth_user.uuid.to_string()),
-            );
             // Trigger side effects on is_active change (SEC-07).
             // These are best-effort, fire-and-forget side channels
             // (revoke active sessions, broadcast deactivation) and
@@ -1358,7 +1360,10 @@ pub async fn update_user_web(
                 &format!("/accounts/users/{}", user_uuid),
             )
         }
-        Ok(false) => flash_redirect(flash.error("User not found"), "/accounts/users"),
+        Ok(false) => flash_redirect(
+            flash.error("The account was changed or deleted meanwhile: nothing was saved"),
+            "/accounts/users",
+        ),
         Err(CheckError::Violation(violation)) => {
             tracing::info!(
                 operator = %auth_user.uuid,
@@ -1559,6 +1564,19 @@ pub async fn delete_user_web(
     // counting "2 active superusers" then each soft-deleting one of
     // them ended up with zero superusers. The SERIALIZABLE wrap
     // collapses that race.
+    let announced = match Announced::one(
+        &state,
+        AuditEventType::UserDeleted,
+        serde_json::json!({"target": parsed_uuid}),
+        &auth_user.uuid,
+    )
+    .await
+    {
+        Ok(said) => said,
+        Err(said) => {
+            return flash_redirect(flash.error(said), &format!("/accounts/users/{}", user_uuid));
+        }
+    };
     let closer = crate::services::session_termination::decided_by(&state, &auth_user.uuid).await;
     let noted =
         crate::services::access_decision::stamp_account_closer(&state, user_id, closer).await;
@@ -1588,6 +1606,13 @@ pub async fn delete_user_web(
                 Some(t) => t,
                 None => return Ok(false),
             };
+            // The permission to delete a superuser was judged on the first
+            // reading: nothing is deleted over another.
+            if (b_super, b_staff, b_active)
+                != (target_is_superuser, target_is_staff, target_is_active)
+            {
+                return Ok(false);
+            }
             let in_tx_before = RoleSnapshot {
                 is_superuser: b_super,
                 is_staff: b_staff,
@@ -1648,29 +1673,21 @@ pub async fn delete_user_web(
             .await;
     }
 
+    match &tx_outcome {
+        Ok(true) => announced.done(),
+        Ok(false) | Err(CheckError::Violation(_)) => announced.not_done(),
+        Err(CheckError::Db(e)) => announced.db_failed(e),
+    }
     match tx_outcome {
         Ok(true) => {
             deactivate_user(&state, user_id, &user_uuid, "account_deleted", closer).await;
-            // Audit: user deletion is destructive -> critical (durable ack).
-            if let Err(e) = crate::services::emit_audit_critical(
-                &state,
-                crate::ipc::AuditEvent::new(
-                    shared::messages::AuditEventType::UserDeleted,
-                    format!(r#"{{"target":"{}"}}"#, user_uuid),
-                )
-                .user(auth_user.uuid.to_string()),
-            )
-            .await
-            {
-                tracing::error!(error = %e, "delete_user_web: critical audit emit failed");
-            }
             flash_redirect(
                 flash.success("User deleted successfully"),
                 "/accounts/users",
             )
         }
         Ok(false) => flash_redirect(
-            flash.error("User not found or already deleted"),
+            flash.error("The account was changed or deleted meanwhile: nothing was done"),
             "/accounts/users",
         ),
         Err(CheckError::Violation(violation)) => {
@@ -1868,27 +1885,45 @@ pub async fn change_own_password_web(
         }
     };
 
+    // The audit takes its time: no connection waits for it.
+    drop(conn);
+    let announced = match Announced::one(
+        &state,
+        AuditEventType::PasswordChanged,
+        serde_json::json!({"by": "self"}),
+        &auth_user.uuid,
+    )
+    .await
+    {
+        Ok(said) => said,
+        Err(said) => return flash_redirect(flash.error(said), profile_url),
+    };
+    let mut conn = match state.db_pool.get().await {
+        Ok(conn) => conn,
+        Err(_) => {
+            announced.not_done();
+            return flash_redirect(
+                flash.error("Database connection error. Please try again."),
+                profile_url,
+            );
+        }
+    };
     let now = Utc::now();
-    match diesel::update(users::table.filter(users::id.eq(user_id)))
+    let written = diesel::update(users::table.filter(users::id.eq(user_id)))
         .set((
             users::password_hash.eq(&new_hash),
             users::updated_at.eq(now),
         ))
         .execute(&mut conn)
-        .await
-    {
+        .await;
+    // What follows takes connections of its own.
+    drop(conn);
+    announced.settle_rows(&written);
+    match written {
         Ok(_) => {
             tracing::info!(
                 operator = %auth_user.uuid,
                 "change_own_password_web: password rotated via self-service modal"
-            );
-            crate::services::emit_audit(
-                &state,
-                crate::ipc::AuditEvent::new(
-                    shared::messages::AuditEventType::PasswordChanged,
-                    r#"{"by":"self"}"#,
-                )
-                .user(auth_user.uuid.to_string()),
             );
             // Privilege-revocation contract: every other login session of
             // this user dies with the old password (an attacker holding a
@@ -2413,6 +2448,19 @@ pub async fn revoke_session(
 
     // Send WebSocket notification if session was deleted
     if deleted > 0 {
+        // A right taken away at once, whatever the audit says: its line is
+        // sent again until it is written.
+        crate::services::audit::correct_apart(
+            &state,
+            crate::ipc::AuditEvent::new(
+                AuditEventType::AuthSessionRevoked,
+                serde_json::json!({
+                    "target": auth_user.uuid, "auth_session": session_uuid, "sessions": 1, "reason": "revoked",
+                })
+                .to_string(),
+            )
+            .user(auth_user.uuid.clone()),
+        );
         // Live views opened from that login session are cut now. Only
         // when a row was deleted: the identifier comes from the request
         // and may name somebody else's login.
@@ -2603,6 +2651,21 @@ pub async fn revoke_api_key(
         0
     };
 
+    // The audit takes its time: no connection waits for it.
+    drop(conn);
+    let announced = Announced::one(
+        &state,
+        AuditEventType::ApiKeyRevoked,
+        serde_json::json!({"api_key_id": key_uuid, "owner_user_id": user_id, "action": "revoked"}),
+        &auth_user.uuid,
+    )
+    .await
+    .map_err(crate::services::announced::unavailable)?;
+    let mut conn = state
+        .db_pool
+        .get()
+        .await
+        .map_err(|e| AppError::Internal(anyhow::anyhow!("DB error: {}", e)))?;
     // Mark the key as inactive (soft delete)
     let updated = diesel::update(
         api_keys::table
@@ -2615,11 +2678,25 @@ pub async fn revoke_api_key(
     // Ending the key's visits takes connections of its own.
     drop(conn);
     let updated = match updated {
-        Ok(updated) => updated,
+        Ok(0) => {
+            announced.not_done();
+            0
+        }
+        Ok(updated) => {
+            announced.done();
+            updated
+        }
         Err(e) => {
             let actor = &auth_user.uuid;
             let key = (key_uuid, user_id);
-            crate::services::api_key_lifecycle::revocation_failed(&state, key, actor, e).await?
+            let read =
+                crate::services::api_key_lifecycle::revocation_failed(&state, key, actor, e).await;
+            match &read {
+                // In doubt, it has written so already.
+                Ok(_) | Err(AppError::Unavailable { .. }) => announced.done(),
+                Err(_) => announced.not_done(),
+            }
+            read?
         }
     };
 
@@ -2722,7 +2799,7 @@ pub async fn create_api_key(
     // `ApiKeyScope::parse`, so no other text lands in the JSONB column,
     // and `admin` and `provision` need the permission the form is drawn
     // from.
-    use crate::services::api_key_lifecycle::{IssueRefusal, after_api_key_issued, scopes_to_issue};
+    use crate::services::api_key_lifecycle::{IssueRefusal, issued_details, scopes_to_issue};
     let scopes = match scopes_to_issue(form.scopes.as_deref(), &perms) {
         Ok(scopes) => scopes,
         Err(IssueRefusal::MissingPermission(permission)) => {
@@ -2791,12 +2868,25 @@ pub async fn create_api_key(
         expires_at,
     };
 
-    diesel::insert_into(api_keys::table)
+    // The audit takes its time: no connection waits for it.
+    drop(conn);
+    let details = issued_details(new_key.uuid, &scopes, expires_at);
+    let kind = AuditEventType::ApiKeyIssued;
+    let announced = match Announced::one(&state, kind, details, &auth_user.uuid).await {
+        Ok(said) => said,
+        Err(said) => return api_key_form(&perms, Some(said.to_string())),
+    };
+    let mut conn = state
+        .db_pool
+        .get()
+        .await
+        .map_err(|e| AppError::Internal(anyhow::anyhow!("DB error: {}", e)))?;
+    let made = diesel::insert_into(api_keys::table)
         .values(&new_key)
         .execute(&mut conn)
-        .await
-        .map_err(|e| AppError::Internal(anyhow::anyhow!("Failed to create API key: {}", e)))?;
-    after_api_key_issued(&state, new_key.uuid, &scopes, expires_at, &auth_user.uuid).await;
+        .await;
+    announced.settle_rows(&made);
+    made.map_err(|e| AppError::Internal(anyhow::anyhow!("Failed to create API key: {}", e)))?;
 
     // Return success message with the key (only shown once)
     let template = ApikeyCreatedTemplate {
@@ -3023,7 +3113,7 @@ pub async fn reactivate_user(state: &AppState, user_id: i32) {
 /// Admin: revoke any user's auth session and force-logout their browser.
 pub async fn admin_revoke_session(
     State(state): State<AppState>,
-    _auth_user: WebAuthUser,
+    auth_user: WebAuthUser,
     session_id: crate::middleware::auth::AuthSessionId,
     perms: crate::auth::PermissionContext,
     jar: CookieJar,
@@ -3097,6 +3187,20 @@ pub async fn admin_revoke_session(
         .execute(&mut conn)
         .await
         .map_err(|e| AppError::Internal(anyhow::anyhow!("Failed to revoke session: {}", e)))?;
+
+    // A right taken away at once, whatever the audit says: its line is
+    // sent again until it is written.
+    crate::services::audit::correct_apart(
+        &state,
+        crate::ipc::AuditEvent::new(
+            AuditEventType::AuthSessionRevoked,
+            serde_json::json!({
+                "target": target_user_uuid, "auth_session": session_uuid, "sessions": 1, "reason": "revoked",
+            })
+            .to_string(),
+        )
+        .user(auth_user.uuid.clone()),
+    );
 
     // Live views opened from that login session are cut now.
     state.live_observation.end_auth_session(

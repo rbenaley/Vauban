@@ -235,7 +235,11 @@ async fn c4_create_access_rule_on_virtual_group() {
         .expect("query group");
     assert_eq!(virtual_uuid.to_string(), ALL_ASSETS_GROUP_UUID);
 
-    client.delete_access_rule(&rule.uuid, None).await.ok();
+    let said = shared::messages::AnnouncedRule {
+        uuid: rule.uuid.clone(),
+        updated_at: rule.updated_at.clone(),
+    };
+    client.delete_access_rule(&rule.uuid, Some(said)).await.ok();
     client.delete_vauban_group(&ug.uuid, Vec::new()).await.ok();
 }
 

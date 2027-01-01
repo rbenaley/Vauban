@@ -1,10 +1,10 @@
 //! Audit emission helpers.
 //!
 //! Thin wrappers over [`crate::ipc::AuditClient`] that tolerate a missing
-//! client (dev/test runs without the supervisor): fire-and-forget emissions
-//! become no-ops and critical emissions resolve `Ok(())` so they never wedge
-//! the request path when no audit sink exists. In production the client is
-//! always present and the fail-closed semantics of `emit_critical` apply.
+//! client, which only a test router has: fire-and-forget emissions become
+//! no-ops and the others resolve `Ok(())`. The vauban-web program refuses to
+//! start without its audit client and calls [`needs_the_audit`]: there, an
+//! action that must be recorded is refused when it cannot be.
 
 use crate::AppState;
 use crate::ipc::AuditEvent;
@@ -25,29 +25,29 @@ pub fn emit_audit(state: &AppState, event: AuditEvent) {
 ///
 /// In production (`audit_client` present) this returns `Ok(())` only after the
 /// audit service has hash-chained the event to disk; an `AuditNack`/timeout is
-/// an `Err`. Without a client (dev/test) it resolves `Ok(())`.
+/// an `Err`. Without a client, see [`needs_the_audit`].
 pub async fn emit_audit_critical(state: &AppState, event: AuditEvent) -> Result<(), String> {
     match &state.audit_client {
         Some(client) => client.emit_critical(event).await,
         None => {
             debug!(event_type = ?event.event_type, "audit: no client; critical event not emitted (dev mode)");
-            Ok(())
+            without_a_client()
         }
     }
 }
 
-static MCP_NEEDS_THE_AUDIT: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
+static NEEDS_THE_AUDIT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// The program itself says so at its start; tests that need no audit do not.
-/// From then on an MCP action is refused when vauban-web has no audit client.
-pub fn mcp_needs_the_audit(needed: bool) {
-    MCP_NEEDS_THE_AUDIT.store(needed, std::sync::atomic::Ordering::SeqCst);
+/// From then on an audited action is refused when vauban-web has no audit
+/// client.
+pub fn needs_the_audit(needed: bool) {
+    NEEDS_THE_AUDIT.store(needed, std::sync::atomic::Ordering::SeqCst);
 }
 
-/// The answer to an audited MCP action when there is no audit client.
+/// The answer to an audited action when there is no audit client.
 pub fn without_a_client() -> Result<(), String> {
-    if MCP_NEEDS_THE_AUDIT.load(std::sync::atomic::Ordering::SeqCst) {
+    if NEEDS_THE_AUDIT.load(std::sync::atomic::Ordering::SeqCst) {
         return Err("vauban-web has no audit client".to_string());
     }
     Ok(())
@@ -97,9 +97,8 @@ pub fn correct_apart(state: &AppState, line: AuditEvent) {
 }
 
 /// Correct a line already in the log (or that may be): the action it
-/// announced was not done. A correction the audit refuses is sent again in
-/// the background, a bounded number of times; one that only lacks its
-/// answer is in the queue behind the line it corrects and is not repeated.
+/// announced was not done. A correction the audit does not confirm is sent
+/// again in the background, a bounded number of times.
 pub async fn correct(state: &AppState, line: AuditEvent) {
     let Some(client) = state.audit_client.clone() else {
         return;
@@ -108,16 +107,13 @@ pub async fn correct(state: &AppState, line: AuditEvent) {
         return;
     };
     tracing::error!(error = %e, event_type = ?line.event_type, details = %line.details, "correction not confirmed by the audit");
-    if e.may_be_written() {
-        return;
-    }
+    // Sent again even when it may be there: twice the same line does no harm,
+    // and one that was refused after the wait would be missing.
     std::mem::drop(tokio::spawn(async move {
         for wait in CORRECTION_RETRIES {
             tokio::time::sleep(crate::waits::wait(wait)).await;
-            match client.emit_confirmed(line.clone()).await {
-                Ok(()) => return,
-                Err(e) if e.may_be_written() => return,
-                Err(_) => {}
+            if client.emit_confirmed(line.clone()).await.is_ok() {
+                return;
             }
         }
         tracing::error!(event_type = ?line.event_type, details = %line.details, "correction given up: the audit refused it every time");

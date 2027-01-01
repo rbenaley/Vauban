@@ -86,7 +86,7 @@ fn gwt_p6_1_group_member_mutations_notify_policy_changed() {
         "P6-1: remove_group_member_web must stamp the MCP source group before the cut"
     );
     assert!(
-        remove_fn.contains("GroupMemberRemoved"),
+        remove_fn.contains("RuleChange::group_leave("),
         "P6-1: remove path must still emit GroupMemberRemoved audit"
     );
 }
@@ -259,14 +259,14 @@ fn gwt_r2_access_rule_update_emits_attribute_diff() {
 #[test]
 fn gwt_r2_api_key_compromise_kills_sessions_and_audits() {
     let life = include_str!("../../src/services/api_key_lifecycle.rs");
+    let users = include_str!("../../src/handlers/web/users.rs");
     assert!(
         life.contains("terminate_live_session")
             && life.contains("ApiKeyRevoked")
             && life.contains("ApiKeyRotated")
-            && life.contains("emit_audit_critical"),
+            && users.contains("AuditEventType::ApiKeyRevoked"),
         "R2.2: api_key_lifecycle must terminate MCP sessions and emit critical WORM"
     );
-    let users = include_str!("../../src/handlers/web/users.rs");
     assert!(
         users.contains("delete_user_web") || life.contains("after_api_key_invalidated"),
         "R2.2: key invalidation must reach after_api_key_invalidated"

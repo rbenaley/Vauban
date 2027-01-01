@@ -73,7 +73,8 @@ async fn attack_a_join_cut_short_keeps_its_author() {
     let _log = fake_audit(&mut state, true);
     let relay = Relay::before(
         &mut state,
-        "INSERT INTO \"asset_asset_groups\"",
+        // One transaction: its end is the answer that counts.
+        "COMMIT",
         Lost::Answer,
     )
     .await;
@@ -92,8 +93,8 @@ async fn attack_a_join_cut_short_keeps_its_author() {
 
 /// Attack: vauban-access takes a member out of a group and its answer is
 /// lost. The log names who asked for it, as made or as unknown, and the page
-/// says the same; a refusal leaves no line. A group no MCP rule names is
-/// answered as before.
+/// says the same; a refusal is corrected. So it is for a group whatever its
+/// rules grant.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial]
 async fn attack_a_removal_whose_answer_is_lost_names_its_author() {
@@ -107,7 +108,7 @@ async fn attack_a_removal_whose_answer_is_lost_names_its_author() {
             "the member may have been removed",
         ),
         (Answer::Refused, true, "Failed to remove member"),
-        (Answer::Lost, false, "Failed to remove member"),
+        (Answer::Lost, false, "Member removed successfully"),
     ] {
         let t = three_visits(app, "cc_leave").await;
         if !is_mcp {
@@ -136,14 +137,28 @@ async fn attack_a_removal_whose_answer_is_lost_names_its_author() {
         let path = format!("/accounts/groups/{}/members/{member}/remove", t.group);
         let said = flash_of(&post(app, &server, &t.admin, &path, &[]).await);
         assert!(said.contains(says), "{answer:?}: {said}");
-        let wanted = usize::from(is_mcp && answer != Answer::Refused);
-        let told = lines_once(&log, AuditEventType::GroupMemberRemoved, wanted).await;
-        let mut line = json!({"group": t.group, "member": member});
-        if answer == Answer::LostThenDeaf {
-            line["applied"] = Value::Null;
-            line["reason"] = "outcome_unknown".into();
+        let line = json!({"group": t.group, "member": member});
+        let mut wanted = vec![line.clone()];
+        let mut said_after = line;
+        match answer {
+            Answer::Lost => {}
+            Answer::LostThenDeaf => {
+                said_after["applied"] = Value::Null;
+                said_after["reason"] = "outcome_unknown".into();
+                wanted.push(said_after);
+            }
+            Answer::Refused => {
+                said_after["applied"] = false.into();
+                said_after["reason"] = "not_written".into();
+                wanted.push(said_after);
+            }
         }
-        assert_eq!(told, vec![line; wanted], "{answer:?}");
+        let removed = AuditEventType::GroupMemberRemoved;
+        assert_eq!(
+            lines_once(&log, removed, wanted.len()).await,
+            wanted,
+            "{answer:?}"
+        );
         let cut = load(&mut conn, t.visits[0].1).await;
         if answer == Answer::Refused {
             assert_eq!(cut.status, "active");
@@ -228,23 +243,27 @@ async fn attack_a_group_deletion_whose_answer_is_lost_names_its_author() {
                 Answer::Refused => failed,
             };
             assert!(said.contains(says), "{of_assets} {answer:?}: {said}");
-            let wanted = usize::from(answer != Answer::Refused);
+            // Announced, and corrected when it was not made or nobody knows.
+            let wanted = 1 + usize::from(answer != Answer::Lost);
             let told = lines_once(&log, of, wanted).await;
             assert_eq!(told.len(), wanted, "{of_assets} {answer:?}: {told:?}");
-            for line in told {
-                let key = if of_assets { "asset_group" } else { "group" };
-                assert_eq!(line[key], json!(group));
-                let doubt = answer == Answer::LostThenDeaf;
-                assert_eq!(line.get("applied"), doubt.then_some(&Value::Null));
-            }
+            let key = if of_assets { "asset_group" } else { "group" };
+            assert!(told.iter().all(|line| line[key] == json!(group)));
+            assert!(told[0].get("applied").is_none());
+            let after = match answer {
+                Answer::Lost => None,
+                Answer::LostThenDeaf => Some(Value::Null),
+                Answer::Refused => Some(Value::Bool(false)),
+            };
+            assert_eq!(told.get(1).map(|line| line["applied"].clone()), after);
         }
     }
     test_db::cleanup(&mut conn).await;
 }
 
-/// Attack: a key is revoked while the audit refuses its lines, or while the
-/// database loses its answer. The visits of the key end, and the log says
-/// who revoked it, asked again until it has the line.
+/// Attack: a key is revoked while the audit refuses its line: nothing is done.
+/// Or the database loses its answer: the visits of the key end, and the log
+/// says who revoked it and what it ended.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial]
 async fn attack_a_key_revocation_always_reaches_the_log() {
@@ -290,21 +309,34 @@ async fn attack_a_key_revocation_always_reaches_the_log() {
         let revoked = AuditEventType::ApiKeyRevoked;
         let status = answer.status_code().as_u16();
         match lost {
-            None | Some(Lost::Answer) => {
+            // The audit refused the announcement: the key stays, and the
+            // visit with it.
+            None => {
+                assert_eq!(status, 503, "{}", answer.text());
+                assert_eq!(load(&mut conn, t.visits[0].1).await.status, "active");
+                let is_active: bool = api_keys::table
+                    .filter(api_keys::uuid.eq(key))
+                    .select(api_keys::is_active)
+                    .first(&mut conn)
+                    .await
+                    .unwrap();
+                assert!(is_active);
+            }
+            Some(Lost::Answer) => {
                 assert_eq!(status, 200, "{lost:?}");
                 let cut = load(&mut conn, t.visits[0].1).await;
                 assert_eq!(cut.termination_reason.as_deref(), Some("api_key_inactive"));
                 assert_eq!(cut.decision_by_id, Some(owner.user.id));
-                let wanted = 1 + usize::from(lost.is_none());
+                // Announced, then what it ended.
+                let wanted = 2;
                 let limit = Instant::now() + SOON;
                 while lines(&log, revoked).len() < wanted {
                     assert!(Instant::now() < limit, "{lost:?}: never in the log");
                     tokio::time::sleep(Duration::from_millis(50)).await;
                 }
-                for line in lines(&log, revoked) {
-                    assert_eq!(line["api_key_id"], json!(key));
-                    assert_eq!(line["mcp_sessions_terminated"], 1);
-                }
+                let told = lines(&log, revoked);
+                assert!(told.iter().all(|line| line["api_key_id"] == json!(key)));
+                assert_eq!(told[1]["mcp_sessions_terminated"], 1);
             }
             Some(Lost::AnswerThenAll) => {
                 assert_eq!(status, 503);
@@ -313,11 +345,12 @@ async fn attack_a_key_revocation_always_reaches_the_log() {
                     "api_key_id": key, "action": "revoked",
                     "applied": null, "reason": "outcome_unknown",
                 });
-                assert_eq!(lines_once(&log, revoked, 1).await, [doubt]);
+                assert_eq!(lines_once(&log, revoked, 2).await[1..], [doubt]);
             }
             Some(_) => {
                 assert_eq!(status, 500);
-                assert!(lines(&log, revoked).is_empty());
+                let told = lines_once(&log, revoked, 2).await;
+                assert_eq!(told[1]["applied"], false, "{told:?}");
                 assert_eq!(load(&mut conn, t.visits[0].1).await.status, "active");
             }
         }
@@ -1073,7 +1106,8 @@ async fn attack_a_lost_revocation_of_anothers_key_is_not_theirs() {
     let answer = post(app, &server, &t.users[1], &path, &[]).await;
     relay.assert_lost("the revocation");
     assert_eq!(answer.status_code().as_u16(), 500);
-    assert!(lines(&log, AuditEventType::ApiKeyRevoked).is_empty());
+    let told = lines_once(&log, AuditEventType::ApiKeyRevoked, 2).await;
+    assert_eq!(told[1]["applied"], false, "{told:?}");
     test_db::cleanup(&mut conn).await;
 }
 
@@ -1174,10 +1208,12 @@ async fn limit_a_drift_deletes_an_account_with_the_longest_name() {
 #[test]
 fn a_doubt_is_noted_apart_from_the_cuts_it_leads_to() {
     let deletion = include_str!("../../src/handlers/web/manage_assets.rs");
-    let (_, doubt) = deletion.split_once("Fate::Unknown => {\n                    let line = serde_json::json!({\n                        \"asset\": asset_uuid").unwrap();
+    let (_, doubt) = deletion
+        .split_once("// Dropped, it says nobody knows.\n")
+        .unwrap();
     let (doubt, _) = doubt.split_once("ASSET_CHANGE_UNKNOWN").unwrap();
-    assert!(doubt.contains("audit::correct_apart(&state, line);"));
-    assert!(!doubt.contains("audit::correct("));
+    let noted = doubt.find("drop(announced);").unwrap();
+    assert!(noted < doubt.find("notify_policy_changed(").unwrap());
     let catalogue = include_str!("../../src/handlers/web/mcp_discover.rs");
     let (_, noted) = catalogue.split_once("async fn nobody_knows(").unwrap();
     let (noted, _) = noted.split_once("\n}\n").unwrap();

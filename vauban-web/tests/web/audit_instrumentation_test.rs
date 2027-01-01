@@ -108,8 +108,8 @@ fn users_seam_is_instrumented() {
             "AuditEventType::PasswordChanged",
         ],
     );
-    // Role change + deletion are escalation/destructive -> critical.
-    assert!(src("handlers/web/users.rs").contains("emit_audit_critical"));
+    // Announced before they are done, the role change and the deletion too.
+    assert!(src("handlers/web/users.rs").contains("Announced::all("));
 }
 
 #[test]
@@ -117,9 +117,9 @@ fn policy_seams_are_instrumented() {
     assert_seam(
         "handlers/web/access_rules.rs",
         &[
-            "AuditEventType::AccessRuleCreated",
-            "AuditEventType::AccessRuleUpdated",
-            "AuditEventType::AccessRuleDeleted",
+            "RuleChange::creation(",
+            "RuleChange::edit(",
+            "RuleChange::deletion(",
         ],
     );
     assert_seam(
@@ -127,9 +127,9 @@ fn policy_seams_are_instrumented() {
         &[
             "AuditEventType::GroupCreated",
             "AuditEventType::GroupUpdated",
-            "AuditEventType::GroupDeleted",
-            "AuditEventType::GroupMemberAdded",
-            "AuditEventType::GroupMemberRemoved",
+            "GroupDeletion::announce(",
+            "announce_group_join(",
+            "RuleChange::group_leave(",
         ],
     );
     assert_seam(
@@ -137,9 +137,8 @@ fn policy_seams_are_instrumented() {
         &[
             "AuditEventType::AssetGroupCreated",
             "AuditEventType::AssetGroupUpdated",
-            "AuditEventType::AssetGroupDeleted",
-            "AuditEventType::AssetGroupMemberAdded",
-            "AuditEventType::AssetGroupMemberRemoved",
+            "GroupDeletion::announce(",
+            "RuleChange::server_group(",
         ],
     );
 }
@@ -149,17 +148,14 @@ fn assets_seams_are_instrumented() {
     assert_seam(
         "handlers/web/manage_assets.rs",
         &[
-            "AuditEventType::AssetCreated",
-            "AuditEventType::AssetUpdated",
+            "RuleChange::server_created(",
+            "RuleChange::server_edited(",
             "AuditEventType::AssetDeleted",
         ],
     );
     assert_seam(
         "handlers/api/manage_assets.rs",
-        &[
-            "AuditEventType::AssetCreated",
-            "AuditEventType::AssetUpdated",
-        ],
+        &["RuleChange::server_created(", "RuleChange::server_edited("],
     );
 }
 
@@ -169,8 +165,8 @@ fn sessions_and_approvals_seams_are_instrumented() {
         "handlers/web/sessions.rs",
         &[
             "AuditEventType::ApprovalRequested",
-            "AuditEventType::ApprovalGranted",
-            "AuditEventType::ApprovalDenied",
+            "Event::ApprovalGranted",
+            "Event::ApprovalDenied",
             "AuditEventType::ApprovalCancelled",
         ],
     );

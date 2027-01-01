@@ -34,6 +34,7 @@ pub mod log_line;
 pub mod mcp_args_view;
 pub mod messages;
 pub mod pipe_store;
+pub mod pipe_writer;
 pub mod privdrop;
 pub mod recording_fd;
 pub mod recording_open;

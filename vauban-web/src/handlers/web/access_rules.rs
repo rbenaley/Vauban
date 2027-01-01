@@ -819,16 +819,23 @@ pub async fn create_access_rule_web(
     };
     // Issue #22 — forward the operator UUID so vauban-access
     // stamps `created_by_id` / `updated_by_id` on the new row.
-    match client
+    let change = RuleChange::creation(&data, &auth_user.uuid);
+    if let Err(said) = change.announce(&state).await {
+        return flash_redirect(flash.error(said), &new_url);
+    }
+    let created = client
         .create_access_rule(data, Some(auth_user.uuid.clone()))
-        .await
-    {
+        .await;
+    if let Err(e) = &created {
+        change.failed_rule(&state, e, &auth_user.uuid).await;
+    }
+    match created {
         Ok(info) => {
             crate::services::emit_audit(
                 &state,
                 crate::ipc::AuditEvent::new(
                     shared::messages::AuditEventType::AccessRuleCreated,
-                    format!(r#"{{"rule":"{}","name":"{}"}}"#, info.uuid, sanitized_name),
+                    serde_json::json!({"rule": info.uuid, "name": sanitized_name}).to_string(),
                 )
                 .user(auth_user.uuid.clone()),
             );
@@ -1219,24 +1226,23 @@ pub async fn update_access_rule_web(
     };
     // Issue #22 — forward the operator UUID so vauban-access
     // re-stamps `updated_by_id` on the row.
-    match client
+    let change = RuleChange::edit(&existing, &data, &auth_user.uuid);
+    if let Err(said) = change.announce(&state).await {
+        return flash_redirect(flash.error(said), &edit_url);
+    }
+    let written = client
         .update_access_rule(
             &uuid_str,
             data,
             Some(auth_user.uuid.clone()),
             Some(existing.updated_at.clone()),
         )
-        .await
-    {
+        .await;
+    if let Err(e) = &written {
+        change.failed_rule(&state, e, &auth_user.uuid).await;
+    }
+    match written {
         Ok(_) => {
-            crate::services::emit_audit(
-                &state,
-                crate::ipc::AuditEvent::new(
-                    shared::messages::AuditEventType::AccessRuleUpdated,
-                    format!(r#"{{"rule":"{}","name":"{}"}}"#, uuid_str, sanitized_name),
-                )
-                .user(auth_user.uuid.clone()),
-            );
             crate::services::mcp_recheck::notify_policy_changed(
                 &state,
                 crate::services::session_termination::decided_by(&state, &auth_user.uuid).await,
@@ -1324,18 +1330,10 @@ pub async fn delete_access_rule_web(
 
     let detail_url = format!("/assets/access/{}", uuid_str);
 
-    // The deletion of a rule that grants MCP is in the audit log before it
-    // is made. A rule that cannot be read may be one: nothing is deleted.
-    let mut announced = None;
-    match state.access_client.get_access_rule(&uuid_str).await {
-        Ok(existing) if protocols_include_mcp(&existing.allowed_protocols) => {
-            let change = RuleChange::deletion(&existing, &auth_user.uuid);
-            if let Err(said) = change.announce(&state).await {
-                return htmx_or_flash_redirect(&headers, flash.error(said), &detail_url);
-            }
-            announced = Some(change);
-        }
-        Ok(_) => {}
+    // In the audit log before it is made. A rule that cannot be read is not
+    // announced: nothing is deleted.
+    let existing = match state.access_client.get_access_rule(&uuid_str).await {
+        Ok(existing) => existing,
         Err(AppError::Ipc(ref msg)) if msg.to_lowercase().contains("not found") => {
             return htmx_or_flash_redirect(
                 &headers,
@@ -1351,38 +1349,23 @@ pub async fn delete_access_rule_web(
                 &detail_url,
             );
         }
+    };
+    let change = RuleChange::deletion(&existing, &auth_user.uuid);
+    if let Err(said) = change.announce(&state).await {
+        return htmx_or_flash_redirect(&headers, flash.error(said), &detail_url);
     }
 
     let client = &state.access_client;
     let deleted = client
-        .delete_access_rule(
-            &uuid_str,
-            announced.as_ref().and_then(RuleChange::announced_rule),
-        )
+        .delete_access_rule(&uuid_str, change.announced_rule())
         .await;
-    let maybe_made = match (&announced, &deleted) {
-        (Some(change), Err(e)) => change.failed_rule(&state, e, &auth_user.uuid).await,
-        _ => false,
+    let maybe_made = match &deleted {
+        Err(e) => change.failed_rule(&state, e, &auth_user.uuid).await,
+        Ok(()) => false,
     };
     match deleted {
         Ok(()) => {
-            if let Some(change) = &announced {
-                change.end_covered(&state, &auth_user.uuid).await;
-            } else {
-                crate::services::emit_audit(
-                    &state,
-                    crate::ipc::AuditEvent::new(
-                        shared::messages::AuditEventType::AccessRuleDeleted,
-                        format!(r#"{{"rule":"{}"}}"#, uuid_str),
-                    )
-                    .user(auth_user.uuid.clone()),
-                );
-                crate::services::mcp_recheck::notify_policy_changed(
-                    &state,
-                    crate::services::session_termination::decided_by(&state, &auth_user.uuid).await,
-                )
-                .await;
-            }
+            change.end_covered(&state, &auth_user.uuid).await;
             htmx_or_flash_redirect(
                 &headers,
                 flash.success("Access rule deleted"),

@@ -1168,7 +1168,7 @@ mod tests {
         assert!(!prod.contains("is_err() {\n                break;"));
         assert!(prod.contains("SendRefused::Full"));
         assert!(!prod.contains("let _ = inbound.try_send"));
-        let web = include_str!("../../vauban-web/src/ipc/mcp_pipe_writer.rs");
+        let web = include_str!("../../shared/src/pipe_writer.rs");
         assert!(web.contains("write_or_drop(channel, msg"));
         assert!(!web.contains("writer.send(&msg).is_err()"));
         let tunnel = include_str!("tunnel.rs");

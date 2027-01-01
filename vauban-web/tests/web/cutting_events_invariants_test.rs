@@ -11,7 +11,7 @@
 use std::path::{Path, PathBuf};
 
 /// Shared seams that end or tighten live sessions in DB **and** proxy.
-const SEAMS: [&str; 12] = [
+const SEAMS: [&str; 13] = [
     "terminate_live_session",
     "api::sessions::terminate_session(",
     "terminate_open_sessions_on_asset",
@@ -24,6 +24,7 @@ const SEAMS: [&str; 12] = [
     "after_api_key_invalidated(",
     "cascade_terminate_grant_sessions(",
     "revoke_visits_of_grant(",
+    "change.end_covered(",
 ];
 
 /// The single list of events that take access away: (source file under
@@ -448,7 +449,7 @@ fn mcp_rule_writes_revoke_covered_visits_and_leave_other_rules_on_recheck() {
     ] {
         let body = fn_body(prod(&web), func).unwrap_or_else(|| panic!("{func} missing"));
         assert!(
-            body.contains("notify_policy_changed"),
+            body.contains("notify_policy_changed") || body.contains("change.end_covered("),
             "{func} stays on the recheck"
         );
         assert!(

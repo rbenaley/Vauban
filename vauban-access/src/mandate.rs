@@ -349,7 +349,7 @@ mod tests {
             duration in proptest::option::of(-10i32..100_000),
             approval in proptest::option::of(0i64..200_000),
         ) {
-            let by_duration = duration.filter(|d| *d > 0).map(|d| at(i64::from(d)));
+            let by_duration = duration.map(|d| at(i64::from(d.max(0))));
             let by_approval = approval.map(at);
             let expected = match (by_duration, by_approval) {
                 (Some(a), Some(b)) => Some(a.min(b)),

@@ -164,12 +164,14 @@ impl AuditClient {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0);
-        // Bump past the last value so concurrent emissions stay unique.
-        self.last_ts
-            .try_update(Ordering::SeqCst, Ordering::SeqCst, |prev| {
-                Some(now.max(prev + 1))
-            })
-            .unwrap_or(now)
+        // The atomic gives back the value before: this line's own time is the
+        // one it wrote. Given the one before, two lines could share it, and
+        // one would take the answer of the other.
+        let next = |prev: u64| now.max(prev + 1);
+        let prev = self
+            .last_ts
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |prev| Some(next(prev)));
+        next(prev.unwrap_or_else(|same| same))
     }
 
     fn build_message(&self, ts: u64, event: &AuditEvent) -> Message {
@@ -303,6 +305,39 @@ mod tests {
         std::mem::forget(web_side);
         let client = AuditClient::new(r, w).unwrap();
         (client, audit_side)
+    }
+
+    /// Attack: many lines in the same millisecond. Two never share a time, by
+    /// which their answers are told apart, and the first one is today's.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn battle_no_two_lines_share_a_time() {
+        let (web, _mock) = IpcChannel::pair().unwrap();
+        let client = AuditClient::new(web.read_fd(), web.write_fd()).unwrap();
+        std::mem::forget(web);
+        let before = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        let given: Vec<u64> = std::thread::scope(|s| {
+            let threads: Vec<_> = (0..8)
+                .map(|_| {
+                    s.spawn(|| {
+                        (0..500)
+                            .map(|_| client.next_timestamp())
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            threads
+                .into_iter()
+                .flat_map(|t| t.join().unwrap())
+                .collect()
+        });
+        assert!(given.iter().all(|at| *at >= before), "the time before");
+        let mut unique = given.clone();
+        unique.sort_unstable();
+        unique.dedup();
+        assert_eq!(unique.len(), given.len());
     }
 
     #[tokio::test]

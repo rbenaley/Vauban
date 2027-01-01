@@ -303,7 +303,8 @@ pub async fn try_revoke(
         }
     };
     if revoked {
-        crate::services::emit_audit(
+        // Taken away whatever the audit says: sent again until it is written.
+        crate::services::audit::correct_apart(
             state,
             AuditEvent::new(
                 AuditEventType::SftpMandateRevoked,

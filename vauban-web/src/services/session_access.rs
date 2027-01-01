@@ -280,7 +280,7 @@ fn emit_access_denied(
         state,
         crate::ipc::AuditEvent::new(
             shared::messages::AuditEventType::AccessDenied,
-            format!(r#"{{"seam":"session_access","intent":"{intent:?}","reason":"{reason}"}}"#),
+            serde_json::json!({"seam": "session_access", "intent": format!("{intent:?}"), "reason": reason.to_string()}).to_string(),
         )
         .user(user.uuid.to_string())
         .session(session_uuid.to_string()),

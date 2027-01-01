@@ -9,7 +9,9 @@
 /// Postgres triggers.
 use super::rule_form::named_texts;
 use super::*;
+use crate::services::announced::Announced;
 use crate::services::text_limits::NAME_MAX;
+use shared::messages::AuditEventType;
 
 use crate::templates::secrets::{
     GroupSecretItem, SecretGroupCreateTemplate, SecretGroupDetailData, SecretGroupDetailTemplate,
@@ -249,7 +251,18 @@ pub async fn create_secret_group_web(
     };
     let sanitized_slug = sanitize(form.slug.trim());
 
-    match state
+    let announced = match Announced::one(
+        &state,
+        AuditEventType::SecretGroupCreated,
+        serde_json::json!({"group": null, "name": sanitized_name, "requested": true}),
+        &auth_user.uuid,
+    )
+    .await
+    {
+        Ok(said) => said,
+        Err(said) => return flash_redirect(flash.error(said), "/vault/secrets/groups/new"),
+    };
+    let created = state
         .access_client
         .create_secret_group(
             &sanitized_name,
@@ -257,14 +270,15 @@ pub async fn create_secret_group_web(
             sanitized_desc,
             Some(auth_user.uuid.clone()),
         )
-        .await
-    {
+        .await;
+    announced.settle(&created);
+    match created {
         Ok(info) => {
             crate::services::emit_audit(
                 &state,
                 crate::ipc::AuditEvent::new(
-                    shared::messages::AuditEventType::SecretGroupCreated,
-                    format!(r#"{{"group":"{}","name":"{}"}}"#, info.uuid, sanitized_name),
+                    AuditEventType::SecretGroupCreated,
+                    serde_json::json!({"group": info.uuid, "name": sanitized_name}).to_string(),
                 )
                 .user(auth_user.uuid.clone()),
             );
@@ -569,7 +583,18 @@ pub async fn update_secret_group_web(
     };
     let sanitized_slug = sanitize(form.slug.trim());
 
-    match state
+    let announced = match Announced::one(
+        &state,
+        AuditEventType::SecretGroupUpdated,
+        serde_json::json!({"group": canonical(&uuid_str), "name": sanitized_name}),
+        &auth_user.uuid,
+    )
+    .await
+    {
+        Ok(said) => said,
+        Err(said) => return flash_redirect(flash.error(said), &edit_url),
+    };
+    let written = state
         .access_client
         .update_secret_group(
             &uuid_str,
@@ -578,22 +603,13 @@ pub async fn update_secret_group_web(
             sanitized_desc,
             Some(auth_user.uuid.clone()),
         )
-        .await
-    {
-        Ok(_) => {
-            crate::services::emit_audit(
-                &state,
-                crate::ipc::AuditEvent::new(
-                    shared::messages::AuditEventType::SecretGroupUpdated,
-                    format!(r#"{{"group":"{}","name":"{}"}}"#, uuid_str, sanitized_name),
-                )
-                .user(auth_user.uuid.clone()),
-            );
-            flash_redirect(
-                flash.success(format!("Secret group '{}' updated", sanitized_name)),
-                &format!("/vault/secrets/groups/{}", uuid_str),
-            )
-        }
+        .await;
+    announced.settle(&written);
+    match written {
+        Ok(_) => flash_redirect(
+            flash.success(format!("Secret group '{}' updated", sanitized_name)),
+            &format!("/vault/secrets/groups/{}", uuid_str),
+        ),
         Err(AppError::Ipc(ref msg)) if msg.to_lowercase().contains("not found") => flash_redirect(
             flash.error("Secret group not found"),
             "/vault/secrets/groups",
@@ -671,22 +687,31 @@ pub async fn delete_secret_group_web(
         );
     }
 
-    match state.access_client.delete_secret_group(&uuid_str).await {
-        Ok(()) => {
-            crate::services::emit_audit(
-                &state,
-                crate::ipc::AuditEvent::new(
-                    shared::messages::AuditEventType::SecretGroupDeleted,
-                    format!(r#"{{"group":"{}"}}"#, uuid_str),
-                )
-                .user(auth_user.uuid.clone()),
-            );
-            htmx_or_flash_redirect(
+    let announced = match Announced::one(
+        &state,
+        AuditEventType::SecretGroupDeleted,
+        serde_json::json!({"group": canonical(&uuid_str)}),
+        &auth_user.uuid,
+    )
+    .await
+    {
+        Ok(said) => said,
+        Err(said) => {
+            return htmx_or_flash_redirect(
                 &headers,
-                flash.success("Secret group deleted"),
-                "/vault/secrets/groups",
-            )
+                flash.error(said),
+                &format!("/vault/secrets/groups/{}", uuid_str),
+            );
         }
+    };
+    let deleted = state.access_client.delete_secret_group(&uuid_str).await;
+    announced.settle(&deleted);
+    match deleted {
+        Ok(()) => htmx_or_flash_redirect(
+            &headers,
+            flash.success("Secret group deleted"),
+            "/vault/secrets/groups",
+        ),
         Err(AppError::Ipc(ref msg)) if msg.to_lowercase().contains("not found") => {
             htmx_or_flash_redirect(
                 &headers,
@@ -789,26 +814,39 @@ pub async fn secret_group_add_secret(
         }
     };
 
-    match diesel::insert_into(secret_secret_groups::table)
+    drop(conn);
+    let announced = match Announced::one(
+        &state,
+        AuditEventType::SecretGroupMemberAdded,
+        serde_json::json!({"group": group_uuid, "secret": secret_uuid}),
+        &auth_user.uuid,
+    )
+    .await
+    {
+        Ok(said) => said,
+        Err(said) => return flash_redirect(flash.error(said), &detail_url),
+    };
+    let mut conn = match state.db_pool.get().await {
+        Ok(c) => c,
+        Err(_) => {
+            announced.not_done();
+            return flash_redirect(
+                flash.error("Database connection error. Please try again."),
+                &detail_url,
+            );
+        }
+    };
+    let added = diesel::insert_into(secret_secret_groups::table)
         .values((
             secret_secret_groups::secret_id.eq(secret_id),
             secret_secret_groups::secret_group_id.eq(group_id),
         ))
         .on_conflict_do_nothing()
         .execute(&mut conn)
-        .await
-    {
-        Ok(_) => {
-            crate::services::emit_audit(
-                &state,
-                crate::ipc::AuditEvent::new(
-                    shared::messages::AuditEventType::SecretGroupMemberAdded,
-                    format!(r#"{{"group":"{}","secret":"{}"}}"#, group_uuid, secret_uuid),
-                )
-                .user(auth_user.uuid.clone()),
-            );
-            flash_redirect(flash.success("Secret added to group"), &detail_url)
-        }
+        .await;
+    announced.settle_rows(&added);
+    match added {
+        Ok(_) => flash_redirect(flash.success("Secret added to group"), &detail_url),
         Err(e) => {
             tracing::error!("Failed to add secret to group: {}", e);
             flash_redirect(flash.error("Failed to add secret to group"), &detail_url)
@@ -859,9 +897,21 @@ pub async fn secret_group_remove_secret(
         );
     }
 
+    let announced = match Announced::one(
+        &state,
+        AuditEventType::SecretGroupMemberRemoved,
+        serde_json::json!({"group": group_uuid, "secret": secret_uuid}),
+        &auth_user.uuid,
+    )
+    .await
+    {
+        Ok(said) => said,
+        Err(said) => return flash_redirect(flash.error(said), &detail_url),
+    };
     let mut conn = match state.db_pool.get().await {
         Ok(c) => c,
         Err(_) => {
+            announced.not_done();
             return flash_redirect(
                 flash.error("Database connection error. Please try again."),
                 &detail_url,
@@ -878,7 +928,7 @@ pub async fn secret_group_remove_secret(
         .select(vault_secrets::id)
         .single_value();
 
-    match diesel::delete(
+    let removed = diesel::delete(
         secret_secret_groups::table
             .filter(
                 secret_secret_groups::secret_group_id
@@ -888,20 +938,11 @@ pub async fn secret_group_remove_secret(
             .filter(secret_secret_groups::secret_id.nullable().eq(secret_id_sub)),
     )
     .execute(&mut conn)
-    .await
-    {
+    .await;
+    announced.settle_rows(&removed);
+    match removed {
         Ok(0) => flash_redirect(flash.error("Membership not found"), &detail_url),
-        Ok(_) => {
-            crate::services::emit_audit(
-                &state,
-                crate::ipc::AuditEvent::new(
-                    shared::messages::AuditEventType::SecretGroupMemberRemoved,
-                    format!(r#"{{"group":"{}","secret":"{}"}}"#, group_uuid, secret_uuid),
-                )
-                .user(auth_user.uuid.clone()),
-            );
-            flash_redirect(flash.success("Secret removed from group"), &detail_url)
-        }
+        Ok(_) => flash_redirect(flash.success("Secret removed from group"), &detail_url),
         Err(e) => {
             tracing::error!("Failed to remove secret from group: {}", e);
             flash_redirect(

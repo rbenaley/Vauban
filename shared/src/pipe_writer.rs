@@ -1,4 +1,4 @@
-//! The writer of one pipe to vauban-proxy-mcp.
+//! The writer of one pipe to another service.
 //!
 //! The supervisor keeps both ends of every pipe open: a pipe whose reader is
 //! stopped never says so, it fills, and the next write waits for ever. That
@@ -8,8 +8,8 @@
 //! One thread writes, so a message is never cut by another one. A batch is
 //! written in one piece: nothing lands between its messages.
 
-use shared::ipc::{IpcChannel, IpcError};
-use shared::messages::Message;
+use crate::ipc::{IpcChannel, IpcError};
+use crate::messages::Message;
 use std::collections::VecDeque;
 use std::os::fd::BorrowedFd;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
@@ -25,9 +25,9 @@ const MESSAGE_COST: usize = 512;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum PipeRefused {
     /// As much waits as may, or the reader has stopped reading.
-    #[error("vauban-proxy-mcp does not read its pipe")]
+    #[error("the other service does not read its pipe")]
     Busy,
-    #[error("the pipe to vauban-proxy-mcp is closed")]
+    #[error("the pipe to the other service is closed")]
     Closed,
 }
 
@@ -175,6 +175,19 @@ impl PipeWriter {
             .is_some_and(|since| since.elapsed() >= self.inner.stalled_after)
     }
 
+    /// Wait until everything queued is written, `most` at the longest: for a
+    /// service that is about to end. `false`: something was still waiting.
+    pub fn flush(&self, most: Duration) -> bool {
+        let end = Instant::now() + most;
+        while self.held() > 0 {
+            if Instant::now() >= end {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        true
+    }
+
     /// Bytes waiting or being written.
     pub fn held(&self) -> usize {
         self.inner.lock().held
@@ -194,7 +207,7 @@ fn write_all(inner: &Inner, channel: &IpcChannel, hooks: &Hooks) {
         for msg in batch.messages.iter().filter(|_| wanted) {
             inner.lock().writing_since = Some(Instant::now());
             if let Err(e) = write_or_drop(channel, msg, |dropped| (hooks.oversize)(dropped)) {
-                tracing::warn!(error = %e, "MCP pipe write failed; writer stopped");
+                tracing::warn!(error = %e, "pipe write failed; writer stopped");
                 inner.end();
                 return;
             }
@@ -207,7 +220,7 @@ fn write_all(inner: &Inner, channel: &IpcChannel, hooks: &Hooks) {
 
 /// Send `msg`. A message over `MAX_MESSAGE_SIZE` is reported and the
 /// writer keeps going. Any other error means the pipe is gone.
-pub(crate) fn write_or_drop(
+pub fn write_or_drop(
     channel: &IpcChannel,
     msg: &Message,
     on_oversize: impl FnOnce(&Message),
@@ -215,7 +228,7 @@ pub(crate) fn write_or_drop(
     match channel.send(msg) {
         Ok(()) => Ok(()),
         Err(IpcError::MessageTooLarge { size }) => {
-            tracing::warn!(size, "MCP message too large; dropped");
+            tracing::warn!(size, "message too large; dropped");
             on_oversize(msg);
             Ok(())
         }
@@ -476,7 +489,7 @@ mod tests {
             }),
         };
         let (writer, peer) = writer(8 << 20, LIMIT, hooks);
-        let big = data(1, shared::ipc::MAX_MESSAGE_SIZE + 1);
+        let big = data(1, crate::ipc::MAX_MESSAGE_SIZE + 1);
         writer.push(Rank::Ordinary, vec![big, close(4)]).unwrap();
         assert!(matches!(
             next(&peer),

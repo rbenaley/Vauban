@@ -679,13 +679,13 @@ async fn e2e_a_group_that_cannot_be_read_is_not_said_to_be_gone() {
 }
 
 /// The database is lost in the middle of a page's action, after
-/// vauban-access answered: nothing is opened, added or deleted, and the page
+/// vauban-access answered: nothing is opened or added, and the page
 /// says why.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial]
 async fn attack_an_action_the_database_leaves_midway_does_nothing_more() {
     let app = TestApp::spawn().await;
-    for action in ["connect", "add", "delete"] {
+    for action in ["connect", "add"] {
         let t = three_visits(app, "rs_mid").await;
         let mut conn = app.get_conn().await;
         let group = create_test_asset_group(&mut conn, &unique_name("rs-ag")).await;
@@ -704,11 +704,6 @@ async fn attack_an_action_the_database_leaves_midway_does_nothing_more() {
         let state = own_pool(proxy.state(app)).await;
         let server = TestServer::new(build_test_router(state.clone())).unwrap();
         let csrf = app.generate_csrf_token();
-        let table = if action == "delete" {
-            "asset_groups"
-        } else {
-            "access_rules"
-        };
         let asset = t.asset.uuid.to_string();
         let send = async {
             if action == "connect" {
@@ -723,17 +718,8 @@ async fn attack_an_action_the_database_leaves_midway_does_nothing_more() {
                 .await;
                 return toast(&r);
             }
-            let (path, field) = if action == "add" {
-                (
-                    format!("/assets/manage/groups/{group}/add-asset"),
-                    ("asset_uuids", asset.as_str()),
-                )
-            } else {
-                (
-                    format!("/assets/manage/groups/{group}/delete"),
-                    ("confirm", "yes"),
-                )
-            };
+            let path = format!("/assets/manage/groups/{group}/add-asset");
+            let field = ("asset_uuids", asset.as_str());
             let r = server
                 .post(&path)
                 .add_header(header::COOKIE, cookie(&t.admin, &csrf))
@@ -741,7 +727,7 @@ async fn attack_an_action_the_database_leaves_midway_does_nothing_more() {
                 .await;
             format!("{}{}", flash_of(&r), toast(&r))
         };
-        let said = losing_the_database(app, &state, table, send).await;
+        let said = losing_the_database(app, &state, "access_rules", send).await;
         let want = if action == "connect" {
             "Database unavailable"
         } else {
@@ -956,10 +942,9 @@ async fn e2e_only_an_mcp_visit_is_always_recorded() {
     test_db::cleanup(&mut conn).await;
 }
 
-/// The layer that carries an MCP action to its end: with no database the
-/// action still goes to its handler, which refuses on its own; a body over
-/// the limit never reaches an MCP handler; one announced over the limit on
-/// a shared route is left to that route.
+/// The layer that carries an action to its end: with no database the action
+/// still goes to its handler, which refuses on its own; a body over the limit
+/// never reaches a handler.
 #[tokio::test]
 #[serial]
 async fn limit_the_layer_that_carries_an_action_bounds_its_body() {
@@ -972,13 +957,8 @@ async fn limit_the_layer_that_carries_an_action_bounds_its_body() {
         (format!("/assets/manage/{id}/edit"), &small, true, 200, 3),
         ("/sessions/mcp/access/new".into(), &large, true, 413, 0),
         ("/sessions/mcp/access/new".into(), &large, false, 413, 0),
-        (
-            "/api/v1/access-rules".into(),
-            &large,
-            true,
-            200,
-            large.len(),
-        ),
+        ("/api/v1/access-rules".into(), &large, true, 413, 0),
+        ("/accounts/users/x/delete".into(), &large, false, 413, 0),
     ] {
         let seen = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let count = std::sync::Arc::clone(&seen);

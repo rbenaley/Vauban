@@ -1503,6 +1503,29 @@ pub async fn iacs_admin_ews_detail(
 // Admin-zone POST handlers (decisions + lifecycle)
 // ===================================================================
 
+/// Announce a decision about a workstation or its request. `Err`: nothing is
+/// decided.
+async fn announce_decision(
+    state: &AppState,
+    details: serde_json::Value,
+    actor: &str,
+) -> Result<crate::services::announced::Announced, &'static str> {
+    let kind = shared::messages::AuditEventType::WorkstationDecided;
+    crate::services::announced::Announced::one(state, kind, details, actor).await
+}
+
+/// What became of the decision announced.
+fn settle<T>(
+    announced: crate::services::announced::Announced,
+    answer: &Result<T, iacs_service::IacsError>,
+) {
+    match answer {
+        Ok(_) => announced.done(),
+        Err(iacs_service::IacsError::Internal(e)) => announced.failed(e),
+        Err(_) => announced.not_done(),
+    }
+}
+
 /// `POST /iacs/admin/request/{uuid}/approve`.
 #[allow(clippy::too_many_arguments)]
 pub async fn iacs_admin_approve(
@@ -1530,7 +1553,12 @@ pub async fn iacs_admin_approve(
 
     let actor_ip = resolve_actor_ip(&state, &headers, &client_addr);
 
-    match iacs_service::record_decision(
+    let details = serde_json::json!({"request": request_uuid, "decision": "approve"});
+    let announced = match announce_decision(&state, details, &auth_user.uuid).await {
+        Ok(said) => said,
+        Err(said) => return flash_redirect(flash.error(said), "/iacs/admin"),
+    };
+    let answer = iacs_service::record_decision(
         &state.access_client,
         &auth_user.uuid,
         &request_uuid.to_string(),
@@ -1538,8 +1566,9 @@ pub async fn iacs_admin_approve(
         None,
         actor_ip,
     )
-    .await
-    {
+    .await;
+    settle(announced, &answer);
+    match answer {
         Ok((_audit_id, ews_uuid)) => {
             tracing::info!(
                 request_uuid = %request_uuid,
@@ -1614,7 +1643,13 @@ pub async fn iacs_admin_reject(
 
     let actor_ip = resolve_actor_ip(&state, &headers, &client_addr);
 
-    match iacs_service::record_decision(
+    let details =
+        serde_json::json!({"request": request_uuid, "decision": "reject", "reason": reason});
+    let announced = match announce_decision(&state, details, &auth_user.uuid).await {
+        Ok(said) => said,
+        Err(said) => return flash_redirect(flash.error(said), "/iacs/admin"),
+    };
+    let answer = iacs_service::record_decision(
         &state.access_client,
         &auth_user.uuid,
         &request_uuid.to_string(),
@@ -1622,8 +1657,9 @@ pub async fn iacs_admin_reject(
         Some(reason.clone()),
         actor_ip,
     )
-    .await
-    {
+    .await;
+    settle(announced, &answer);
+    match answer {
         Ok(_) => {
             tracing::info!(
                 request_uuid = %request_uuid,
@@ -1682,14 +1718,20 @@ pub async fn iacs_admin_disable(
 
     let actor_ip = resolve_actor_ip(&state, &headers, &client_addr);
 
-    match iacs_service::disable(
+    let details = serde_json::json!({"workstation": ews_uuid, "decision": "disable"});
+    let announced = match announce_decision(&state, details, &auth_user.uuid).await {
+        Ok(said) => said,
+        Err(said) => return flash_redirect(flash.error(said), "/iacs/admin"),
+    };
+    let answer = iacs_service::disable(
         &state.access_client,
         &auth_user.uuid,
         &ews_uuid.to_string(),
         actor_ip,
     )
-    .await
-    {
+    .await;
+    settle(announced, &answer);
+    match answer {
         Ok(_) => {
             tracing::info!(
                 ews_uuid = %ews_uuid,
@@ -1729,14 +1771,20 @@ pub async fn iacs_admin_enable(
 
     let actor_ip = resolve_actor_ip(&state, &headers, &client_addr);
 
-    match iacs_service::enable(
+    let details = serde_json::json!({"workstation": ews_uuid, "decision": "enable"});
+    let announced = match announce_decision(&state, details, &auth_user.uuid).await {
+        Ok(said) => said,
+        Err(said) => return flash_redirect(flash.error(said), "/iacs/admin"),
+    };
+    let answer = iacs_service::enable(
         &state.access_client,
         &auth_user.uuid,
         &ews_uuid.to_string(),
         actor_ip,
     )
-    .await
-    {
+    .await;
+    settle(announced, &answer);
+    match answer {
         Ok(_) => {
             tracing::info!(
                 ews_uuid = %ews_uuid,
@@ -1776,7 +1824,12 @@ pub async fn iacs_admin_offboard(
 
     let actor_ip = resolve_actor_ip(&state, &headers, &client_addr);
 
-    match iacs_service::offboard(
+    let details = serde_json::json!({"workstation": ews_uuid, "decision": "offboard"});
+    let announced = match announce_decision(&state, details, &auth_user.uuid).await {
+        Ok(said) => said,
+        Err(said) => return htmx_or_flash_redirect(&headers, flash.error(said), "/iacs/admin"),
+    };
+    let answer = iacs_service::offboard(
         &state.access_client,
         &auth_user.uuid,
         &ews_uuid.to_string(),
@@ -1784,8 +1837,9 @@ pub async fn iacs_admin_offboard(
         None,
         actor_ip,
     )
-    .await
-    {
+    .await;
+    settle(announced, &answer);
+    match answer {
         Ok(_) => {
             tracing::info!(
                 ews_uuid = %ews_uuid,

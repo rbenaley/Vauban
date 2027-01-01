@@ -132,17 +132,14 @@ fn audit_rule(
     );
 }
 
-/// Announce the change of an MCP rule; `None`: a rule of other protocols.
-async fn announce(state: &AppState, change: Option<&RuleChange>) -> AppResult<()> {
-    let Some(change) = change else {
-        return Ok(());
-    };
+/// Announce the change of a rule.
+async fn announce(state: &AppState, change: &RuleChange) -> AppResult<()> {
     change
         .announce(state)
         .await
         .map_err(|sentence| AppError::Unavailable {
             sentence,
-            cause: "audit did not confirm an MCP access rule".into(),
+            cause: "audit did not confirm an access rule".into(),
         })
 }
 
@@ -160,10 +157,10 @@ fn check_description(data: &AccessRuleData, held: Option<&str>) -> AppResult<()>
 async fn corrected<T>(
     state: &AppState,
     user: &AuthUser,
-    change: Option<&RuleChange>,
+    change: &RuleChange,
     written: AppResult<T>,
 ) -> AppResult<T> {
-    if let (Err(e), Some(change)) = (&written, change) {
+    if let Err(e) = &written {
         change.failed_rule(state, e, &user.uuid).await;
     }
     written
@@ -262,13 +259,13 @@ pub async fn create_access_rule(
 
     check_description(&data, None)?;
     check_validity(&data, None)?;
-    let change = mcp.then(|| RuleChange::creation(&data, &user.uuid));
-    announce(&state, change.as_ref()).await?;
+    let change = RuleChange::creation(&data, &user.uuid).over_the_api(None);
+    announce(&state, &change).await?;
     let created = state
         .access_client
         .create_access_rule(data.clone(), Some(user.uuid.clone()))
         .await;
-    let info = corrected(&state, &user, change.as_ref(), created)
+    let info = corrected(&state, &user, &change, created)
         .await
         .map_err(|e| {
             if let AppError::Ipc(ref msg) = e
@@ -281,13 +278,13 @@ pub async fn create_access_rule(
             }
             e
         })?;
+    audit_rule(
+        &state,
+        &user,
+        shared::messages::AuditEventType::AccessRuleCreated,
+        crate::services::mcp_attribute_diff::mcp_rule_whole_details(&info.uuid, &data),
+    );
     if mcp {
-        audit_rule(
-            &state,
-            &user,
-            shared::messages::AuditEventType::AccessRuleCreated,
-            crate::services::mcp_attribute_diff::mcp_rule_whole_details(&info.uuid, &data),
-        );
         crate::services::rule_revoke::revoke_sessions_for_rule_change(
             &state,
             &info.name,
@@ -366,11 +363,10 @@ pub async fn update_access_rule(
         mcp_drift_iam: info.mcp_drift_iam,
     };
 
-    let is_mcp = was_mcp || data.allowed_protocols.iter().any(|p| p == "mcp");
     check_description(&data, held.description.as_deref())?;
     check_validity(&data, Some(&held))?;
-    let change = is_mcp.then(|| RuleChange::edit(&held, &data, &user.uuid));
-    announce(&state, change.as_ref()).await?;
+    let change = RuleChange::edit(&held, &data, &user.uuid).over_the_api(None);
+    announce(&state, &change).await?;
     let actor = Some(user.uuid.clone());
     let access = &state.access_client;
     let written = access
@@ -381,7 +377,7 @@ pub async fn update_access_rule(
             Some(held.updated_at.clone()),
         )
         .await;
-    let updated = corrected(&state, &user, change.as_ref(), written)
+    let updated = corrected(&state, &user, &change, written)
         .await
         .map_err(|e| map_not_found(e, "Access rule"))?;
     if was_mcp || updated.allowed_protocols.iter().any(|p| p == "mcp") {
@@ -428,16 +424,13 @@ pub async fn delete_access_rule(
         .map_err(|e| map_not_found(e, "Access rule"))?;
     let mcp = previous.allowed_protocols.iter().any(|p| p == "mcp");
 
-    let change = mcp.then(|| RuleChange::deletion(&previous, &user.uuid));
-    announce(&state, change.as_ref()).await?;
+    let change = RuleChange::deletion(&previous, &user.uuid).over_the_api(None);
+    announce(&state, &change).await?;
     let deleted = state
         .access_client
-        .delete_access_rule(
-            &rule_uuid_str,
-            change.as_ref().and_then(RuleChange::announced_rule),
-        )
+        .delete_access_rule(&rule_uuid_str, change.announced_rule())
         .await;
-    corrected(&state, &user, change.as_ref(), deleted)
+    corrected(&state, &user, &change, deleted)
         .await
         .map_err(|e| map_not_found(e, "Access rule"))?;
     if mcp {

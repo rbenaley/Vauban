@@ -3471,11 +3471,27 @@ pub enum AuditEventType {
     /// (`change: "taken_over"`). Details carry the contestation, the
     /// reviewer before and after.
     McpContestationClaimChanged,
+    // ---- appended for what left no trace ----
+    /// Login sessions of an account were ended by somebody else than their
+    /// user, or with the privileges they were opened with. Details carry the
+    /// account, the reason and how many.
+    AuthSessionRevoked,
+    /// An account was locked after too many failures.
+    AccountLocked,
+    /// An administrator unlocked an account.
+    AccountUnlocked,
+    /// API keys were erased for good, long after they ended.
+    ApiKeyPurged,
+    /// A recording was erased: its session and why.
+    RecordingDeleted,
+    /// An administrator decided about an engineering workstation: its
+    /// request approved or rejected, or itself disabled, enabled, retired.
+    WorkstationDecided,
 }
 
 impl AuditEventType {
     /// Number of variants. Pinned by `audit_event_type_count_is_pinned`.
-    pub const COUNT: usize = 94;
+    pub const COUNT: usize = 100;
 
     /// Every variant, for table-driven tests and drift checks.
     pub const ALL: [AuditEventType; Self::COUNT] = [
@@ -3573,6 +3589,12 @@ impl AuditEventType {
         AuditEventType::AssetAnchorPinned,
         AuditEventType::AssetConnectionTested,
         AuditEventType::McpContestationClaimChanged,
+        AuditEventType::AuthSessionRevoked,
+        AuditEventType::AccountLocked,
+        AuditEventType::AccountUnlocked,
+        AuditEventType::ApiKeyPurged,
+        AuditEventType::RecordingDeleted,
+        AuditEventType::WorkstationDecided,
     ];
 
     /// Coarse category, for log pivoting and the drift test. EXHAUSTIVE match
@@ -3585,7 +3607,8 @@ impl AuditEventType {
             | AuditEventType::Logout
             | AuditEventType::LdapAggregationReplaced
             | AuditEventType::LdapAggregationEmptied
-            | AuditEventType::LdapAggregationPurgedFailsafe => "auth",
+            | AuditEventType::LdapAggregationPurgedFailsafe
+            | AuditEventType::AuthSessionRevoked => "auth",
             AuditEventType::MfaEnrolled
             | AuditEventType::MfaReset
             | AuditEventType::MfaChallengePassed
@@ -3604,14 +3627,18 @@ impl AuditEventType {
             | AuditEventType::SessionObservationStarted
             | AuditEventType::SessionObservationStopped
             | AuditEventType::SessionObservationDenied
-            | AuditEventType::SessionObservationRevoked => "session",
+            | AuditEventType::SessionObservationRevoked
+            | AuditEventType::RecordingDeleted => "session",
             AuditEventType::UserCreated
             | AuditEventType::UserUpdated
             | AuditEventType::UserDeleted
             | AuditEventType::UserActivated
             | AuditEventType::UserDeactivated
             | AuditEventType::RoleChanged
-            | AuditEventType::PasswordChanged => "user",
+            | AuditEventType::PasswordChanged
+            | AuditEventType::AccountLocked
+            | AuditEventType::AccountUnlocked
+            | AuditEventType::ApiKeyPurged => "user",
             AuditEventType::AccessRuleCreated
             | AuditEventType::AccessRuleUpdated
             | AuditEventType::AccessRuleDeleted
@@ -3625,7 +3652,8 @@ impl AuditEventType {
             | AuditEventType::AssetGroupDeleted
             | AuditEventType::AssetGroupMemberAdded
             | AuditEventType::AssetGroupMemberRemoved
-            | AuditEventType::PolicyChange => "policy",
+            | AuditEventType::PolicyChange
+            | AuditEventType::WorkstationDecided => "policy",
             AuditEventType::AssetCreated
             | AuditEventType::AssetUpdated
             | AuditEventType::AssetDeleted
@@ -6072,7 +6100,7 @@ mod tests {
         // and ALL together when appending a variant (never reorder existing
         // ones -- bincode encodes the index).
         assert_eq!(AuditEventType::ALL.len(), AuditEventType::COUNT);
-        assert_eq!(AuditEventType::COUNT, 94);
+        assert_eq!(AuditEventType::COUNT, 100);
     }
 
     #[test]
@@ -7858,10 +7886,9 @@ mod tests {
             serialize(&AuditEventType::McpContestationClaimChanged),
             vec![93]
         );
-        assert_eq!(
-            AuditEventType::ALL.last(),
-            Some(&AuditEventType::McpContestationClaimChanged)
-        );
+        // What left no trace before came last.
+        assert_eq!(serialize(&AuditEventType::AuthSessionRevoked), vec![94]);
+        assert_eq!(serialize(&AuditEventType::WorkstationDecided), vec![99]);
         assert_eq!(AuditEventType::DbMandateIssued.category(), "session");
         assert_eq!(AuditEventType::DbMandateRevoked.category(), "session");
     }

@@ -657,7 +657,7 @@ fn both_host_key_approvals_reversion_the_dependents() {
             .skip(1)
             .collect();
         assert_eq!(pins.len(), 1, "{name}: one place stores a fetched key");
-        let after = &pins[0][..pins[0].len().min(1200)];
+        let after = &pins[0][..pins[0].len().min(2200)];
         assert!(
             after.contains(through),
             "{name}: the pin goes through pin_host_key"

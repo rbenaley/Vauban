@@ -252,9 +252,10 @@ async fn attack_no_group_with_an_mcp_rule_is_joined_without_an_audit_line() {
     test_db::cleanup(&mut conn).await;
 }
 
-/// A person joins a group an MCP rule names, by a page or by a login, and
-/// vauban-access answers badly. The answer to the join is lost: it was made,
-/// and the log never says it was not. The rules cannot be read: nobody joins.
+/// A person joins a group, by a page or by a login, and vauban-access answers
+/// badly. The answer to the join is lost: it was made, and the log never says
+/// it was not. That the rules cannot be read changes nothing: every join is
+/// announced, whatever they grant.
 #[tokio::test]
 #[serial]
 async fn e2e_a_group_joined_while_access_answers_badly_is_told_as_it_is() {
@@ -286,10 +287,10 @@ async fn e2e_a_group_joined_while_access_answers_badly_is_told_as_it_is() {
             } else {
                 assert!(login(app, &state, &fx.subject.user.username).await);
             }
-            assert_eq!(member_of(&mut conn, id, fx.ug_id).await, !unreadable);
+            assert!(member_of(&mut conn, id, fx.ug_id).await);
             let said = lines_of(&log, AuditEventType::GroupMemberAdded);
             assert!(said.iter().all(|d| d.get("applied").is_none()), "{said:?}");
-            assert_eq!(said.is_empty(), unreadable, "{said:?}");
+            assert!(!said.is_empty());
         }
     }
     reset_stub_search();
@@ -563,12 +564,12 @@ async fn attack_no_mcp_server_moves_without_an_audit_line() {
     test_db::cleanup(&mut conn).await;
 }
 
-/// Two servers join a group and the database refuses the second. The first
-/// is covered by the rule of the group now: a visit it leaves without a
-/// tool ends with the request, not at the next pass.
+/// Two servers join a group and the database refuses the second: none joins,
+/// and both lines are corrected. Nothing is left half done, under rules
+/// nobody chose.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial]
-async fn attack_a_half_made_join_leaves_no_visit_under_the_old_rules() {
+async fn attack_a_join_refused_halfway_joins_nothing() {
     use vauban_web::schema::{asset_asset_groups, assets};
     let app = TestApp::spawn().await;
     let (from, to) = (fixture(app, "dh_from").await, fixture(app, "dh_to").await);
@@ -640,12 +641,19 @@ async fn attack_a_half_made_join_leaves_no_visit_under_the_old_rules() {
             .await
             .unwrap()
     };
-    assert_eq!(status(visits[0].1).await, "terminated");
-    assert_eq!(status(visits[1].1).await, "active");
+    for (_, visit) in &visits {
+        assert_eq!(status(*visit).await, "active");
+    }
+    let joined: i64 = asset_asset_groups::table
+        .filter(asset_asset_groups::asset_group_id.eq(to.ag_id))
+        .count()
+        .get_result(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(joined, 0);
     let mut said = lines_of(&log, AuditEventType::AssetGroupMemberAdded);
     said.retain(|d| d["applied"] == false);
-    assert_eq!(said.len(), 1, "{said:?}");
-    assert_eq!(said[0]["asset"], ids[1]);
+    assert_eq!(said.len(), 2, "{said:?}");
     test_db::cleanup(&mut conn).await;
 }
 

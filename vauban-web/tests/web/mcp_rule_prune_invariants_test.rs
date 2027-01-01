@@ -267,9 +267,10 @@ fn deleting_a_group_touches_no_rule_nor_membership_before_the_group() {
     let body = fn_body(prod(&src), "delete_asset_group_web").expect("delete handler");
     assert!(body.contains(".delete_asset_group("));
     assert!(!body.contains("mcp_rule_prune::") && !body.contains("diesel::delete("));
-    let first = fn_body(prod(&src), "empty_group_without_mcp").expect("the only emptying");
-    assert!(first.contains("AND NOT EXISTS (") && first.contains("a.asset_type = $2"));
-    assert!(first.contains("AssetType::Mcp"));
+    assert!(
+        !src.contains("DELETE FROM asset_asset_groups"),
+        "no emptying"
+    );
 }
 
 /// A server that joins a group brings its approved tools: the rules of the
@@ -281,7 +282,7 @@ fn joining_a_group_prunes_before_it_writes_and_stops_on_failure() {
     let before = body
         .find("mcp_rule_prune::prune_before_join(")
         .expect("the join prunes first");
-    let write = body.find("diesel::insert_into(").expect("the join writes");
+    let write = body.find("join_group(&mut conn").expect("the join writes");
     assert!(before < write);
     assert!(body[before..write].contains("return flash_redirect("));
     assert!(body[before..write].contains("JOIN_PRUNE_FAILED_MESSAGE"));

@@ -42,7 +42,7 @@ fn inv_boot_fail_closed_no_toggle() {
 fn inv_boot_calls_open_before_main_loop() {
     let main = main_rs();
     let run = main.find("fn run_service").expect("run_service");
-    let window = &main[run..run.saturating_add(12_000).min(main.len())];
+    let window = &main[run..run.saturating_add(16_000).min(main.len())];
     let open = window
         .find("open_initial_worm_segment(")
         .expect("boot open");

@@ -1085,7 +1085,7 @@ async fn e2e_an_mcp_rule_deleted_from_the_general_page_ends_its_visits() {
 
 /// Attack: PostgreSQL deletes an MCP server and its answer is lost. The log
 /// names who asked for it: as made when the row says so, as unknown when it
-/// cannot be read, and not at all when nothing was deleted.
+/// cannot be read, and as not done when nothing was deleted.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial]
 async fn attack_a_server_deletion_whose_answer_is_lost_names_its_author() {
@@ -1107,7 +1107,8 @@ async fn attack_a_server_deletion_whose_answer_is_lost_names_its_author() {
         relay.assert_lost("the deletion");
         assert!(said.contains(says), "{lost:?}: {said}");
         let deletions = || lines(&log, shared::messages::AuditEventType::AssetDeleted);
-        let wanted = usize::from(lost != Lost::Statement);
+        // Announced, and corrected when it was not made or nobody knows.
+        let wanted = 1 + usize::from(lost != Lost::Answer);
         let limit = std::time::Instant::now() + std::time::Duration::from_secs(3);
         while deletions().len() < wanted && std::time::Instant::now() < limit {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
@@ -1126,9 +1127,12 @@ async fn attack_a_server_deletion_whose_answer_is_lost_names_its_author() {
             Lost::AnswerThenAll => {
                 let asset = s.asset.uuid;
                 let doubt = json!({"asset": asset, "applied": null, "reason": "outcome_unknown"});
-                assert_eq!(deletions[0], doubt);
+                assert_eq!(deletions[1], doubt);
             }
-            _ => assert_eq!(status, "active"),
+            _ => {
+                assert_eq!(deletions[1]["applied"], false);
+                assert_eq!(status, "active");
+            }
         }
     }
     // Deleted by somebody else meanwhile: whose deletion it is, nobody knows.
@@ -1157,30 +1161,30 @@ async fn attack_a_server_deletion_whose_answer_is_lost_names_its_author() {
     test_db::cleanup(&mut conn).await;
 }
 
-/// Attack: the audit refuses the line of a server just deleted. It is asked
-/// again until it has it: the log always names who deleted the server.
+/// Attack: the audit refuses the line of a deletion. The server stays, and
+/// the visits on it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial]
-async fn attack_the_line_of_a_server_deletion_is_sent_until_the_audit_has_it() {
-    use std::sync::atomic::{AtomicUsize, Ordering};
+async fn attack_a_server_deletion_the_audit_refuses_deletes_nothing() {
     let app = TestApp::spawn().await;
     let mut conn = app.get_conn().await;
     let s = scene(app, &mut conn).await;
+    let own = visit(&mut conn, &s, Some(s.grant)).await;
     let mut state = MockProxy::spawn(None, None).state(app);
-    let asked = std::sync::Arc::new(AtomicUsize::new(0));
-    let count = std::sync::Arc::clone(&asked);
-    let _log = fake_audit_deciding(&mut state, move |of, _| {
+    let _log = fake_audit_deciding(&mut state, |of, _| {
         *of != shared::messages::AuditEventType::AssetDeleted
-            || AtomicUsize::fetch_add(&count, 1, Ordering::SeqCst) > 0
     });
     let server = TestServer::new(build_test_router(state)).unwrap();
     let path = format!("/assets/manage/{}/delete", s.asset.uuid);
     let said = flash_of(&post(app, &server, &s.admin, &path, &[]).await);
-    assert!(said.contains("Asset deleted successfully"), "{said}");
-    let limit = std::time::Instant::now() + std::time::Duration::from_secs(15);
-    while AtomicUsize::load(&asked, Ordering::SeqCst) < 2 {
-        assert!(std::time::Instant::now() < limit, "never sent again");
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    }
+    assert!(said.contains("the audit log did not confirm"), "{said}");
+    let deleted: bool = assets::table
+        .filter(assets::id.eq(s.asset.id))
+        .select(assets::is_deleted)
+        .first(&mut conn)
+        .await
+        .unwrap();
+    assert!(!deleted);
+    assert_eq!(state_of(&mut conn, own).await.0, "active");
     test_db::cleanup(&mut conn).await;
 }

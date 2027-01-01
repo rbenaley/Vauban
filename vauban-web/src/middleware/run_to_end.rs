@@ -1,17 +1,13 @@
-//! An action on MCP that began reaches its end, even when the browser leaves.
+//! An action that began reaches its end, even when the browser leaves.
 //!
 //! A handler is dropped at its next wait when the client closes the
-//! connection or the page's time limit passes. An administrator's action on
-//! an MCP server, visit or rule, that was audited or that already closed one
-//! visit of three, must not stop there: it runs on a task of its own, and
-//! only the answer is lost.
+//! connection or the page's time limit passes. An administrator's action that
+//! was audited, or that already closed one session of three, must not stop
+//! there: it runs on a task of its own, and only the answer is lost.
 //!
-//! An action on anything else is not changed: it stops where it stopped
-//! before. When it may take away the right of an MCP visit (a user, a group,
-//! an API key), only the MCP visits are looked at again. A group deleted with
-//! its MCP rules, one an MCP server joins or leaves, or one with an MCP rule
-//! a user joins, is an action on MCP:
-//! it is in the audit log before it is made.
+//! An action on an MCP server, visit, rule, or on a group with one, is also a
+//! change the background check of the visits waits for
+//! ([`crate::services::mcp_change`]).
 //!
 //! Nothing is looked up for a caller the zone of the action refuses: this
 //! layer runs before the gates of the routes, and the time or the status of
@@ -25,7 +21,7 @@ use crate::auth::PermissionContext;
 use crate::services::session_termination;
 use axum::body::{Body, Bytes};
 use axum::extract::{Request, State};
-use axum::http::{Method, StatusCode, header};
+use axum::http::{Method, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use diesel::{ExpressionMethods, OptionalExtension, QueryDsl};
@@ -40,9 +36,9 @@ const MCP_ONLY: [&str; 3] = [
     "/sessions/contestations/",
 ];
 
-/// Actions on users, groups, keys, rules, assets and sessions of any
-/// protocol: they may take away the right of an MCP visit.
-const SHARED: [&str; 9] = [
+/// Actions on users, groups, keys, rules, assets, secrets, workstations and
+/// sessions of any protocol.
+const SHARED: [&str; 12] = [
     "/assets/manage",
     "/assets/access",
     "/accounts/users",
@@ -52,6 +48,9 @@ const SHARED: [&str; 9] = [
     "/api/v1/accounts",
     "/api/v1/groups",
     "/api/v1/assets",
+    "/accounts/profile",
+    "/vault/secrets",
+    "/iacs/",
 ];
 const API_RULES: &str = "/api/v1/access-rules";
 // Not `/api/v1/sessions` itself, which opens one.
@@ -246,22 +245,7 @@ fn makes_mcp(body: &[u8]) -> bool {
     url::form_urlencoded::parse(body).any(|(k, v)| k == "asset_type" && v.trim() == "mcp")
 }
 
-/// Looks at the MCP visits again when an action was left before its end.
-struct Left(Option<AppState>);
-
-impl Drop for Left {
-    fn drop(&mut self) {
-        if let Some(state) = self.0.take()
-            && let Ok(rt) = tokio::runtime::Handle::try_current()
-        {
-            std::mem::drop(rt.spawn(async move {
-                crate::services::mcp_recheck::recheck_mcp_visits(&state).await;
-            }));
-        }
-    }
-}
-
-/// Run an action on MCP on a task of its own. Its body is read first, so a
+/// Run an action on a task of its own. Its body is read first, so a
 /// client that stops sending never holds a task.
 pub async fn run_to_end(State(state): State<AppState>, req: Request, next: Next) -> Response {
     let Some(target) = target(req.method(), req.uri().path()) else {
@@ -283,44 +267,29 @@ pub async fn run_to_end(State(state): State<AppState>, req: Request, next: Next)
     // on every cut until the action and what it leaves behind are over.
     let who = session_termination::acting(&state, &caller).await;
     let mut mcp = is_mcp(&state, target).await;
-    let mut req = req;
-    // A body that makes something: read it to know what. A rule changed over
-    // the API may be given MCP the same way.
-    let says_what = matches!(target, Target::New | Target::Group(_))
-        || matches!(target, Target::Rule(_)) && req.uri().path().starts_with(API_RULES);
-    // Anybody may name a visit, and a provisioning key an asset it does not
-    // see: the body is read whether they exist or not, so that one too long,
-    // or never sent, is answered the same way.
-    let anybody_names = matches!(target, Target::Session(_) | Target::Asset(_));
-    if mcp || anybody_names || (says_what && !over_the_limit(&req)) {
-        let (parts, body) = req.into_parts();
-        let Ok(bytes) = axum::body::to_bytes(body, MAX_BODY).await else {
-            return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+    // Read whether what is named exists or not, so that a body too long, or
+    // never sent, is answered the same way.
+    let (parts, body) = req.into_parts();
+    let Ok(bytes) = axum::body::to_bytes(body, MAX_BODY).await else {
+        return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+    };
+    // A body that makes something says of which kind. A rule changed over the
+    // API may be given MCP the same way.
+    let changes_a_rule =
+        matches!(target, Target::Rule(_)) && parts.uri.path().starts_with(API_RULES);
+    mcp = mcp
+        || match target {
+            Target::Group(_) => names_an_mcp_server(&state, &bytes).await,
+            Target::New => makes_mcp(&bytes),
+            _ => changes_a_rule && makes_mcp(&bytes),
         };
-        mcp = mcp
-            || match target {
-                Target::Group(_) => names_an_mcp_server(&state, &bytes).await,
-                Target::Session(_) | Target::Asset(_) => false,
-                _ => makes_mcp(&bytes),
-            };
-        req = Request::from_parts(parts, Body::from(Bytes::clone(&bytes)));
-    }
-    if !mcp {
-        let mut left = Left(Some(state));
-        let answer = session_termination::while_acting(who, next.run(req)).await;
-        left.0 = None;
-        return answer;
-    }
+    let req = Request::from_parts(parts, Body::from(Bytes::clone(&bytes)));
     let action = session_termination::while_acting(who, next.run(req));
-    on_its_own_task(crate::services::mcp_change::change(action)).await
-}
-
-/// The client says its body is over the limit: the handler refuses it.
-fn over_the_limit(req: &Request) -> bool {
-    req.headers()
-        .get(header::CONTENT_LENGTH)
-        .and_then(|v| v.to_str().ok()?.parse::<usize>().ok())
-        .is_some_and(|n| n > MAX_BODY)
+    if mcp {
+        on_its_own_task(crate::services::mcp_change::change(action)).await
+    } else {
+        on_its_own_task(action).await
+    }
 }
 
 async fn on_its_own_task(action: impl Future<Output = Response> + Send + 'static) -> Response {

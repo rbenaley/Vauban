@@ -16,10 +16,10 @@ cd "$root"
 files=()
 while IFS= read -r f; do files+=("$f"); done < <(
   find shared/src vauban-*/src -name '*.rs' |
-    grep -E '^(vauban-proxy-mcp|vauban-mcp)/src/|/([a-z_]*_)?mcp(_[^/]*)?\.rs$|/asset_credentials\.rs$' |
+    grep -E '^(vauban-proxy-mcp|vauban-mcp)/src/|/([a-z_]*_)?mcp(_[^/]*)?\.rs$|/(asset_credentials|pipe_writer)\.rs$' |
     grep -vE '(_tests?|/test_(upstream|support))\.rs$' | sort)
 for must in vauban-web/src/handlers/mcp_relay.rs vauban-web/src/ipc/proxy_mcp_data.rs \
-  vauban-web/src/ipc/mcp_pipe_writer.rs vauban-web/src/services/recording_hydrator/mcp_*.rs \
+  shared/src/pipe_writer.rs vauban-web/src/services/recording_hydrator/mcp_*.rs \
   vauban-web/src/handlers/api/mcp_sessions.rs shared/src/mcp_policy.rs \
   vauban-web/src/services/asset_credentials.rs; do
   if [[ " ${files[*]} " != *" $must "* ]]; then

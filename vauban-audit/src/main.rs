@@ -33,7 +33,8 @@ use ed25519_dalek::SigningKey;
 use recording_manager::RecordingManager;
 use shared::ipc::{IpcChannel, poll_readable};
 use shared::messages::{AuditEventType, ControlMessage, Message, Service, ServiceStats};
-use shared::recording_fd::{DEFAULT_BROKER_TIMEOUT, lease_write_fd};
+use shared::pipe_writer::{Hooks, PipeWriter, Rank};
+use shared::recording_fd::{DEFAULT_BROKER_TIMEOUT, lease_write_fd, next_request_id, recv_last_fd};
 use shared::sandbox as capsicum;
 use ssh_recording_manager::{SshEndSessionResult, SshRecordingManager};
 use std::collections::HashMap;
@@ -89,6 +90,8 @@ struct ServiceState {
     segment_counter: u64,
     /// Number of segment rotations performed so far this run.
     rotations: u64,
+    /// When a segment asked for after a failed write was refused.
+    segment_refused_at: Option<Instant>,
 }
 
 impl Default for ServiceState {
@@ -105,6 +108,7 @@ impl Default for ServiceState {
             events_failed: 0,
             segment_counter: 0,
             rotations: 0,
+            segment_refused_at: None,
         }
     }
 }
@@ -135,7 +139,8 @@ fn epoch_to_year_month(secs: u64) -> (i64, u32) {
 }
 
 /// Build a WORM segment name (`YYYY/MM/audit-<n>.jsonl`) for the given rotation
-/// index. The supervisor broker re-validates this shape (no `..`, fixed
+/// index. `n` starts from the start of the service in milliseconds, so two runs
+/// never share a name; the broker refuses one that exists anyway. The supervisor broker re-validates this shape (no `..`, fixed
 /// subtree) before opening it append-only.
 fn segment_name_for(state: &ServiceState, rotation_index: u64) -> String {
     let (y, m) = epoch_to_year_month(now_secs());
@@ -179,8 +184,8 @@ fn main() -> ExitCode {
 /// Exit code 0 = chain + seals valid against the pinned key; 2 = tamper/usage.
 #[allow(clippy::print_stdout, clippy::print_stderr)]
 fn run_verify(args: &[String]) -> ExitCode {
-    let Some((pubkey_path, segment_path)) = parse_verify_args(args) else {
-        eprintln!("usage: vauban-audit verify --pubkey <signing_key.pub> <segment.jsonl>");
+    let Some((pubkey_path, segment_paths)) = parse_verify_args(args) else {
+        eprintln!("usage: vauban-audit verify --pubkey <signing_key.pub> <segment.jsonl>...");
         return ExitCode::from(2);
     };
     let pubkey_raw = match std::fs::read_to_string(pubkey_path) {
@@ -197,17 +202,19 @@ fn run_verify(args: &[String]) -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    let file = match std::fs::File::open(segment_path) {
-        Ok(f) => f,
-        Err(e) => {
-            eprintln!("verify: cannot open {segment_path}: {e}");
-            return ExitCode::from(2);
+    let mut segments = Vec::with_capacity(segment_paths.len());
+    for path in segment_paths {
+        match std::fs::File::open(path) {
+            Ok(f) => segments.push(std::io::BufReader::new(f)),
+            Err(e) => {
+                eprintln!("verify: cannot open {path}: {e}");
+                return ExitCode::from(2);
+            }
         }
-    };
-    let reader = std::io::BufReader::new(file);
-    match vauban_audit::worm::verify_reader(reader, vauban_audit::worm::GENESIS_HASH, 0, &expected)
-    {
-        Ok(report) => {
+    }
+    match vauban_audit::worm::verify_chain(segments, &expected) {
+        Ok(said) => {
+            let report = said.report;
             println!(
                 "OK: {} records ({} events, {} seals), head={}, next_seq={}",
                 report.records,
@@ -216,21 +223,60 @@ fn run_verify(args: &[String]) -> ExitCode {
                 hex::encode(report.head),
                 report.next_seq
             );
+            for (next_seq, head) in &said.ends {
+                println!(
+                    "WARNING: a run of the service ends at next_seq={next_seq}, head={}; \
+                     nothing ties it to the next one, and its end may have been removed",
+                    hex::encode(head)
+                );
+            }
+            if said.abandoned > 0 {
+                println!(
+                    "NOTE: {} segment(s) end with a line that could not be written; \
+                     its sender was told so",
+                    said.abandoned
+                );
+            }
+            if report.unsealed > 0 {
+                println!(
+                    "WARNING: {} event(s) after the last seal: no signature covers them, \
+                     and later ones may have been removed",
+                    report.unsealed
+                );
+            }
             ExitCode::SUCCESS
         }
-        Err(e) => {
-            eprintln!("TAMPER/INVALID: {e}");
+        Err((n, e)) => {
+            let path = segment_paths.get(n).or(segment_paths.last());
+            eprintln!("TAMPER/INVALID: {}: {e}", path.map_or("", String::as_str));
+            if n == 0
+                && matches!(
+                    e,
+                    vauban_audit::worm::VerifyError::SequenceGap {
+                        line: 1,
+                        expected: 0,
+                        ..
+                    }
+                )
+            {
+                eprintln!(
+                    "verify: this segment continues another one: name the earlier ones first"
+                );
+            }
             ExitCode::from(2)
         }
     }
 }
 
-/// `verify --pubkey <file> <segment.jsonl>` (order of the two paths is fixed).
-fn parse_verify_args(args: &[String]) -> Option<(&str, &str)> {
-    if args.len() == 3 && args[0] == "--pubkey" {
-        return Some((args[1].as_str(), args[2].as_str()));
+/// `verify --pubkey <file> <segment.jsonl>...`: the segments in the order
+/// they were written.
+fn parse_verify_args(args: &[String]) -> Option<(&str, &[String])> {
+    match args {
+        [flag, pubkey, segments @ ..] if flag == "--pubkey" && !segments.is_empty() => {
+            Some((pubkey, segments))
+        }
+        _ => None,
     }
-    None
 }
 
 fn run_service() -> Result<()> {
@@ -443,6 +489,15 @@ fn run_service() -> Result<()> {
     let web_channel = web_fds.map(|(r, w)| unsafe { IpcChannel::from_raw_fds(r, w) });
     let vault_channel = vault_fds.map(|(r, w)| unsafe { IpcChannel::from_raw_fds(r, w) });
 
+    // Every service that sends events has a writer of its own for the
+    // answers: one that does not read them stops nobody else.
+    let proxy_rdp_channel = Producer::of("audit-to-rdp", proxy_rdp_channel)?;
+    let proxy_ssh_channel = Producer::of("audit-to-ssh", proxy_ssh_channel)?;
+    let proxy_iacs_channel = Producer::of("audit-to-iacs", proxy_iacs_channel)?;
+    let proxy_mcp_channel = Producer::of("audit-to-mcp", proxy_mcp_channel)?;
+    let proxy_db_channel = Producer::of("audit-to-db", proxy_db_channel)?;
+    let web_channel = Producer::of("audit-to-web", web_channel)?;
+
     info!("Resources opened, preparing to enter sandbox");
 
     let mut ipc_fds = vec![ipc_read_fd, ipc_write_fd];
@@ -497,7 +552,7 @@ fn run_service() -> Result<()> {
     }
 
     let mut state = ServiceState {
-        segment_counter: now_secs(),
+        segment_counter: now_millis(),
         ..ServiceState::default()
     };
 
@@ -543,12 +598,12 @@ fn run_service() -> Result<()> {
     main_loop(
         MainLoopContext {
             channel: &channel,
-            proxy_rdp_channel: proxy_rdp_channel.as_ref(),
-            proxy_ssh_channel: proxy_ssh_channel.as_ref(),
-            proxy_iacs_channel: proxy_iacs_channel.as_ref(),
-            proxy_mcp_channel: proxy_mcp_channel.as_ref(),
-            proxy_db_channel: proxy_db_channel.as_ref(),
-            web_channel: web_channel.as_ref(),
+            proxy_rdp_channel: proxy_rdp_channel.as_ref().map(|p| p as &dyn Peer),
+            proxy_ssh_channel: proxy_ssh_channel.as_ref().map(|p| p as &dyn Peer),
+            proxy_iacs_channel: proxy_iacs_channel.as_ref().map(|p| p as &dyn Peer),
+            proxy_mcp_channel: proxy_mcp_channel.as_ref().map(|p| p as &dyn Peer),
+            proxy_db_channel: proxy_db_channel.as_ref().map(|p| p as &dyn Peer),
+            web_channel: web_channel.as_ref().map(|p| p as &dyn Peer),
             state: &mut state,
             recording_mgr: &mut recording_mgr,
             ssh_recording_mgr: &mut ssh_recording_mgr,
@@ -560,14 +615,92 @@ fn run_service() -> Result<()> {
     )
 }
 
+/// A service that sends events and recordings here, and reads the answers.
+trait Peer {
+    fn read_fd(&self) -> RawFd;
+    fn recv(&self) -> shared::ipc::Result<Message>;
+    /// Never waits for the peer: what it does not read is given up, and its
+    /// own wait then ends without an answer.
+    fn answer(&self, msg: &Message) -> Result<()>;
+    /// Let the last answers go, for a while, before the service ends.
+    fn finish(&self) {}
+}
+
+/// The supervisor's own channel: it reads at all times, and the service ends
+/// with it.
+impl Peer for IpcChannel {
+    fn read_fd(&self) -> RawFd {
+        IpcChannel::read_fd(self)
+    }
+
+    fn recv(&self) -> shared::ipc::Result<Message> {
+        IpcChannel::recv(self)
+    }
+
+    fn answer(&self, msg: &Message) -> Result<()> {
+        Ok(self.send(msg)?)
+    }
+}
+
+/// Most bytes of answers that wait for one service.
+const ANSWERS_WAITING: usize = 1 << 20;
+
+struct Producer {
+    channel: std::sync::Arc<IpcChannel>,
+    answers: PipeWriter,
+}
+
+impl Producer {
+    fn of(name: &str, channel: Option<IpcChannel>) -> Result<Option<Self>> {
+        let Some(channel) = channel else {
+            return Ok(None);
+        };
+        let channel = std::sync::Arc::new(channel);
+        let hooks = Hooks {
+            wanted: Box::new(|_| true),
+            oversize: Box::new(|_| {}),
+        };
+        let (answers, started) = PipeWriter::start(
+            name,
+            std::sync::Arc::clone(&channel),
+            ANSWERS_WAITING,
+            hooks,
+        );
+        started.with_context(|| format!("thread {name}"))?;
+        Ok(Some(Self { channel, answers }))
+    }
+}
+
+impl Peer for Producer {
+    fn read_fd(&self) -> RawFd {
+        self.channel.read_fd()
+    }
+
+    fn recv(&self) -> shared::ipc::Result<Message> {
+        self.channel.recv()
+    }
+
+    fn answer(&self, msg: &Message) -> Result<()> {
+        self.answers
+            .push(Rank::Ordinary, vec![msg.clone()])
+            .context("answer not sent")
+    }
+
+    fn finish(&self) {
+        if !self.answers.flush(Duration::from_millis(500)) {
+            warn!("audit: a service ended without reading its last answers");
+        }
+    }
+}
+
 struct MainLoopContext<'a> {
     channel: &'a IpcChannel,
-    proxy_rdp_channel: Option<&'a IpcChannel>,
-    proxy_ssh_channel: Option<&'a IpcChannel>,
-    proxy_iacs_channel: Option<&'a IpcChannel>,
-    proxy_mcp_channel: Option<&'a IpcChannel>,
-    proxy_db_channel: Option<&'a IpcChannel>,
-    web_channel: Option<&'a IpcChannel>,
+    proxy_rdp_channel: Option<&'a dyn Peer>,
+    proxy_ssh_channel: Option<&'a dyn Peer>,
+    proxy_iacs_channel: Option<&'a dyn Peer>,
+    proxy_mcp_channel: Option<&'a dyn Peer>,
+    proxy_db_channel: Option<&'a dyn Peer>,
+    web_channel: Option<&'a dyn Peer>,
     state: &'a mut ServiceState,
     recording_mgr: &'a mut Option<RecordingManager>,
     ssh_recording_mgr: &'a mut Option<SshRecordingManager>,
@@ -710,6 +843,7 @@ fn main_loop(ctx: MainLoopContext<'_>, _sealed: capsicum::Entered) -> Result<()>
             // Final durability sweep: flush + fdatasync any session that still
             // has buffered bytes so a clean shutdown never loses recording tail.
             run_fsync_sweep(recording_mgr, ssh_recording_mgr);
+            close_log(web_channel, channel, fd_passing_socket, state);
             return Ok(());
         }
 
@@ -772,6 +906,8 @@ fn main_loop(ctx: MainLoopContext<'_>, _sealed: capsicum::Entered) -> Result<()>
                 }
                 Err(shared::ipc::IpcError::ConnectionClosed) => {
                     info!("IPC connection closed, exiting");
+                    run_fsync_sweep(recording_mgr, ssh_recording_mgr);
+                    close_log(web_channel, channel, fd_passing_socket, state);
                     return Ok(());
                 }
                 Err(e) => {
@@ -992,7 +1128,7 @@ fn main_loop(ctx: MainLoopContext<'_>, _sealed: capsicum::Entered) -> Result<()>
 /// producers (MFA `emit_critical`, auth escalation) are not stuck behind
 /// IACS gzip / recording FD broker work on the same thread.
 fn drain_web_audit_channel(
-    web_channel: Option<&IpcChannel>,
+    web_channel: Option<&dyn Peer>,
     supervisor_channel: &IpcChannel,
     fd_passing_socket: Option<RawFd>,
     state: &mut ServiceState,
@@ -1000,7 +1136,8 @@ fn drain_web_audit_channel(
     let Some(web_ch) = web_channel else {
         return;
     };
-    loop {
+    // Bounded: a web that never stops sending does not hold the recordings.
+    for _ in 0..WEB_EVENTS_PER_PASS {
         match poll_readable(&[web_ch.read_fd()], 0) {
             Ok(ready) if !ready.is_empty() => {}
             _ => break,
@@ -1028,6 +1165,21 @@ fn drain_web_audit_channel(
                 break;
             }
         }
+    }
+}
+
+/// Write what vauban-web sent and nobody read yet, then seal: the last line
+/// of a log that ends well is a signature, whichever way the loop ends.
+fn close_log(
+    web_channel: Option<&dyn Peer>,
+    supervisor_channel: &IpcChannel,
+    fd_passing_socket: Option<RawFd>,
+    state: &mut ServiceState,
+) {
+    drain_web_audit_channel(web_channel, supervisor_channel, fd_passing_socket, state);
+    seal_now(state, "exit");
+    if let Some(web) = web_channel {
+        web.finish();
     }
 }
 
@@ -1227,6 +1379,12 @@ fn audit_event_type_allowed(event_type: AuditEventType) -> bool {
             | AuditEventType::ApiKeyIssued
             | AuditEventType::AssetAnchorPinned
             | AuditEventType::AssetConnectionTested
+            | AuditEventType::AuthSessionRevoked
+            | AuditEventType::AccountLocked
+            | AuditEventType::AccountUnlocked
+            | AuditEventType::ApiKeyPurged
+            | AuditEventType::RecordingDeleted
+            | AuditEventType::WorkstationDecided
     )
 }
 
@@ -1236,7 +1394,7 @@ fn audit_event_type_allowed(event_type: AuditEventType) -> bool {
 /// `AuditAck`/`AuditNack` correlation reply is sent); `supervisor_channel` is
 /// always the supervisor control channel (where segment FDs are brokered).
 fn route_audit_event(
-    reply_channel: &IpcChannel,
+    reply_channel: &dyn Peer,
     supervisor_channel: &IpcChannel,
     fd_passing_socket: Option<RawFd>,
     state: &mut ServiceState,
@@ -1271,6 +1429,9 @@ fn route_audit_event(
     }
 }
 
+/// Most events of vauban-web written before the other work has its turn.
+const WEB_EVENTS_PER_PASS: usize = 256;
+
 /// Persist one audit event to the tamper-evident WORM log, then reply.
 ///
 /// Fail-closed: an `AuditAck` is sent ONLY after the event has been durably
@@ -1279,7 +1440,7 @@ fn route_audit_event(
 /// event as not recorded) and increments the `events_failed` anomaly counter.
 #[allow(clippy::too_many_arguments)]
 fn handle_audit_event(
-    reply_channel: &IpcChannel,
+    reply_channel: &dyn Peer,
     supervisor_channel: &IpcChannel,
     fd_passing_socket: Option<RawFd>,
     state: &mut ServiceState,
@@ -1307,7 +1468,7 @@ fn handle_audit_event(
             ?event_type,
             producer, "audit: event type is not allowlisted"
         );
-        reply_channel.send(&Message::AuditNack {
+        reply_channel.answer(&Message::AuditNack {
             timestamp,
             error: format!("event type is not allowlisted: {event_type:?}"),
         })?;
@@ -1321,9 +1482,24 @@ fn handle_audit_event(
         state.events_failed += 1;
         state.requests_failed += 1;
         warn!(error = %e, "audit: failed to open WORM segment; event NOT persisted");
-        reply_channel.send(&Message::AuditNack {
+        reply_channel.answer(&Message::AuditNack {
             timestamp,
             error: format!("worm segment open failed: {e}"),
+        })?;
+        return Ok(());
+    }
+
+    // A write failed in the current segment: nothing is written until
+    // another one is there.
+    if state.worm.as_ref().is_some_and(|w| w.is_abandoned())
+        && let Err(e) = segment_again(supervisor_channel, fd_passing_socket, state)
+    {
+        state.events_failed += 1;
+        state.requests_failed += 1;
+        warn!(error = %e, "audit: no segment after a failed write; event NOT persisted");
+        reply_channel.answer(&Message::AuditNack {
+            timestamp,
+            error: format!("no WORM segment after a failed write: {e}"),
         })?;
         return Ok(());
     }
@@ -1343,7 +1519,7 @@ fn handle_audit_event(
         None => {
             // Unreachable: we just ensured a segment above.
             state.events_failed += 1;
-            reply_channel.send(&Message::AuditNack {
+            reply_channel.answer(&Message::AuditNack {
                 timestamp,
                 error: "worm not initialized".to_string(),
             })?;
@@ -1359,7 +1535,7 @@ fn handle_audit_event(
             // Ack immediately after the durable append. Seal / rotate may
             // block on the supervisor FD broker; delaying the Ack behind
             // that work HOL-blocks web's fail-closed `emit_critical` (MFA).
-            reply_channel.send(&Message::AuditAck { timestamp })?;
+            let told = reply_channel.answer(&Message::AuditAck { timestamp });
 
             // Seal on the threshold (Ed25519), when a key is available.
             let should_seal = state
@@ -1368,7 +1544,7 @@ fn handle_audit_event(
                 .is_some_and(|w| w.records_in_segment().is_multiple_of(SEAL_THRESHOLD));
             if should_seal
                 && let (Some(worm), Some(key)) = (state.worm.as_mut(), state.signing_key.as_ref())
-                && let Err(e) = worm.seal(key, timestamp)
+                && let Err(e) = worm.seal(key, now_millis())
             {
                 warn!(error = %e, "audit: failed to seal WORM segment");
             }
@@ -1383,19 +1559,27 @@ fn handle_audit_event(
                 rotate_segment(supervisor_channel, fd_passing_socket, state);
             }
 
-            Ok(())
+            // Whatever became of the answer, the log is sealed and rotated.
+            told
         }
         Err(e) => {
             state.events_failed += 1;
             state.requests_failed += 1;
             warn!(error = %e, "audit: WORM append failed; event NOT persisted");
-            reply_channel.send(&Message::AuditNack {
+            reply_channel.answer(&Message::AuditNack {
                 timestamp,
                 error: format!("worm append failed: {e}"),
             })?;
             Ok(())
         }
     }
+}
+
+/// Milliseconds since the epoch: the clock of every line, seals included.
+fn now_millis() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::SystemTime::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
 }
 
 /// Seal (if a key is available) and rotate the WORM log into a fresh segment.
@@ -1405,29 +1589,62 @@ fn rotate_segment(
     state: &mut ServiceState,
 ) {
     // Seal the closing segment first.
-    if let (Some(worm), Some(key)) = (state.worm.as_mut(), state.signing_key.as_ref())
-        && let Err(e) = worm.seal(key, now_secs())
-    {
-        warn!(error = %e, "audit: failed to seal segment before rotation");
+    seal_now(state, "rotation");
+    if let Err(e) = next_segment(supervisor_channel, fd_passing_socket, state) {
+        warn!(error = %e, "audit: failed to open next WORM segment; staying on current");
     }
-    let next_index = state.rotations + 1;
-    let segment_name = segment_name_for(state, next_index);
-    match request_audit_log_file_from_supervisor(
+}
+
+/// Continue the chain in a new segment. Each try has a name of its own: the
+/// file of one whose answer came too late is never written to.
+fn next_segment(
+    supervisor_channel: &IpcChannel,
+    fd_passing_socket: Option<RawFd>,
+    state: &mut ServiceState,
+) -> Result<()> {
+    state.rotations += 1;
+    let segment_name = segment_name_for(state, state.rotations);
+    let file = request_audit_log_file_from_supervisor(
         supervisor_channel,
         fd_passing_socket,
         &segment_name,
-    ) {
-        Ok(file) => {
-            if let Some(worm) = state.worm.as_mut()
-                && let Err(e) = worm.rotate(file, segment_name)
-            {
-                warn!(error = %e, "audit: failed to rotate WORM segment");
-            } else {
-                state.rotations = next_index;
-            }
-        }
-        Err(e) => {
-            warn!(error = %e, "audit: failed to open next WORM segment; staying on current");
+    )?;
+    if let Some(worm) = state.worm.as_mut() {
+        worm.rotate(file, segment_name);
+    }
+    Ok(())
+}
+
+/// Least time between two requests for a segment after a failed write: each may
+/// wait for the supervisor, and the other services would wait with it.
+const SEGMENT_RETRY: Duration = Duration::from_secs(1);
+
+/// [`next_segment`] after a failed write; refused at once when the last request
+/// has just failed.
+fn segment_again(
+    supervisor_channel: &IpcChannel,
+    fd_passing_socket: Option<RawFd>,
+    state: &mut ServiceState,
+) -> Result<()> {
+    if state
+        .segment_refused_at
+        .is_some_and(|at| at.elapsed() < SEGMENT_RETRY)
+    {
+        return Err(anyhow::anyhow!(
+            "the last request for a segment has just failed"
+        ));
+    }
+    let asked = next_segment(supervisor_channel, fd_passing_socket, state);
+    state.segment_refused_at = asked.is_err().then(Instant::now);
+    asked
+}
+
+/// Seal the current segment, when a signing key and a segment are there.
+fn seal_now(state: &mut ServiceState, reason: &str) {
+    if let (Some(worm), Some(key)) = (state.worm.as_mut(), state.signing_key.as_ref()) {
+        match worm.seal(key, now_millis()) {
+            Ok(_) => info!(reason, "audit: WORM segment sealed"),
+            Err(e) => warn!(reason, error = %e, "audit: failed to seal WORM segment"),
         }
     }
 }
@@ -1493,11 +1710,6 @@ fn recv_from_supervisor_until(
     }
 }
 
-/// Timed `recv_fd` so a missing SCM_RIGHTS payload cannot wedge the main loop.
-fn recv_fd_timed(socket_fd: RawFd, deadline: Instant) -> Result<std::os::fd::OwnedFd> {
-    shared::recording_fd::recv_fd_timed(socket_fd, deadline).map_err(Into::into)
-}
-
 /// Broker-open segment 0 and install it on `state.worm`.
 ///
 /// Called at boot (eager, mandatory) and as defense-in-depth lazy open if
@@ -1510,9 +1722,11 @@ fn open_initial_worm_segment(
     if state.worm.is_some() {
         return Ok(());
     }
-    let segment_name = segment_name_for(state, 0);
-    let file = request_audit_log_file_from_supervisor(channel, fd_passing_socket, &segment_name)?;
-    state.worm = Some(WormLog::new(file, segment_name, GENESIS_HASH, 0));
+    let segment_name = segment_name_for(state, state.rotations);
+    let file = request_audit_log_file_from_supervisor(channel, fd_passing_socket, &segment_name);
+    // A name is asked for once.
+    state.rotations += 1;
+    state.worm = Some(WormLog::new(file?, segment_name, GENESIS_HASH, 0));
     Ok(())
 }
 
@@ -1530,14 +1744,17 @@ fn request_audit_log_file_from_supervisor(
         fd_passing_socket.ok_or_else(|| anyhow::anyhow!("no fd_passing socket available"))?;
     let deadline = Instant::now() + SUPERVISOR_BROKER_TIMEOUT;
 
+    let asked = next_request_id();
     channel.send(&Message::AuditLogFileRequest {
-        request_id: 0,
+        request_id: asked,
         segment_name: segment_name.to_string(),
     })?;
 
-    let msg = recv_from_supervisor_until(channel, deadline, |m| {
-        matches!(m, Message::AuditLogFileResponse { .. })
-    })?;
+    let msg = recv_from_supervisor_until(
+        channel,
+        deadline,
+        |m| matches!(m, Message::AuditLogFileResponse { request_id, .. } if *request_id == asked),
+    )?;
 
     match msg {
         Message::AuditLogFileResponse { success, error, .. } => {
@@ -1547,7 +1764,7 @@ fn request_audit_log_file_from_supervisor(
                     error.unwrap_or_default()
                 ));
             }
-            let owned_fd = recv_fd_timed(fd_socket, deadline)?;
+            let owned_fd = recv_last_fd(fd_socket, deadline)?;
             Ok(unsafe { std::fs::File::from_raw_fd(owned_fd.into_raw_fd()) })
         }
         other => Err(anyhow::anyhow!(
@@ -2016,9 +2233,9 @@ struct IacsRecordingHandlerCtx<'a> {
     state: &'a mut ServiceState,
     iacs_recording_mgr: &'a mut Option<IacsRecordingManager>,
     supervisor_channel: &'a IpcChannel,
-    proxy_iacs_channel: &'a IpcChannel,
+    proxy_iacs_channel: &'a dyn Peer,
     fd_passing_socket: Option<RawFd>,
-    web_channel: Option<&'a IpcChannel>,
+    web_channel: Option<&'a dyn Peer>,
     gzip_runtime: Option<&'a mut IacsGzipRuntime>,
 }
 
@@ -2156,7 +2373,7 @@ fn handle_iacs_recording_message(ctx: IacsRecordingHandlerCtx<'_>, msg: Message)
                 &data,
             ) {
                 Ok(acked_seq) => {
-                    proxy_iacs_channel.send(&Message::IacsRecordingDataAck {
+                    proxy_iacs_channel.answer(&Message::IacsRecordingDataAck {
                         session_id: session_id.clone(),
                         channel_id,
                         batch_seq: acked_seq,
@@ -2288,7 +2505,7 @@ fn drain_gzip_completions(
     supervisor_channel: &IpcChannel,
     fd_passing_socket: Option<RawFd>,
     iacs_recording_mgr: &mut Option<IacsRecordingManager>,
-    web_channel: Option<&IpcChannel>,
+    web_channel: Option<&dyn Peer>,
     state: &mut ServiceState,
 ) {
     drain_wakeup(rt.wake_read_fd());
@@ -2539,7 +2756,7 @@ fn handle_control(
         ControlMessage::Drain => {
             info!("Drain requested");
             state.draining = true;
-            seal_on_lifecycle(state, "drain");
+            seal_now(state, "drain");
             let response = Message::Control(ControlMessage::DrainComplete {
                 pending_requests: 0,
             });
@@ -2547,11 +2764,8 @@ fn handle_control(
         }
         ControlMessage::Shutdown => {
             info!("Shutdown requested, setting graceful shutdown flag");
-            // Seal the WORM chain head before exiting so the on-disk log ends
-            // on a verifiable signature.
-            seal_on_lifecycle(state, "shutdown");
-            // Set flag instead of exit(0) so the main loop breaks
-            // and all destructors run.
+            // Set flag instead of exit(0) so the main loop breaks, writes
+            // what still waits, seals the log and runs every destructor.
             state.shutdown_requested = true;
         }
         _ => {}
@@ -2559,20 +2773,147 @@ fn handle_control(
     Ok(())
 }
 
-/// Seal the current WORM segment on a lifecycle boundary (drain/shutdown),
-/// when a signing key and an open segment are both available.
-fn seal_on_lifecycle(state: &mut ServiceState, reason: &str) {
-    if let (Some(worm), Some(key)) = (state.worm.as_mut(), state.signing_key.as_ref()) {
-        match worm.seal(key, now_secs()) {
-            Ok(_) => info!(reason, "audit: WORM segment sealed"),
-            Err(e) => warn!(reason, error = %e, "audit: failed to seal WORM segment"),
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn event(timestamp: u64) -> Message {
+        Message::AuditEvent {
+            timestamp,
+            event_type: AuditEventType::AuthSuccess,
+            user_id: None,
+            session_id: None,
+            source_ip: None,
+            details: "{}".into(),
+        }
+    }
+
+    /// A state that writes to `file`, and a sealing key.
+    fn logging_to(file: std::fs::File) -> ServiceState {
+        ServiceState {
+            worm: Some(WormLog::new(file, "a.jsonl".into(), GENESIS_HASH, 0)),
+            signing_key: Some(ed25519_dalek::SigningKey::from_bytes(&[7; 32])),
+            ..ServiceState::default()
+        }
+    }
+
+    /// Attack: a service floods the audit and never reads an answer. The
+    /// audit goes on with the others, and what waits is bounded.
+    #[test]
+    fn attack_a_service_that_reads_no_answer_stops_nobody() {
+        let (mute, mute_side) = IpcChannel::pair().unwrap();
+        let (_supervisor, broker) = IpcChannel::pair().unwrap();
+        let producer = Producer::of("t-mute", Some(mute_side)).unwrap().unwrap();
+        let mut state = logging_to(tempfile::tempfile().unwrap());
+        let begun = Instant::now();
+        // Far more answers than a pipe holds.
+        for n in 0..6000 {
+            let _ = route_audit_event(&producer, &broker, None, &mut state, event(n), "proxy_ssh");
+            assert!(producer.answers.held() <= ANSWERS_WAITING);
+        }
+        assert_eq!(state.events_persisted, 6000);
+        assert!(
+            begun.elapsed() < Duration::from_secs(60),
+            "the audit waited"
+        );
+
+        let (web, web_side) = IpcChannel::pair().unwrap();
+        let other = Producer::of("t-web", Some(web_side)).unwrap().unwrap();
+        route_audit_event(&other, &broker, None, &mut state, event(1), "web").unwrap();
+        assert!(matches!(
+            web.recv().unwrap(),
+            Message::AuditAck { timestamp: 1 }
+        ));
+        drop(mute);
+    }
+
+    /// Both ways out of the loop end the log with a seal, after the last
+    /// event vauban-web had sent.
+    #[test]
+    fn e2e_the_log_ends_with_a_seal_after_what_was_waiting() {
+        let (web, web_side) = IpcChannel::pair().unwrap();
+        let (_supervisor, broker) = IpcChannel::pair().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.jsonl");
+        let mut state = logging_to(std::fs::File::create(&path).unwrap());
+        for n in 0..3 {
+            web.send(&event(n)).unwrap();
+        }
+        close_log(Some(&web_side), &broker, None, &mut state);
+        let key = ed25519_dalek::SigningKey::from_bytes(&[7; 32]).verifying_key();
+        let file = std::io::BufReader::new(std::fs::File::open(&path).unwrap());
+        let said = vauban_audit::worm::verify_chain([file], &key).unwrap();
+        assert_eq!((said.report.events, said.report.unsealed), (3, 0));
+        for n in 0..3 {
+            assert!(
+                matches!(web.recv().unwrap(), Message::AuditAck { timestamp } if timestamp == n)
+            );
+        }
+
+        let src = include_str!("main.rs");
+        let prod = src.split("#[cfg(test)]\nmod tests {").next().unwrap();
+        let (_, lp) = prod.split_once("fn main_loop(").unwrap();
+        let lp = lp.split("\n}\n").next().unwrap();
+        assert_eq!(lp.matches("return Ok(())").count(), 2);
+        assert_eq!(lp.matches("close_log(").count(), 2);
+        assert!(
+            !prod.contains("seal(key, timestamp)"),
+            "one clock for every line"
+        );
+    }
+
+    /// After a failed write, events are refused until another segment is
+    /// there; the next one goes on from the last confirmed line.
+    #[test]
+    fn attack_a_failed_write_is_refused_until_a_new_segment() {
+        let (web, web_side) = IpcChannel::pair().unwrap();
+        let (supervisor, broker) = IpcChannel::pair().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.jsonl");
+        std::fs::write(&path, "").unwrap();
+        // Opened to be read: every write fails.
+        let mut state = logging_to(std::fs::File::open(&path).unwrap());
+        route_audit_event(&web_side, &broker, None, &mut state, event(1), "web").unwrap();
+        assert!(matches!(web.recv().unwrap(), Message::AuditNack { .. }));
+        // No supervisor to ask: refused, and nothing is written.
+        route_audit_event(&web_side, &broker, None, &mut state, event(2), "web").unwrap();
+        assert!(matches!(web.recv().unwrap(), Message::AuditNack { .. }));
+        assert_eq!(state.events_persisted, 0);
+
+        let (ours, theirs) = shared::ipc::socketpair_for_fd_passing().unwrap();
+        let next = dir.path().join("b.jsonl");
+        let file = std::fs::File::create(&next).unwrap();
+        let answer = std::thread::spawn(move || {
+            let asked = supervisor.recv().unwrap();
+            let Message::AuditLogFileRequest { request_id, .. } = asked else {
+                panic!("{asked:?}");
+            };
+            shared::ipc::send_fd(ours.as_raw_fd(), file.as_raw_fd()).unwrap();
+            supervisor
+                .send(&Message::AuditLogFileResponse {
+                    request_id,
+                    success: true,
+                    error: None,
+                })
+                .unwrap();
+            (supervisor, ours)
+        });
+        // Not asked again at once.
+        let waited = Instant::now() + SEGMENT_RETRY;
+        while Instant::now() < waited {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let fd = Some(theirs.as_raw_fd());
+        route_audit_event(&web_side, &broker, fd, &mut state, event(3), "web").unwrap();
+        drop(answer.join().unwrap());
+        assert!(matches!(
+            web.recv().unwrap(),
+            Message::AuditAck { timestamp: 3 }
+        ));
+        let text = std::fs::read_to_string(&next).unwrap();
+        assert_eq!(text.lines().count(), 1);
+        assert!(text.contains("\"seq\":0"));
+    }
     use proptest::prelude::*;
     use shared::messages::AuditEventType;
     use std::net::{IpAddr, Ipv4Addr};
@@ -2736,12 +3077,14 @@ mod tests {
 
         let handle = std::thread::spawn(move || {
             let msg = sup_ch.recv().unwrap();
-            assert!(matches!(msg, Message::AuditLogFileRequest { .. }));
+            let Message::AuditLogFileRequest { request_id, .. } = msg else {
+                panic!("{msg:?}");
+            };
             let file = tempfile::tempfile().unwrap();
             send_fd(sup_fd.as_raw_fd(), file.as_raw_fd()).unwrap();
             sup_ch
                 .send(&Message::AuditLogFileResponse {
-                    request_id: 0,
+                    request_id,
                     success: true,
                     error: None,
                 })
@@ -2749,7 +3092,7 @@ mod tests {
         });
 
         let mut state = ServiceState {
-            segment_counter: now_secs(),
+            segment_counter: now_millis(),
             ..ServiceState::default()
         };
         open_initial_worm_segment(&audit_ch, Some(audit_fd_raw), &mut state).unwrap();
@@ -2789,7 +3132,7 @@ mod tests {
         let (audit_ch, _sup_ch) = IpcChannel::pair().unwrap();
         let (fd_sock, _peer) = shared::ipc::socketpair_for_fd_passing().unwrap();
         let mut state = ServiceState {
-            segment_counter: now_secs(),
+            segment_counter: now_millis(),
             ..ServiceState::default()
         };
         let start = Instant::now();

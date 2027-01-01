@@ -110,13 +110,22 @@ pub async fn run_cleanup_pass(state: &AppState, idle_timeout_secs: u64) {
     // schedule a recording-hydration enqueue for each one (issue #29
     // v1.4 PRIMARY path).
     match terminate_expired_proxy_sessions(db_pool).await {
-        Ok(ids) => {
-            if !ids.is_empty() {
+        Ok(ended) => {
+            if !ended.is_empty() {
                 info!(
-                    terminated = ids.len(),
+                    terminated = ended.len(),
                     "Terminated expired proxy sessions (max_session_duration)"
                 );
+                let ids: Vec<i32> = ended.iter().map(|(id, _)| *id).collect();
                 enqueue_hydration_for(state, &ids);
+                for (_, session) in &ended {
+                    crate::services::session_termination::audit_cut(
+                        state,
+                        *session,
+                        "max_session_duration",
+                        true,
+                    );
+                }
             }
         }
         Err(e) => error!(error = %e, "Failed to terminate expired proxy sessions"),
@@ -321,13 +330,15 @@ async fn cleanup_expired_api_keys(db_pool: &DbPool) -> Result<usize, String> {
 /// to "terminated" status. Returns the IDs of the rows actually
 /// transitioned so the caller can schedule a recording-hydration enqueue
 /// for each (issue #29 v1.4 PRIMARY path).
-async fn terminate_expired_proxy_sessions(db_pool: &DbPool) -> Result<Vec<i32>, String> {
+async fn terminate_expired_proxy_sessions(
+    db_pool: &DbPool,
+) -> Result<Vec<(i32, uuid::Uuid)>, String> {
     use diesel_async::RunQueryDsl;
 
     let mut conn = db_pool.get().await.map_err(|e| e.to_string())?;
     let now = Utc::now();
 
-    let terminated_ids: Vec<i32> = diesel::update(
+    let terminated: Vec<(i32, uuid::Uuid)> = diesel::update(
         proxy_sessions::table
             .filter(proxy_sessions::status.eq("active"))
             // The MCP proxy and the policy recheck end an expired MCP visit:
@@ -340,12 +351,12 @@ async fn terminate_expired_proxy_sessions(db_pool: &DbPool) -> Result<Vec<i32>, 
         proxy_sessions::disconnected_at.eq(Some(now)),
         proxy_sessions::updated_at.eq(now),
     ))
-    .returning(proxy_sessions::id)
+    .returning((proxy_sessions::id, proxy_sessions::uuid))
     .get_results(&mut conn)
     .await
     .map_err(|e| e.to_string())?;
 
-    Ok(terminated_ids)
+    Ok(terminated)
 }
 
 /// Expire sessions stuck in "connecting" for longer than CONNECTING_TTL_MINUTES.

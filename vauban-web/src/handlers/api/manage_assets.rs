@@ -348,15 +348,14 @@ pub async fn create_asset(
         assets_table::created_by_api_key_uuid.eq(caller.key_uuid),
     );
 
-    // An MCP server joins its groups like on the group page: their rules
-    // are cleaned, then each join is in the audit log before it is made,
+    // An asset joins its groups like on the group page: the rules of those
+    // an MCP server joins are cleaned, then each join is in the audit log before it is made,
     // with no connection held meanwhile.
-    // So is the server itself.
+    // So is the asset itself.
     let mut joins = Vec::new();
-    let server = (new_asset.asset_type == AssetType::Mcp).then(|| {
-        RuleChange::server_created(new_uuid, &made_name, &user.uuid).over_the_api(caller.key_uuid)
-    });
-    if let Some(server) = &server {
+    let server =
+        RuleChange::server_created(new_uuid, &made_name, &user.uuid).over_the_api(caller.key_uuid);
+    {
         use crate::schema::asset_groups;
         let groups: Vec<(i32, Uuid)> = asset_groups::table
             .filter(asset_groups::id.eq_any(&group_ids))
@@ -370,13 +369,13 @@ pub async fn create_asset(
             .await
             .map_err(|sentence| AppError::Unavailable {
                 sentence,
-                cause: "audit did not confirm an MCP server".into(),
+                cause: "audit did not confirm an asset".into(),
             })?;
         let announced = announce_joins(
             &state,
             &mut joins,
             &groups,
-            new_asset.uuid,
+            (new_asset.uuid, new_asset.asset_type),
             (&user.uuid, caller),
         )
         .await;
@@ -436,30 +435,12 @@ pub async fn create_asset(
         .await;
 
     let asset = match inserted {
-        Ok(asset) => {
-            if server.is_none() {
-                let line = serde_json::json!({
-                    "asset": new_uuid,
-                    "name": made_name,
-                    "via": "api",
-                    "api_key_id": caller.key_uuid,
-                });
-                let event = crate::ipc::AuditEvent::new(
-                    shared::messages::AuditEventType::AssetCreated,
-                    line.to_string(),
-                );
-                crate::services::emit_audit(&state, event.user(user.uuid.clone()));
-            }
-            asset
-        }
+        Ok(asset) => asset,
         Err(e) => {
-            let Some(server) = server else {
-                return Err(e);
-            };
             drop(conn);
             let unknown = || AppError::Unavailable {
                 sentence: ASSET_CHANGE_UNKNOWN,
-                cause: format!("MCP server perhaps created: {e}"),
+                cause: format!("asset perhaps created: {e}"),
             };
             match server.fate(&state, &e).await {
                 Fate::Made(()) => {
@@ -477,7 +458,7 @@ pub async fn create_asset(
                     if answer_lost_in(&e) {
                         return Err(AppError::Unavailable {
                             sentence: "Database unavailable",
-                            cause: format!("MCP server not created: {e}"),
+                            cause: format!("asset not created: {e}"),
                         });
                     }
                     return Err(e);
@@ -506,22 +487,24 @@ fn name_fits(stored: &str) -> bool {
 const NAME_TOO_LONG: &str =
     "The name is too long: 100 characters at most, where `&`, `<` and `>` count for four or five.";
 
-/// Announce that the MCP server `asset` joins each of `groups`; `joins`
+/// Announce that the asset joins each of `groups`; `joins`
 /// keeps the lines confirmed.
 async fn announce_joins(
     state: &AppState,
     joins: &mut Vec<RuleChange>,
     groups: &[(i32, Uuid)],
-    asset: Uuid,
+    (asset, kind): (Uuid, AssetType),
     (actor, caller): (&str, ApiCaller),
 ) -> AppResult<()> {
     for (group_id, group) in groups {
-        crate::services::mcp_rule_prune::prune_before_join(state, *group_id)
-            .await
-            .map_err(|cause| AppError::Unavailable {
-                sentence: crate::handlers::web::JOIN_PRUNE_FAILED_MESSAGE,
-                cause,
-            })?;
+        if kind == AssetType::Mcp {
+            crate::services::mcp_rule_prune::prune_before_join(state, *group_id)
+                .await
+                .map_err(|cause| AppError::Unavailable {
+                    sentence: crate::handlers::web::JOIN_PRUNE_FAILED_MESSAGE,
+                    cause,
+                })?;
+        }
         let change = RuleChange::server_group(true, &group.to_string(), &asset.to_string(), actor)
             .over_the_api(caller.key_uuid);
         change
@@ -529,7 +512,7 @@ async fn announce_joins(
             .await
             .map_err(|sentence| AppError::Unavailable {
                 sentence,
-                cause: "audit did not confirm an MCP server joining a group".into(),
+                cause: "audit did not confirm an asset joining a group".into(),
             })?;
         joins.push(change);
     }
@@ -935,7 +918,7 @@ pub async fn update_asset(
             } else {
                 return AppError::Unavailable {
                     sentence: $said,
-                    cause: format!("MCP server not moved: {}", $said),
+                    cause: format!("asset not changed: {}", $said),
                 }
                 .into_response();
             }
@@ -943,7 +926,7 @@ pub async fn update_asset(
     }
     let stamp = Utc::now();
     let change = if mcp_upstream_moved {
-        Some(RuleChange::server_moved(
+        RuleChange::server_moved(
             &crate::services::mcp_session::mcp_upstream_change_details(
                 &existing,
                 &new_hostname,
@@ -951,13 +934,11 @@ pub async fn update_asset(
                 &new_connection_config,
             ),
             &user.uuid,
-        ))
+        )
     } else {
-        (existing.asset_type == AssetType::Mcp).then(|| {
-            RuleChange::server_edited(asset_uuid, (existing.updated_at, stamp), &user.uuid)
-        })
+        RuleChange::server_edited(asset_uuid, (existing.updated_at, stamp), &user.uuid)
     };
-    let change = change.map(|change| change.over_the_api(caller.key_uuid));
+    let change = change.over_the_api(caller.key_uuid);
 
     let sanitized_description = sanitized_description.or(existing.description);
 
@@ -968,10 +949,9 @@ pub async fn update_asset(
     // live user row) collapses to the muted em-dash on render.
     let actor_id = crate::services::audit_authors::resolve_actor_id(&mut conn, &user.uuid).await;
 
-    // Every edit of an MCP server is in the audit log first, with no
-    // connection held meanwhile: where the agents' calls go, and the secret
-    // Vauban signs in with.
-    if let Some(change) = &change {
+    // Every edit of an asset is in the audit log first, with no connection
+    // held meanwhile: where sessions go, and the secret Vauban signs in with.
+    {
         drop(conn);
         if let Err(said) = change.announce(&state).await {
             unavailable!(said);
@@ -1034,7 +1014,7 @@ pub async fn update_asset(
             })
         })
         .await;
-    if let (Err(e), Some(change)) = (&written, &change) {
+    if let Err(e) = &written {
         // The audit takes its time: no connection waits for it.
         drop(conn);
         let made = change.fate(&state, e).await;
@@ -1106,11 +1086,11 @@ pub async fn update_asset(
         Err(e) => {
             tracing::error!("Database error updating asset: {}", e);
             // Refused for good, the same request is refused again.
-            if change.is_some() && answer_lost_in(&e) {
+            if answer_lost_in(&e) {
                 unavailable!("Database unavailable");
             }
             // The database's own refusal is not the caller's mistake.
-            if change.is_some() && !is_htmx {
+            if !is_htmx {
                 return e.into_response();
             }
             handle_error!(
@@ -1137,18 +1117,6 @@ pub async fn update_asset(
         }
     }
 
-    if change.is_none() {
-        let line = serde_json::json!({
-            "asset": asset_uuid,
-            "via": "api",
-            "api_key_id": caller.key_uuid,
-        });
-        let event = crate::ipc::AuditEvent::new(
-            shared::messages::AuditEventType::AssetUpdated,
-            line.to_string(),
-        );
-        crate::services::emit_audit(&state, event.user(user.uuid.clone()));
-    }
     let detail = detail_of(&mut conn, asset.clone()).await;
     // Given back before the visits are cut: each cut takes its own.
     drop(conn);
@@ -1403,10 +1371,14 @@ fn audit_pin(
         return;
     };
     let (outcome, fingerprint) = match pinned {
+        // Announced before it was written.
+        Ok(("pinned", _)) => return,
         Ok((outcome, answer)) => (
             *outcome,
             answer.get("fingerprint").or(answer.get("new_fingerprint")),
         ),
+        // Nothing was asked of the audit log twice: it said no.
+        Err(AppError::Unavailable { .. }) => return,
         Err(AppError::Ipc(_)) => ("unreachable", None),
         Err(AppError::Validation(_) | AppError::Conflict(_)) => ("refused", None),
         Err(_) => ("failed", None),
@@ -1551,6 +1523,32 @@ pub async fn fetch_ssh_host_key_api(
         );
     }
     pinned.map(|(_, answer)| Json(answer).into_response())
+}
+
+/// Announce who the asset is from now on, before the pin is written. Hold no
+/// connection.
+async fn announce_pin(
+    state: &AppState,
+    user: &AuthUser,
+    caller: ApiCaller,
+    (asset, anchor): (Uuid, &'static str),
+    (fingerprint, expected): (&str, Option<&str>),
+) -> AppResult<crate::services::announced::Announced> {
+    let details = connection_test::details(
+        caller,
+        asset,
+        serde_json::json!({
+            "anchor": anchor,
+            "outcome": "pinned",
+            "fingerprint": fingerprint,
+            "expected_fingerprint": expected
+                .filter(|f| crate::services::pin_shape::is_fingerprint(f)),
+        }),
+    );
+    let kind = shared::messages::AuditEventType::AssetAnchorPinned;
+    crate::services::announced::Announced::one(state, kind, details, &user.uuid)
+        .await
+        .map_err(crate::services::announced::unavailable)
 }
 
 /// The work of [`fetch_ssh_host_key_api`]: what happened, for the audit log, and the
@@ -1725,7 +1723,30 @@ async fn pin_ssh_host_key(
     // When the key changes, the SQL assets that use this asset as
     // their gateway are re-versioned in the same transaction.
     let key_changes = stored_host_key.as_deref() != Some(host_key.as_str());
-    if provision_scope::store_pin(&mut conn, &asset, &patch, key_changes, caller).await? != 1 {
+    drop(conn);
+    let announced = announce_pin(
+        state,
+        user,
+        caller,
+        (asset_uuid, "ssh_host_key"),
+        (&fingerprint, expected_new),
+    )
+    .await?;
+    let stored = match state.db_pool.get().await {
+        Ok(mut conn) => {
+            provision_scope::store_pin(&mut conn, &asset, &patch, key_changes, caller).await
+        }
+        Err(e) => {
+            announced.not_done();
+            return Err(AppError::Internal(anyhow::anyhow!("DB error: {}", e)));
+        }
+    };
+    match &stored {
+        Ok(1) => announced.done(),
+        Ok(_) => announced.not_done(),
+        Err(e) => announced.failed(e),
+    }
+    if stored? != 1 {
         return Err(AppError::Conflict(
             crate::models::asset::PIN_CHANGED_MESSAGE.to_string(),
         ));
@@ -2033,7 +2054,28 @@ async fn pin_rdp_server_cert(
         .expecting("rdp_server_cert_spki", stored_spki.as_deref())
         .at_address(&asset.hostname, asset.port)
         .stamped_by(actor_id);
-    if provision_scope::store_pin(&mut conn, &asset, &patch, false, caller).await? != 1 {
+    drop(conn);
+    let announced = announce_pin(
+        state,
+        user,
+        caller,
+        (asset_uuid, "rdp_server_cert"),
+        (&fingerprint, expected_new),
+    )
+    .await?;
+    let stored = match state.db_pool.get().await {
+        Ok(mut conn) => provision_scope::store_pin(&mut conn, &asset, &patch, false, caller).await,
+        Err(e) => {
+            announced.not_done();
+            return Err(AppError::Internal(anyhow::anyhow!("DB error: {}", e)));
+        }
+    };
+    match &stored {
+        Ok(1) => announced.done(),
+        Ok(_) => announced.not_done(),
+        Err(e) => announced.failed(e),
+    }
+    if stored? != 1 {
         return Err(AppError::Conflict(
             crate::models::asset::PIN_CHANGED_MESSAGE.to_string(),
         ));

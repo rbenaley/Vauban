@@ -1,5 +1,5 @@
 //! The deletion of an access rule, or of a group its rules go with, never
-//! takes an MCP rule the audit log did not announce: the versions it has are
+//! takes a rule the audit log did not announce: the versions it has are
 //! compared with the rules that would go, in the transaction that deletes.
 
 use diesel::prelude::*;
@@ -20,23 +20,20 @@ pub enum Going {
     AssetGroup(Uuid),
 }
 
-/// A rule that would go: its uuid, its version and its protocols.
-type GoingRule = (Uuid, chrono::DateTime<chrono::Utc>, Vec<Option<String>>);
+/// A rule that would go: its uuid and its version.
+type GoingRule = (Uuid, chrono::DateTime<chrono::Utc>);
 
-/// Whether every rule that would go and grants MCP is in `announced`, in that version. The other rules do not count.
+/// Whether every rule that would go is in `announced`, in that version.
 fn all_announced(going: &[GoingRule], announced: &[AnnouncedRule]) -> bool {
-    going
-        .iter()
-        .filter(|(_, _, protocols)| protocols.iter().flatten().any(|p| p == "mcp"))
-        .all(|(uuid, version, _)| {
-            announced
-                .iter()
-                .any(|a| a.uuid == uuid.to_string() && a.updated_at == version.to_rfc3339())
-        })
+    going.iter().all(|(uuid, version)| {
+        announced
+            .iter()
+            .any(|a| a.uuid == uuid.to_string() && a.updated_at == version.to_rfc3339())
+    })
 }
 
 /// Delete `going`; how many rows it was. [`RuleToolsError::Changed`], and
-/// nothing deleted, when an MCP rule that is not in `announced` would go.
+/// nothing deleted, when a rule that is not in `announced` would go.
 /// The rule writes wait: none appears in between.
 pub async fn delete_announced(
     conn: &mut DbConnection,
@@ -48,11 +45,7 @@ pub async fn delete_announced(
         async move {
             lock_rule_tools(conn).await?;
             let mut rules = access_rules::table
-                .select((
-                    access_rules::uuid,
-                    access_rules::updated_at,
-                    access_rules::allowed_protocols,
-                ))
+                .select((access_rules::uuid, access_rules::updated_at))
                 .into_boxed();
             rules = match going {
                 Going::Rule(uuid) => rules.filter(access_rules::uuid.eq(uuid)),
@@ -104,23 +97,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_an_mcp_rule_announced_in_its_version_may_go() {
+    fn attack_a_rule_not_announced_in_its_version_is_rejected() {
         let at = chrono::Utc::now();
-        let (mcp, ssh) = (Uuid::new_v4(), Uuid::new_v4());
-        let rule = |uuid, p: &str| (uuid, at, vec![Some(p.to_string())]);
+        let (one, two) = (Uuid::new_v4(), Uuid::new_v4());
         let said = |uuid: Uuid, at: chrono::DateTime<chrono::Utc>| AnnouncedRule {
             uuid: uuid.to_string(),
             updated_at: at.to_rfc3339(),
         };
-        let going = [rule(mcp, "mcp"), rule(ssh, "ssh")];
+        let going = [(one, at), (two, at)];
         assert!(all_announced(&[], &[]));
-        assert!(all_announced(&going[1..], &[]), "no MCP rule goes");
-        assert!(all_announced(&going, &[said(mcp, at)]));
+        assert!(all_announced(&going, &[said(two, at), said(one, at)]));
         assert!(!all_announced(&going, &[]), "not announced");
-        assert!(!all_announced(&going, &[said(ssh, at)]), "another one");
+        assert!(!all_announced(&going, &[said(one, at)]), "one of two");
         let before = at - chrono::Duration::milliseconds(1);
         assert!(
-            !all_announced(&going, &[said(mcp, before)]),
+            !all_announced(&going[..1], &[said(one, before)]),
             "changed since"
         );
     }

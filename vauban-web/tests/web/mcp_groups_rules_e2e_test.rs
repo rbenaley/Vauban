@@ -235,11 +235,11 @@ async fn attack_a_refused_group_deletion_takes_no_tool_away() {
     test_db::cleanup(&mut conn).await;
 }
 
-/// A group without an MCP server is not concerned: it is emptied first, as
-/// it always was, whatever becomes of the deletion.
+/// A group is never emptied before it is deleted, whatever it holds: a
+/// deletion that fails leaves it as it was.
 #[tokio::test]
 #[serial]
-async fn e2e_a_group_without_an_mcp_server_is_deleted_as_before() {
+async fn attack_a_deletion_that_fails_leaves_the_group_its_assets() {
     let app = TestApp::spawn().await;
     let f = fixture(app, "gr_ssh").await;
     let mut conn = app.get_conn().await;
@@ -264,7 +264,7 @@ async fn e2e_a_group_without_an_mcp_server_is_deleted_as_before() {
         .get_result(&mut conn)
         .await
         .unwrap();
-    assert_eq!(members, 0);
+    assert_eq!(members, 1);
     test_db::cleanup(&mut conn).await;
 }
 
@@ -483,11 +483,11 @@ async fn e2e_a_rule_changed_over_the_api_is_audited_whole() {
     test_db::cleanup(&mut conn).await;
 }
 
-/// A rule of another protocol changed through the API is answered as it was
-/// and leaves no new line: only the MCP rule made last is in the log.
+/// A rule of another protocol changed through the API leaves the lines an MCP
+/// rule leaves, and says it came through the API.
 #[tokio::test]
 #[serial]
-async fn e2e_a_rule_without_mcp_is_changed_over_the_api_as_before() {
+async fn e2e_a_rule_without_mcp_is_audited_over_the_api() {
     let app = TestApp::spawn().await;
     let f = fixture(app, "gr_api_ssh").await;
     let api = Api::new(app, &f);
@@ -528,22 +528,21 @@ async fn e2e_a_rule_without_mcp_is_changed_over_the_api_as_before() {
         .await;
     assert!(r.status_code().is_success());
 
-    make("mcp", 60).await;
+    // Announced, then named once it exists.
     let made = api.lines(AuditEventType::AccessRuleCreated, 2).await;
-    assert!(made.iter().all(|l| l["name"] == "mcp rule"), "{made:?}");
-    let of_rules = api
-        .log
-        .lock()
-        .unwrap()
-        .iter()
-        .filter(|(t, _)| {
-            matches!(
-                t,
-                AuditEventType::AccessRuleUpdated | AuditEventType::AccessRuleDeleted
-            )
-        })
-        .count();
-    assert_eq!(of_rules, 0);
+    assert!(
+        made[0]["rule"].is_null() && made[1]["rule"] == id.as_str(),
+        "{made:?}"
+    );
+    for of in [
+        AuditEventType::AccessRuleUpdated,
+        AuditEventType::AccessRuleDeleted,
+    ] {
+        let said = api.lines(of, 1).await;
+        assert_eq!(said[0]["rule"], id.as_str());
+        assert_eq!(said[0]["via"], "api");
+        assert!(said[0].get("applied").is_none());
+    }
     test_db::cleanup(&mut conn).await;
 }
 

@@ -240,6 +240,19 @@ pub async fn decided_by(state: &AppState, actor_uuid: &str) -> Option<i32> {
     }
 }
 
+/// `reason` of a session its user or an administrator ended by name: who did
+/// it is in the line of the action.
+pub const REASON_USER_TERMINATED: &str = "user_terminated";
+
+/// The audit line of a session that was cut with something else: an account,
+/// a right, an asset, the end of its time. `automatic`: no person decided it.
+pub fn audit_cut(state: &AppState, session: uuid::Uuid, reason: &str, automatic: bool) {
+    let details = serde_json::json!({ "reason": reason, "automatic": automatic });
+    let kind = shared::messages::AuditEventType::SessionTerminated;
+    let line = crate::ipc::AuditEvent::new(kind, details.to_string());
+    crate::services::audit::correct_apart(state, line.session(session.to_string()));
+}
+
 /// Terminate one live proxy session. Returns the updated row.
 ///
 /// `reason` flows into the IACS terminate IPC and the per-session WS
@@ -396,6 +409,13 @@ async fn terminate_here(
             updated_session.id,
             std::time::Duration::from_secs(state.config.recording.hydration_enqueue_delay_secs),
         ));
+    }
+
+    // A cut nobody asked for on the session itself leaves its own line, sent
+    // again until it is written: the session ended whatever the audit said.
+    // An MCP visit has its decision (`record_mcp_cut`).
+    if updated_session.session_type != SessionType::Mcp && reason != REASON_USER_TERMINATED {
+        audit_cut(state, updated_session.uuid, reason, decided_by.is_none());
     }
 
     // Operators watching this session are cut now, not at their next

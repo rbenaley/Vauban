@@ -2941,8 +2941,8 @@ self-describing record per line. Two record kinds share one envelope
   a size threshold, on segment rotation, and on drain/shutdown.
 
 Segments are obtained from the supervisor's append-only broker
-(`AuditLogFileRequest`/`Response`, opened `O_APPEND | O_CREAT`, **never**
-`O_TRUNC`) and are confined under the dedicated audit tree (`[audit] log_path`,
+(`AuditLogFileRequest`/`Response`, opened `O_APPEND | O_CREAT | O_EXCL`:
+a segment belongs to one run of the service, and its name is never reused) and are confined under the dedicated audit tree (`[audit] log_path`,
 e.g. `/var/vauban/audit/`) with a strict
 `^[0-9]{4}/[0-9]{2}/audit-[0-9]+\.jsonl$` name validation that rejects `..`
 (this also closes the path-traversal finding for the audit path).
@@ -3008,20 +3008,59 @@ to an unsigned hash chain with a `warn!`; `Required` mode fails closed.
 
 If persistence fails (no segment, broker failure, write error), the audit
 service replies `AuditNack` (never a silent `AuditAck`), bumps the
-`events_failed` anomaly counter, and `warn!`s. On the web side, critical
-producers (`emit_audit_critical`) treat an `AuditNack`/timeout as an error and
-fail the operation; fire-and-forget producers drop the event with an `error!`
-if their bounded queue is saturated, so a flood never blocks the request path.
+`events_failed` anomaly counter, and `warn!`s. Nothing of a refused line stays
+in memory. The segment where the write failed is abandoned: every event is
+refused until the supervisor gives a new one, which continues from the last
+confirmed line.
+
+Each producer has a writer of its own for the answers
+([`shared/src/pipe_writer.rs`](../../shared/src/pipe_writer.rs), 1 MiB at
+most): a service that does not read its answers loses them, and stops nobody
+else. The service ends with a seal, whichever way its loop ends, after the last
+events vauban-web had sent.
+
+On the web side:
+
+- **An administrator's action is announced before it is done**
+  ([`services/announced.rs`](../../vauban-web/src/services/announced.rs), and
+  `RuleChange` for rules, groups and assets). The log does not confirm the
+  line: nothing is done, removals included, and the page says so (503 over the
+  API). Announced and not done, a second line says `applied: false`. When
+  nobody can tell, it says `applied: null`, `reason: outcome_unknown`.
+- **Three things are never held back**: cutting a session, logging out, and
+  what Vauban takes away by itself (periodic check, directory). Their line
+  follows, and is sent again until it is written.
+- An announced action runs on a task of its own (`middleware/run_to_end.rs`):
+  a browser that leaves never stops it halfway.
+- vauban-web does not start without its audit channel.
+- The commands of an operator (`vauban-supervisor` command line) that create an
+  account or reset a password or an MFA secret are announced the same way
+  (`ipc/admin.rs`, `via: cli`).
+- Producers of events nobody decided (`emit_audit`) drop the event with an
+  `error!` when their bounded queue is full.
 
 ### 16.6 Offline verification
 
-`vauban-audit verify --pubkey <signing_key.pub> <path>` replays a segment
-from genesis, recomputing every hash, checking sequence continuity, and
+`vauban-audit verify --pubkey <signing_key.pub> <segment>...` replays
+segments in the order they were written, recomputing every hash, checking sequence continuity, and
 verifying each Ed25519 seal against the **out-of-band** verifying key
 (the `.pub` written by `vauban-vault seal-audit-key`). The in-band
 `pubkey` field is compared to that pin; a rewritten file with a fresh
 keypair is `PubkeyMismatch`, not `OK`. The CLI refuses to run without
-`--pubkey`. The unit tests in
+`--pubkey`. A segment that continues another one is verified after it: give
+both. The report also says:
+
+- `WARNING: n event(s) after the last seal`: no signature covers them, and
+  later ones may have been removed. Expected of the segment in use, and after
+  a crash;
+- `WARNING: a run of the service ends at next_seq=n, head=...`: each run
+  begins a chain of its own. Nothing ties it to the next one: what was cut at
+  its end, or a whole run taken away, shows nowhere else. Compare with a copy
+  of the segments kept elsewhere;
+- `NOTE: n segment(s) end with a line that could not be written`: a disk
+  failed, and the sender was told so.
+
+The unit tests in
 [`vauban-audit/src/worm.rs`](../../vauban-audit/src/worm.rs)
 exercise build/verify round-trips, byte flips, line deletion, reordering,
 seal verification, and inter-segment chain continuity; the

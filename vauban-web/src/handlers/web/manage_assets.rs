@@ -29,6 +29,7 @@
 use super::rule_form::named_texts;
 use super::*;
 use crate::models::asset::{Asset, AssetStatus, AssetType};
+use crate::services::announced::Announced;
 use crate::services::asset_credentials::{KeyPair, apply_mcp_transport, seal, seal_failure};
 use crate::services::mcp_lost_answer::{ASSET_CHANGE_UNKNOWN, Fate};
 use crate::services::mcp_rule_audit::OUTCOME_UNKNOWN;
@@ -592,22 +593,16 @@ pub async fn create_asset_web(
         );
     }
 
-    // An MCP server is in the audit log before it exists.
-    let change = (parsed_asset_type == AssetType::Mcp)
-        .then(|| RuleChange::server_created(new_uuid, &sanitized_name, &auth_user.uuid));
-    let refused = match &change {
-        Some(change) => change.announce(&state).await.err(),
-        None => None,
-    };
+    // An asset is in the audit log before it exists.
+    let change = RuleChange::server_created(new_uuid, &sanitized_name, &auth_user.uuid);
+    let refused = change.announce(&state).await.err();
     let ready = match refused {
         Some(said) => Err((said, "audit_not_confirmed")),
         None => match state.db_pool.get().await {
             Ok(conn) => Ok(conn),
             Err(e) => {
                 tracing::error!(error = %e, "asset not created: no database connection");
-                if let Some(change) = &change {
-                    change.not_written(&state).await;
-                }
+                change.not_written(&state).await;
                 Err((
                     "Database connection error. Please try again.",
                     "not_created",
@@ -672,7 +667,7 @@ pub async fn create_asset_web(
     drop(conn);
 
     let mut why = "not_created";
-    if let (Err(e), Some(change)) = (&result, &change) {
+    if let Err(e) = &result {
         match change.write_failed(&state, e).await {
             Fate::Made(()) => result = Ok(1),
             Fate::Unknown => why = OUTCOME_UNKNOWN,
@@ -691,20 +686,10 @@ pub async fn create_asset_web(
         .await;
     }
     match result {
-        Ok(_) => {
-            if change.is_none() {
-                let line = serde_json::json!({"asset": new_uuid, "name": sanitized_name});
-                let event = crate::ipc::AuditEvent::new(
-                    shared::messages::AuditEventType::AssetCreated,
-                    line.to_string(),
-                );
-                crate::services::emit_audit(&state, event.user(auth_user.uuid.clone()));
-            }
-            flash_redirect(
-                flash.success(format!("Asset '{}' created successfully", sanitized_name)),
-                &format!("/assets/manage/{}", new_uuid),
-            )
-        }
+        Ok(_) => flash_redirect(
+            flash.success(format!("Asset '{}' created successfully", sanitized_name)),
+            &format!("/assets/manage/{}", new_uuid),
+        ),
         Err(diesel::result::Error::DatabaseError(
             diesel::result::DatabaseErrorKind::UniqueViolation,
             _,
@@ -2550,12 +2535,11 @@ pub async fn update_asset_web(
         form.port,
         &connection_config,
     );
-    // Every edit of an MCP server is in the audit log first, with no
-    // connection held meanwhile: where the agents' calls go, whose identity
-    // goes with them, the secret Vauban signs in with.
+    // Every edit of an asset is in the audit log first, with no connection
+    // held meanwhile: where sessions go, and the secret Vauban signs in with.
     let stamp = Utc::now();
     let change = if mcp_upstream_moved {
-        Some(RuleChange::server_moved(
+        RuleChange::server_moved(
             &crate::services::mcp_session::mcp_upstream_change_details(
                 &existing,
                 form.hostname.trim(),
@@ -2563,14 +2547,12 @@ pub async fn update_asset_web(
                 &connection_config,
             ),
             &auth_user.uuid,
-        ))
+        )
     } else {
-        (effective_asset_type == AssetType::Mcp).then(|| {
-            let stamps = (existing.updated_at, stamp);
-            RuleChange::server_edited(asset_uuid, stamps, &auth_user.uuid)
-        })
+        let stamps = (existing.updated_at, stamp);
+        RuleChange::server_edited(asset_uuid, stamps, &auth_user.uuid)
     };
-    if let Some(change) = &change {
+    {
         drop(conn);
         let refused = match change.announce(&state).await {
             Err(said) => Some((said, "audit_not_confirmed")),
@@ -2649,7 +2631,7 @@ pub async fn update_asset_web(
         Err(_) => Some("database_error"),
         Ok(_) => None,
     };
-    if let Some(change) = &change {
+    {
         match &result {
             Ok(0) => change.not_written(&state).await,
             Err(e) => match change.write_failed(&state, e).await {
@@ -2682,14 +2664,6 @@ pub async fn update_asset_web(
             &format!("/assets/manage/{asset_uuid}/edit"),
         ),
         Ok(_) => {
-            if change.is_none() {
-                let line = serde_json::json!({"asset": asset_uuid}).to_string();
-                let event = crate::ipc::AuditEvent::new(
-                    shared::messages::AuditEventType::AssetUpdated,
-                    line,
-                );
-                crate::services::emit_audit(&state, event.user(auth_user.uuid.clone()));
-            }
             if mcp_upstream_moved {
                 crate::services::session_termination::end_visits_on_reconfigured_asset(
                     &state,
@@ -2889,6 +2863,31 @@ pub async fn delete_asset_web(
         }
     }
 
+    // In the audit log first, with no connection held meanwhile.
+    drop(conn);
+    let details = serde_json::json!({"asset": asset_uuid});
+    let kind = shared::messages::AuditEventType::AssetDeleted;
+    let announced = match Announced::one(&state, kind, details, &auth_user.uuid).await {
+        Ok(announced) => announced,
+        Err(said) => {
+            return htmx_or_flash_redirect(
+                &headers,
+                flash.error(said),
+                &format!("/assets/manage/{}", asset_uuid),
+            );
+        }
+    };
+    let mut conn = match state.db_pool.get().await {
+        Ok(conn) => conn,
+        Err(_) => {
+            announced.not_done();
+            return htmx_or_flash_redirect(
+                &headers,
+                flash.error("Database connection error. Please try again."),
+                &format!("/assets/manage/{}", asset_uuid),
+            );
+        }
+    };
     let now = Utc::now();
     // Issue #22 — re-stamp `updated_by_id` on soft-delete: the
     // tombstone's audit pair must reflect the operator that
@@ -2901,6 +2900,7 @@ pub async fn delete_asset_web(
             Ok(groups) => groups,
             Err(e) => {
                 tracing::error!(asset_id, error = %e, "asset delete: asset groups lookup failed");
+                announced.not_done();
                 return htmx_or_flash_redirect(
                     &headers,
                     flash.error("Failed to delete asset. Please try again."),
@@ -2922,28 +2922,20 @@ pub async fn delete_asset_web(
     ))
     .execute(&mut conn)
     .await;
-    // Given back before the visits of an MCP server are ended: each cut
-    // takes its own.
-    let kept = (asset_type_val != AssetType::Mcp).then_some(conn);
+    // Given back before the sessions are ended: each cut takes its own.
+    drop(conn);
     // Without its answer the deletion may have been made: the row says so,
     // and the log names who asked for it.
     let result = match result {
-        Err(e) if asset_type_val == AssetType::Mcp => {
+        Err(e) => {
             let seen = || deletion_seen(&state, asset_id, now);
             let lost = crate::services::mcp_lost_answer::answer_lost(&e);
             match crate::services::mcp_lost_answer::fate("asset deletion", lost, seen).await {
                 Fate::Made(()) => Ok(1),
                 Fate::NotMade => Err(e),
                 Fate::Unknown => {
-                    let line = serde_json::json!({
-                        "asset": asset_uuid, "applied": null, "reason": OUTCOME_UNKNOWN,
-                    });
-                    let line = crate::ipc::AuditEvent::new(
-                        shared::messages::AuditEventType::AssetDeleted,
-                        line.to_string(),
-                    );
-                    let line = line.user(auth_user.uuid.clone());
-                    crate::services::audit::correct_apart(&state, line);
+                    // Dropped, it says nobody knows.
+                    drop(announced);
                     crate::services::mcp_recheck::notify_policy_changed(&state, actor_id).await;
                     return htmx_or_flash_redirect(
                         &headers,
@@ -2957,7 +2949,17 @@ pub async fn delete_asset_web(
     };
 
     match result {
+        // Somebody else deleted it since it was read above.
+        Ok(0) => {
+            announced.not_done();
+            htmx_or_flash_redirect(
+                &headers,
+                flash.error("Asset not found or already deleted"),
+                "/assets/manage",
+            )
+        }
         Ok(_) => {
+            announced.done();
             // The tombstone is committed first so no new visit can open on
             // the asset; then every open visit (live or suspended, any
             // protocol) is ended in the database AND in its proxy. A DB flip
@@ -2986,11 +2988,7 @@ pub async fn delete_asset_web(
                 );
             }
 
-            let cleaning = match kept {
-                Some(conn) => Ok(conn),
-                None => state.db_pool.get().await,
-            };
-            match cleaning {
+            match state.db_pool.get().await {
                 Ok(mut conn) => {
                     // SFTP mandates that point at the asset: revoked, so the
                     // lists stop offering a secret vauban-access would refuse.
@@ -3039,29 +3037,20 @@ pub async fn delete_asset_web(
                 .await;
             }
 
-            let line = crate::ipc::AuditEvent::new(
-                shared::messages::AuditEventType::AssetDeleted,
-                format!(r#"{{"asset":"{}"}}"#, asset_uuid),
-            )
-            .user(auth_user.uuid.clone());
-            if asset_type_val == AssetType::Mcp {
-                // The visits are ended: the audit may take its time, and is
-                // asked again when it refuses.
-                crate::services::audit::correct(&state, line).await;
-            } else {
-                crate::services::emit_audit(&state, line);
-            }
             htmx_or_flash_redirect(
                 &headers,
                 flash.success("Asset deleted successfully"),
                 "/assets/manage",
             )
         }
-        Err(_) => htmx_or_flash_redirect(
-            &headers,
-            flash.error("Failed to delete asset. Please try again."),
-            &format!("/assets/manage/{}", asset_uuid),
-        ),
+        Err(_) => {
+            announced.not_done();
+            htmx_or_flash_redirect(
+                &headers,
+                flash.error("Failed to delete asset. Please try again."),
+                &format!("/assets/manage/{}", asset_uuid),
+            )
+        }
     }
 }
 

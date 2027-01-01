@@ -12,13 +12,15 @@ use crate::handlers::web::access_rules::{
 use crate::handlers::web::rule_form::{
     Draft, draft_of, refused_by_access, rule_state, rule_texts, state_wanted, validity_from_form,
 };
+use crate::services::announced::Announced;
 use crate::templates::secrets::{
     SecretGroupOption, SecretRuleCreateTemplate, SecretRuleDetailData, SecretRuleDetailTemplate,
     SecretRuleEditData, SecretRuleEditTemplate, SecretRuleForm, SecretRuleItem,
     SecretRuleListTemplate,
 };
 use shared::messages::{
-    ASSET_GROUP_KIND_ALL, SECRET_GROUP_KIND_ALL, SecretAccessRuleData, SecretAccessRuleInfo,
+    ASSET_GROUP_KIND_ALL, AuditEventType, SECRET_GROUP_KIND_ALL, SecretAccessRuleData,
+    SecretAccessRuleInfo,
 };
 
 /// Map IPC `GroupOption`s to the rule-editor dropdown options, virtual
@@ -387,17 +389,29 @@ pub async fn create_secret_access_rule_web(
         priority,
     };
 
-    match state
+    let announced = match Announced::one(
+        &state,
+        AuditEventType::SecretAccessRuleCreated,
+        serde_json::json!({"rule": null, "name": sanitized_name, "rule_says": serde_json::to_value(&data).unwrap_or_default(), "requested": true}),
+        &auth_user.uuid,
+    )
+    .await
+    {
+        Ok(said) => said,
+        Err(said) => return flash_redirect(flash.error(said), &new_url),
+    };
+    let created = state
         .access_client
         .create_secret_access_rule(data, Some(auth_user.uuid.clone()))
-        .await
-    {
+        .await;
+    announced.settle(&created);
+    match created {
         Ok(info) => {
             crate::services::emit_audit(
                 &state,
                 crate::ipc::AuditEvent::new(
-                    shared::messages::AuditEventType::SecretAccessRuleCreated,
-                    format!(r#"{{"rule":"{}","name":"{}"}}"#, info.uuid, sanitized_name),
+                    AuditEventType::SecretAccessRuleCreated,
+                    serde_json::json!({"rule": info.uuid, "name": sanitized_name}).to_string(),
                 )
                 .user(auth_user.uuid.clone()),
             );
@@ -764,7 +778,18 @@ pub async fn update_secret_access_rule_web(
         priority,
     };
 
-    match state
+    let announced = match Announced::one(
+        &state,
+        AuditEventType::SecretAccessRuleUpdated,
+        serde_json::json!({"rule": canonical(&uuid_str), "name": sanitized_name, "rule_says": serde_json::to_value(&data).unwrap_or_default()}),
+        &auth_user.uuid,
+    )
+    .await
+    {
+        Ok(said) => said,
+        Err(said) => return flash_redirect(flash.error(said), &typed_url),
+    };
+    let written = state
         .access_client
         .update_secret_access_rule(
             &uuid_str,
@@ -772,17 +797,10 @@ pub async fn update_secret_access_rule_web(
             Some(auth_user.uuid.clone()),
             existing.updated_at,
         )
-        .await
-    {
+        .await;
+    announced.settle(&written);
+    match written {
         Ok(_) => {
-            crate::services::emit_audit(
-                &state,
-                crate::ipc::AuditEvent::new(
-                    shared::messages::AuditEventType::SecretAccessRuleUpdated,
-                    format!(r#"{{"rule":"{}","name":"{}"}}"#, uuid_str, sanitized_name),
-                )
-                .user(auth_user.uuid.clone()),
-            );
             flash_redirect(
                 flash.success(format!("Secret access rule '{}' updated", sanitized_name)),
                 &format!("/vault/secrets/access/{}", uuid_str),
@@ -865,26 +883,35 @@ pub async fn delete_secret_access_rule_web(
         );
     }
 
-    match state
+    // The line says what the rule gave.
+    let says = state
+        .access_client
+        .get_secret_access_rule(&uuid_str)
+        .await
+        .ok()
+        .and_then(|rule| serde_json::to_value(rule).ok());
+    let announced = match Announced::one(
+        &state,
+        AuditEventType::SecretAccessRuleDeleted,
+        serde_json::json!({"rule": canonical(&uuid_str), "rule_says": says}),
+        &auth_user.uuid,
+    )
+    .await
+    {
+        Ok(said) => said,
+        Err(said) => return htmx_or_flash_redirect(&headers, flash.error(said), &detail_url),
+    };
+    let deleted = state
         .access_client
         .delete_secret_access_rule(&uuid_str)
-        .await
-    {
-        Ok(()) => {
-            crate::services::emit_audit(
-                &state,
-                crate::ipc::AuditEvent::new(
-                    shared::messages::AuditEventType::SecretAccessRuleDeleted,
-                    format!(r#"{{"rule":"{}"}}"#, uuid_str),
-                )
-                .user(auth_user.uuid.clone()),
-            );
-            htmx_or_flash_redirect(
-                &headers,
-                flash.success("Secret access rule deleted"),
-                "/vault/secrets/access",
-            )
-        }
+        .await;
+    announced.settle(&deleted);
+    match deleted {
+        Ok(()) => htmx_or_flash_redirect(
+            &headers,
+            flash.success("Secret access rule deleted"),
+            "/vault/secrets/access",
+        ),
         Err(AppError::Ipc(ref msg)) if msg.to_lowercase().contains("not found") => {
             htmx_or_flash_redirect(
                 &headers,

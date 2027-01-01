@@ -48,7 +48,7 @@ fn inv_timed_broker_helpers_exist() {
     let main = main_rs();
     for needle in [
         "fn recv_from_supervisor_until",
-        "fn recv_fd_timed",
+        "recv_last_fd(fd_socket, deadline)",
         "fn drain_web_audit_channel",
         "fn request_audit_log_file_from_supervisor",
         "fn request_file_from_supervisor",

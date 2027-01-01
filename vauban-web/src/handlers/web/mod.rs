@@ -384,6 +384,12 @@ pub(crate) fn sanitize(value: &str) -> String {
         .to_string()
 }
 
+/// An identifier of an address as the audit log writes it: one spelling for
+/// every line about one thing.
+pub(crate) fn canonical(uuid: &str) -> String {
+    ::uuid::Uuid::parse_str(uuid).map_or_else(|_| uuid.to_string(), |u| u.to_string())
+}
+
 /// Strip ALL HTML tags from an optional string to prevent stored XSS.
 pub(crate) fn sanitize_opt(value: Option<String>) -> Option<String> {
     value.map(|s| sanitize(&s))

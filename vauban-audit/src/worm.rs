@@ -34,12 +34,16 @@
 //!    the in-band `pubkey` field is compared to the pin and a mismatch
 //!    is [`VerifyError::PubkeyMismatch`]. Truncation *after* the last
 //!    seal remains a known residual (the chain cannot be edited in
-//!    place without breaking hashes).
+//!    place without breaking hashes): a report says how many events no
+//!    seal covers ([`VerifyReport::unsealed`]).
+//! 4. **Failed writes** -- a segment where a write failed is abandoned
+//!    ([`WormLog`]); the next one continues from the last confirmed line,
+//!    and [`verify_chain`] counts what was left.
 //!
 //! The genesis `prev` is 32 zero bytes.
 
 use std::fs::File;
-use std::io::{BufRead, BufWriter, Write};
+use std::io::{BufRead, Cursor, Read, Write};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -85,7 +89,8 @@ struct RecordCore {
     kind: String,
     /// Hex of the previous record's hash (genesis = 64 zeros).
     prev: String,
-    /// Unix timestamp (seconds).
+    /// Unix timestamp, in milliseconds (seconds on the seals of a segment
+    /// written before 1.0.0).
     timestamp: u64,
     // ---- event payload (null on seal records) ----
     event_type: Option<String>,
@@ -122,6 +127,9 @@ pub enum WormError {
     Io(#[from] std::io::Error),
     #[error("worm serialize: {0}")]
     Serialize(#[from] serde_json::Error),
+    /// A write failed in this segment: nothing follows what it may have left.
+    #[error("a write failed in this segment: a new one is needed")]
+    Abandoned,
 }
 
 /// Errors raised while verifying a WORM segment.
@@ -159,6 +167,9 @@ pub struct VerifyReport {
     pub head: [u8; 32],
     /// Highest sequence number seen + 1 (the next expected `seq`).
     pub next_seq: u64,
+    /// Events after the last seal: no signature covers them, so the end of
+    /// the log may have been cut there.
+    pub unsealed: u64,
 }
 
 /// Compute `BLAKE3(prev_hash || canonical_core_bytes)`.
@@ -183,31 +194,58 @@ fn parse_hex32(s: &str) -> Option<[u8; 32]> {
     Some(out)
 }
 
+/// What a segment is written to. A trait, so that a disk that fails can be
+/// played in a test.
+pub trait Segment: Write {
+    /// Force what was written to the disk.
+    fn make_durable(&mut self) -> std::io::Result<()>;
+}
+
+impl Segment for File {
+    fn make_durable(&mut self) -> std::io::Result<()> {
+        self.sync_all()
+    }
+}
+
 /// An append-only WORM segment writer with a running hash chain.
 ///
 /// The writer NEVER truncates: the underlying `File` is opened `O_APPEND` by
 /// the supervisor broker. `prev_hash`/`seq` survive segment rotation so the
 /// chain is continuous across files.
-pub struct WormLog {
-    writer: BufWriter<File>,
+///
+/// Nothing is kept in memory: a line is written in one piece or refused. A
+/// segment where a write failed may end with a part of a line, or with a
+/// line nobody was told is there. It is abandoned: every line is refused
+/// until [`Self::rotate`] gives a new file, which continues from the last
+/// line that was confirmed.
+pub struct WormLog<S: Segment = File> {
+    file: S,
     segment_name: String,
     prev_hash: [u8; 32],
     seq: u64,
     records_in_segment: u64,
+    abandoned: bool,
 }
 
-impl WormLog {
+impl<S: Segment> WormLog<S> {
     /// Open a new segment. `prev_hash`/`start_seq` continue an existing chain
     /// (use [`GENESIS_HASH`] / `0` for a brand-new log).
     #[must_use]
-    pub fn new(file: File, segment_name: String, prev_hash: [u8; 32], start_seq: u64) -> Self {
+    pub fn new(file: S, segment_name: String, prev_hash: [u8; 32], start_seq: u64) -> Self {
         Self {
-            writer: BufWriter::new(file),
+            file,
             segment_name,
             prev_hash,
             seq: start_seq,
             records_in_segment: 0,
+            abandoned: false,
         }
+    }
+
+    /// A write failed here: only [`Self::rotate`] makes the log usable.
+    #[must_use]
+    pub fn is_abandoned(&self) -> bool {
+        self.abandoned
     }
 
     /// Current chain head (hash of the last written record, or genesis).
@@ -237,18 +275,26 @@ impl WormLog {
     /// Write a line, fsync, and advance the chain. Durable before returning so
     /// the caller may ack only after this succeeds (fail-closed contract).
     fn write_line(&mut self, core: RecordCore) -> Result<[u8; 32], WormError> {
+        if self.abandoned {
+            return Err(WormError::Abandoned);
+        }
         let canonical = serde_json::to_vec(&core)?;
         let hash = record_hash(&self.prev_hash, &canonical);
         let line = WormLine {
             core,
             hash: hex32(&hash),
         };
-        let json = serde_json::to_string(&line)?;
-        self.writer.write_all(json.as_bytes())?;
-        self.writer.write_all(b"\n")?;
-        self.writer.flush()?;
+        let mut json = serde_json::to_vec(&line)?;
+        json.push(b'\n');
         // Durability: the ack means "persisted", so force the bytes to disk.
-        self.writer.get_ref().sync_all()?;
+        let written = self
+            .file
+            .write_all(&json)
+            .and_then(|()| self.file.make_durable());
+        if let Err(e) = written {
+            self.abandoned = true;
+            return Err(e.into());
+        }
         self.prev_hash = hash;
         self.seq += 1;
         self.records_in_segment += 1;
@@ -300,12 +346,11 @@ impl WormLog {
     /// Swap to a fresh append-only segment, continuing the chain. The caller
     /// is expected to have sealed the previous segment first (when a signing
     /// key is available).
-    pub fn rotate(&mut self, file: File, segment_name: String) -> Result<(), WormError> {
-        self.writer.flush()?;
-        self.writer = BufWriter::new(file);
+    pub fn rotate(&mut self, file: S, segment_name: String) {
+        self.file = file;
         self.segment_name = segment_name;
         self.records_in_segment = 0;
-        Ok(())
+        self.abandoned = false;
     }
 }
 
@@ -324,100 +369,257 @@ pub fn verify_reader<R: BufRead>(
     start_seq: u64,
     expected: &VerifyingKey,
 ) -> Result<VerifyReport, VerifyError> {
-    let mut prev = start_prev;
-    let mut expected_seq = start_seq;
-    let mut events = 0u64;
-    let mut seals = 0u64;
-    let mut records = 0u64;
+    let start = VerifyReport {
+        records: 0,
+        events: 0,
+        seals: 0,
+        head: start_prev,
+        next_seq: start_seq,
+        unsealed: 0,
+    };
+    let walked = walk(reader, start, expected)?;
+    match walked.torn {
+        Some(line) => Err(VerifyError::Malformed { line }),
+        None => Ok(walked.report),
+    }
+}
 
-    for (idx, line) in reader.lines().enumerate() {
-        let line_no = idx + 1;
-        let raw = line.map_err(|_| VerifyError::Malformed { line: line_no })?;
-        if raw.trim().is_empty() {
-            continue;
+/// What the segments of a log say together.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChainReport {
+    /// Of all the segments; `unsealed` counts the end of every chain.
+    pub report: VerifyReport,
+    /// How many times a log began: once at each start of the service.
+    pub chains: u64,
+    /// Ends of a segment left by a write that failed: a part of a line, or a
+    /// line whose sender was told it was not written. The next segment
+    /// continues from the line before.
+    pub abandoned: u64,
+    /// Where each log but the last ends: its next sequence number and its
+    /// head. Nothing ties a run of the service to the one before: what was
+    /// cut there, or a whole run taken away, shows nowhere else.
+    pub ends: Vec<(u64, [u8; 32])>,
+}
+
+/// Verify `segments`, in the order they were written.
+///
+/// Each one continues the one before, or begins a log (the service
+/// started). The only other thing accepted is the end of a segment that was
+/// abandoned after a failed write: it is counted, and the next segment must
+/// continue from the line before it.
+pub fn verify_chain<R: BufRead>(
+    segments: impl IntoIterator<Item = R>,
+    expected: &VerifyingKey,
+) -> Result<ChainReport, (usize, VerifyError)> {
+    let empty = VerifyReport {
+        records: 0,
+        events: 0,
+        seals: 0,
+        head: GENESIS_HASH,
+        next_seq: 0,
+        unsealed: 0,
+    };
+    // `before`: the report without the last line, when that line may be one
+    // whose sender was told it was not written.
+    let (mut report, mut before, mut torn) = (empty, None::<VerifyReport>, None);
+    let mut given_up = 0;
+    let (mut ends, mut abandoned) = (Vec::new(), 0);
+    // Ends of the chains before the current one.
+    let mut left_unsealed = 0;
+    for (n, mut segment) in segments.into_iter().enumerate() {
+        let first = first_line(&mut segment).map_err(|e| (n, e))?;
+        let begins = serde_json::from_slice::<WormLine>(&first)
+            .ok()
+            .and_then(|line| Some((parse_hex32(&line.core.prev)?, line.core.seq)));
+        if let Some(begins) = begins {
+            torn = None;
+            let given_up = std::mem::take(&mut given_up);
+            if begins == (report.head, report.next_seq) {
+                abandoned += given_up;
+            } else if let Some(earlier) = before.take().filter(|b| begins == (b.head, b.next_seq)) {
+                report = earlier;
+                abandoned += given_up + 1;
+            } else if begins == (GENESIS_HASH, 0) && n > 0 {
+                abandoned += given_up;
+                ends.push((report.next_seq, report.head));
+                left_unsealed += report.unsealed;
+                (report.head, report.next_seq, report.unsealed) = (GENESIS_HASH, 0, 0);
+            }
         }
-        let parsed: WormLine =
-            serde_json::from_str(&raw).map_err(|_| VerifyError::Malformed { line: line_no })?;
+        let whole = Cursor::new(first).chain(segment);
+        let walked = walk(whole, report, expected).map_err(|e| (n, e))?;
+        // A whole line followed by a part of one was confirmed, as the log
+        // went on after it. A segment without a whole line says nothing of
+        // the one before it.
+        match (walked.before, walked.torn) {
+            (Some(_), Some(line)) => {
+                (before, torn) = (None, Some(line));
+                given_up += 1;
+            }
+            (Some(last), None) => before = Some(last),
+            (None, Some(line)) => {
+                torn = Some(line);
+                given_up += 1;
+            }
+            (None, None) => {}
+        }
+        report = walked.report;
+    }
+    if let Some(line) = torn {
+        return Err((usize::MAX, VerifyError::Malformed { line }));
+    }
+    report.unsealed += left_unsealed;
+    Ok(ChainReport {
+        report,
+        chains: ends.len() as u64 + 1,
+        abandoned,
+        ends,
+    })
+}
 
-        // Sequence continuity.
-        if parsed.core.seq != expected_seq {
-            return Err(VerifyError::SequenceGap {
-                line: line_no,
-                expected: expected_seq,
-                got: parsed.core.seq,
+/// The first line that is not blank, with its end. Bytes: a part of a line
+/// may stop inside a character.
+fn first_line(reader: &mut impl BufRead) -> Result<Vec<u8>, VerifyError> {
+    loop {
+        let mut line = Vec::new();
+        let read = reader
+            .read_until(b'\n', &mut line)
+            .map_err(|_| VerifyError::Malformed { line: 1 })?;
+        if read == 0 || !line.trim_ascii().is_empty() {
+            return Ok(line);
+        }
+    }
+}
+
+struct Walked {
+    report: VerifyReport,
+    /// The report before the last line.
+    before: Option<VerifyReport>,
+    /// The last line, when it is not a whole one.
+    torn: Option<usize>,
+}
+
+/// Verify the lines of a segment after those `report` counts.
+fn walk<R: BufRead>(
+    mut reader: R,
+    mut report: VerifyReport,
+    expected: &VerifyingKey,
+) -> Result<Walked, VerifyError> {
+    let (mut before, mut line_no) = (None, 0);
+    loop {
+        let mut raw = Vec::new();
+        line_no += 1;
+        let read = reader
+            .read_until(b'\n', &mut raw)
+            .map_err(|_| VerifyError::Malformed { line: line_no })?;
+        if read == 0 {
+            return Ok(Walked {
+                report,
+                before,
+                torn: None,
             });
         }
-        // Chain link: the record's declared prev must equal the running head.
-        let declared_prev =
-            parse_hex32(&parsed.core.prev).ok_or(VerifyError::Malformed { line: line_no })?;
-        if declared_prev != prev {
-            return Err(VerifyError::BrokenLink { line: line_no });
+        if raw.trim_ascii().is_empty() {
+            continue;
         }
-        // Recompute the hash over the canonical core and compare.
-        let canonical = serde_json::to_vec(&parsed.core)
-            .map_err(|_| VerifyError::Malformed { line: line_no })?;
-        let computed = record_hash(&prev, &canonical);
-        let declared_hash =
-            parse_hex32(&parsed.hash).ok_or(VerifyError::Malformed { line: line_no })?;
-        if computed != declared_hash {
-            return Err(VerifyError::HashMismatch { line: line_no });
-        }
-
-        // Seal-specific cryptographic verification.
-        if parsed.core.kind == KIND_SEAL {
-            let sealed_head = parsed
-                .core
-                .sealed_head
-                .as_deref()
-                .and_then(parse_hex32)
-                .ok_or(VerifyError::MalformedSeal { line: line_no })?;
-            if sealed_head != prev {
-                return Err(VerifyError::SealHeadMismatch { line: line_no });
+        let parsed: WormLine = match serde_json::from_slice(&raw) {
+            Ok(parsed) => parsed,
+            Err(_) if raw.last() != Some(&b'\n') => {
+                return Ok(Walked {
+                    report,
+                    before,
+                    torn: Some(line_no),
+                });
             }
-            let pubkey_b64 = parsed
-                .core
-                .pubkey
-                .as_deref()
-                .ok_or(VerifyError::MalformedSeal { line: line_no })?;
-            let sig_b64 = parsed
-                .core
-                .signature
-                .as_deref()
-                .ok_or(VerifyError::MalformedSeal { line: line_no })?;
-            let pubkey_bytes = BASE64
-                .decode(pubkey_b64)
-                .ok()
-                .and_then(|v| <[u8; 32]>::try_from(v).ok())
-                .ok_or(VerifyError::MalformedSeal { line: line_no })?;
-            if pubkey_bytes != expected.to_bytes() {
-                return Err(VerifyError::PubkeyMismatch { line: line_no });
-            }
-            let sig_bytes = BASE64
-                .decode(sig_b64)
-                .ok()
-                .and_then(|v| <[u8; 64]>::try_from(v).ok())
-                .ok_or(VerifyError::MalformedSeal { line: line_no })?;
-            let sig = Signature::from_bytes(&sig_bytes);
-            expected
-                .verify(&sealed_head, &sig)
-                .map_err(|_| VerifyError::BadSignature { line: line_no })?;
-            seals += 1;
-        } else {
-            events += 1;
-        }
+            Err(_) => return Err(VerifyError::Malformed { line: line_no }),
+        };
+        let next = verify_line(&parsed, line_no, &report, expected)?;
+        before = Some(std::mem::replace(&mut report, next));
+    }
+}
 
-        prev = computed;
-        expected_seq += 1;
-        records += 1;
+/// Verify one line against what comes before it.
+fn verify_line(
+    parsed: &WormLine,
+    line_no: usize,
+    so_far: &VerifyReport,
+    expected: &VerifyingKey,
+) -> Result<VerifyReport, VerifyError> {
+    let (prev, expected_seq) = (so_far.head, so_far.next_seq);
+    let mut next = so_far.clone();
+    // Sequence continuity.
+    if parsed.core.seq != expected_seq {
+        return Err(VerifyError::SequenceGap {
+            line: line_no,
+            expected: expected_seq,
+            got: parsed.core.seq,
+        });
+    }
+    // Chain link: the record's declared prev must equal the running head.
+    let declared_prev =
+        parse_hex32(&parsed.core.prev).ok_or(VerifyError::Malformed { line: line_no })?;
+    if declared_prev != prev {
+        return Err(VerifyError::BrokenLink { line: line_no });
+    }
+    // Recompute the hash over the canonical core and compare.
+    let canonical =
+        serde_json::to_vec(&parsed.core).map_err(|_| VerifyError::Malformed { line: line_no })?;
+    let computed = record_hash(&prev, &canonical);
+    let declared_hash =
+        parse_hex32(&parsed.hash).ok_or(VerifyError::Malformed { line: line_no })?;
+    if computed != declared_hash {
+        return Err(VerifyError::HashMismatch { line: line_no });
     }
 
-    Ok(VerifyReport {
-        records,
-        events,
-        seals,
-        head: prev,
-        next_seq: expected_seq,
-    })
+    // Seal-specific cryptographic verification.
+    if parsed.core.kind == KIND_SEAL {
+        let sealed_head = parsed
+            .core
+            .sealed_head
+            .as_deref()
+            .and_then(parse_hex32)
+            .ok_or(VerifyError::MalformedSeal { line: line_no })?;
+        if sealed_head != prev {
+            return Err(VerifyError::SealHeadMismatch { line: line_no });
+        }
+        let pubkey_b64 = parsed
+            .core
+            .pubkey
+            .as_deref()
+            .ok_or(VerifyError::MalformedSeal { line: line_no })?;
+        let sig_b64 = parsed
+            .core
+            .signature
+            .as_deref()
+            .ok_or(VerifyError::MalformedSeal { line: line_no })?;
+        let pubkey_bytes = BASE64
+            .decode(pubkey_b64)
+            .ok()
+            .and_then(|v| <[u8; 32]>::try_from(v).ok())
+            .ok_or(VerifyError::MalformedSeal { line: line_no })?;
+        if pubkey_bytes != expected.to_bytes() {
+            return Err(VerifyError::PubkeyMismatch { line: line_no });
+        }
+        let sig_bytes = BASE64
+            .decode(sig_b64)
+            .ok()
+            .and_then(|v| <[u8; 64]>::try_from(v).ok())
+            .ok_or(VerifyError::MalformedSeal { line: line_no })?;
+        let sig = Signature::from_bytes(&sig_bytes);
+        expected
+            .verify(&sealed_head, &sig)
+            .map_err(|_| VerifyError::BadSignature { line: line_no })?;
+        next.seals += 1;
+        next.unsealed = 0;
+    } else {
+        next.events += 1;
+        next.unsealed += 1;
+    }
+
+    next.head = computed;
+    next.next_seq += 1;
+    next.records += 1;
+    Ok(next)
 }
 
 /// Parse a vault `.pub` file (standard base64) or a 64-char hex string
@@ -449,7 +651,7 @@ pub enum PinKeyError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::{Cursor, Read, Seek, SeekFrom};
+    use std::io::{Read, Seek, SeekFrom};
 
     fn signing_key() -> SigningKey {
         // Deterministic test seed (NOT used in production; the real seed is
@@ -483,9 +685,7 @@ mod tests {
         if seal {
             log.seal(&signing_key(), 1_700_000_999).unwrap();
         }
-        // Recover the written bytes from the underlying file.
-        log.writer.flush().unwrap();
-        let mut file = log.writer.into_inner().unwrap();
+        let mut file = log.file;
         file.seek(SeekFrom::Start(0)).unwrap();
         let mut buf = Vec::new();
         file.read_to_end(&mut buf).unwrap();
@@ -606,8 +806,7 @@ mod tests {
         let mut log = WormLog::new(tmp, "seg-0".to_string(), GENESIS_HASH, 0);
         log.append_event(&event(0)).unwrap();
         log.seal(&alien, 1_700_000_999).unwrap();
-        log.writer.flush().unwrap();
-        let mut file = log.writer.into_inner().unwrap();
+        let mut file = log.file;
         file.seek(SeekFrom::Start(0)).unwrap();
         let mut buf = Vec::new();
         file.read_to_end(&mut buf).unwrap();
@@ -645,15 +844,14 @@ mod tests {
 
         // Rotate into a fresh file (same WormLog -> chain continues).
         let tmp2 = tempfile::tempfile().unwrap();
-        log.rotate(tmp2, "seg-2".to_string()).unwrap();
+        log.rotate(tmp2, "seg-2".to_string());
         assert_eq!(log.records_in_segment(), 0);
         for i in 3..5 {
             log.append_event(&event(i)).unwrap();
         }
         log.seal(&signing_key(), 1).unwrap();
 
-        log.writer.flush().unwrap();
-        let mut f2 = log.writer.into_inner().unwrap();
+        let mut f2 = log.file;
         f2.seek(SeekFrom::Start(0)).unwrap();
         let mut seg2 = Vec::new();
         f2.read_to_end(&mut seg2).unwrap();
@@ -677,8 +875,7 @@ mod tests {
         let mut stamped = event(1);
         stamped.producer = Some("web".into());
         log.append_event(&stamped).unwrap();
-        log.writer.flush().unwrap();
-        let mut file = log.writer.into_inner().unwrap();
+        let mut file = log.file;
         file.seek(SeekFrom::Start(0)).unwrap();
         let mut buf = String::new();
         file.read_to_string(&mut buf).unwrap();
@@ -831,5 +1028,201 @@ mod tests {
         }
         assert_eq!(web, 24);
         assert_eq!(ssh, 24);
+    }
+
+    /// A disk that takes `room` bytes, then fails; its sync fails when
+    /// `syncs` is false.
+    #[derive(Clone)]
+    struct Disk {
+        bytes: std::rc::Rc<std::cell::RefCell<Vec<u8>>>,
+        room: usize,
+        syncs: bool,
+    }
+
+    impl Disk {
+        fn new(room: usize, syncs: bool) -> Self {
+            Self {
+                bytes: Default::default(),
+                room,
+                syncs,
+            }
+        }
+    }
+
+    impl Write for Disk {
+        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+            let mut bytes = self.bytes.borrow_mut();
+            let fits = data.len().min(self.room - bytes.len());
+            if fits == 0 {
+                return Err(std::io::Error::other("no space left"));
+            }
+            bytes.extend_from_slice(&data[..fits]);
+            Ok(fits)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Segment for Disk {
+        fn make_durable(&mut self) -> std::io::Result<()> {
+            if self.syncs {
+                Ok(())
+            } else {
+                Err(std::io::Error::other("sync failed"))
+            }
+        }
+    }
+
+    fn verified(disks: &[&Disk]) -> Result<ChainReport, (usize, VerifyError)> {
+        let segments = disks.iter().map(|d| Cursor::new(d.bytes.borrow().clone()));
+        verify_chain(segments.collect::<Vec<_>>(), &pin())
+    }
+
+    /// A write that failed leaves nothing in memory that a later line would
+    /// push to the disk: the sender was told it was not recorded.
+    #[test]
+    fn attack_a_refused_event_never_comes_back_with_the_next_one() {
+        let (full, next) = (Disk::new(700, true), Disk::new(usize::MAX, true));
+        let mut log = WormLog::new(full.clone(), "a".into(), GENESIS_HASH, 0);
+        log.append_event(&event(0)).unwrap();
+        assert!(matches!(log.append_event(&event(1)), Err(WormError::Io(_))));
+        let left = full.bytes.borrow().len();
+        for _ in 0..3 {
+            assert!(matches!(
+                log.append_event(&event(2)),
+                Err(WormError::Abandoned)
+            ));
+            assert!(matches!(
+                log.seal(&signing_key(), 1),
+                Err(WormError::Abandoned)
+            ));
+        }
+        assert_eq!(full.bytes.borrow().len(), left, "nothing more is written");
+        log.rotate(next.clone(), "b".into());
+        log.append_event(&event(3)).unwrap();
+        log.seal(&signing_key(), 1).unwrap();
+        let text = String::from_utf8(next.bytes.borrow().clone()).unwrap();
+        assert!(text.contains("user3") && !text.contains("user1"));
+
+        let said = verified(&[&full, &next]).unwrap();
+        assert_eq!((said.abandoned, said.chains), (1, 1));
+        assert_eq!((said.report.events, said.report.unsealed), (2, 0));
+    }
+
+    /// The line may be whole on the disk although its sync failed: the next
+    /// segment goes on from the line before, and the report says so.
+    #[test]
+    fn a_line_whose_sync_failed_is_left_out_of_the_chain() {
+        let (bad, next) = (Disk::new(usize::MAX, false), Disk::new(usize::MAX, true));
+        let first = Disk::new(usize::MAX, true);
+        let mut log = WormLog::new(first.clone(), "a".into(), GENESIS_HASH, 0);
+        log.append_event(&event(0)).unwrap();
+        log.rotate(bad.clone(), "b".into());
+        assert!(log.append_event(&event(1)).is_err());
+        log.rotate(next.clone(), "c".into());
+        log.append_event(&event(2)).unwrap();
+        let said = verified(&[&first, &bad, &next]).unwrap();
+        assert_eq!((said.abandoned, said.report.events), (1, 2));
+        assert_eq!(said.report.unsealed, 2);
+    }
+
+    /// Only the last line of a segment may be given up, and only for the
+    /// segment that follows it.
+    #[test]
+    fn attack_two_lines_removed_between_segments_is_rejected() {
+        let (a, b) = (Disk::new(usize::MAX, true), Disk::new(usize::MAX, true));
+        let mut log = WormLog::new(a.clone(), "a".into(), GENESIS_HASH, 0);
+        for n in 0..3 {
+            log.append_event(&event(n)).unwrap();
+        }
+        log.rotate(b.clone(), "b".into());
+        log.append_event(&event(3)).unwrap();
+        assert!(verified(&[&a, &b]).is_ok());
+        let cut = |keep: usize| {
+            let text = String::from_utf8(a.bytes.borrow().clone()).unwrap();
+            let kept: String = text.lines().take(keep).map(|l| format!("{l}\n")).collect();
+            let disk = Disk::new(usize::MAX, true);
+            disk.bytes.borrow_mut().extend_from_slice(kept.as_bytes());
+            disk
+        };
+        for keep in [0, 1, 2] {
+            assert!(verified(&[&cut(keep), &b]).is_err(), "{keep} lines kept");
+        }
+        // The segments in the wrong order, and one missing.
+        assert!(verified(&[&b, &a]).is_err());
+        assert!(verified(&[&b]).is_err());
+    }
+
+    /// Ends of a line, as many as there were failed disks, one of them in the
+    /// middle of a character: each is counted, and the log still verifies.
+    #[test]
+    fn every_end_given_up_is_counted() {
+        let disks = [
+            Disk::new(usize::MAX, true),
+            Disk::new(200, true),
+            Disk::new(3, true),
+            Disk::new(usize::MAX, true),
+        ];
+        let mut log = WormLog::new(disks[0].clone(), "a".into(), GENESIS_HASH, 0);
+        log.append_event(&event(0)).unwrap();
+        for disk in &disks[1..3] {
+            log.rotate(disk.clone(), "b".into());
+            assert!(log.append_event(&event(1)).is_err());
+        }
+        disks[1].bytes.borrow_mut().push("é".as_bytes()[0]);
+        log.rotate(disks[3].clone(), "c".into());
+        log.append_event(&event(2)).unwrap();
+        let said = verified(&disks.iter().collect::<Vec<_>>()).unwrap();
+        assert_eq!((said.abandoned, said.report.events), (2, 2));
+    }
+
+    #[test]
+    fn a_log_that_begins_again_is_another_chain() {
+        let (a, b) = (Disk::new(usize::MAX, true), Disk::new(usize::MAX, true));
+        for disk in [&a, &b] {
+            let mut log = WormLog::new(disk.clone(), "x".into(), GENESIS_HASH, 0);
+            log.append_event(&event(0)).unwrap();
+            log.seal(&signing_key(), 1).unwrap();
+            log.append_event(&event(1)).unwrap();
+        }
+        let said = verified(&[&a, &b]).unwrap();
+        assert_eq!((said.chains, said.abandoned), (2, 0));
+        assert_eq!((said.report.events, said.report.unsealed), (4, 2));
+        assert_eq!(said.ends.len(), 1);
+        assert_eq!(said.ends[0].0, 3);
+    }
+
+    proptest::proptest! {
+        /// Whatever the disk does, what was confirmed is in the log once, in
+        /// order, and nothing that was refused is.
+        #[test]
+        fn prop_the_log_holds_what_was_confirmed(
+            rooms in proptest::collection::vec((1usize..3000, proptest::bool::weighted(0.8)), 1..5),
+            lines in 1usize..25,
+        ) {
+            let disks: Vec<Disk> = rooms
+                .iter()
+                .map(|(room, syncs)| Disk::new(*room, *syncs))
+                .chain([Disk::new(usize::MAX, true)])
+                .collect();
+            let mut left = disks.iter();
+            let first = left.next().cloned().expect("a disk");
+            let mut log = WormLog::new(first, "s".into(), GENESIS_HASH, 0);
+            let mut confirmed = 0;
+            for n in 0..lines {
+                while log.is_abandoned() {
+                    log.rotate(left.next().cloned().expect("the last disk never fails"), "s".into());
+                }
+                confirmed += u64::from(log.append_event(&event(n as u64)).is_ok());
+            }
+            while log.seal(&signing_key(), 1).is_err() {
+                log.rotate(left.next().cloned().expect("the last disk never fails"), "s".into());
+            }
+            let used: Vec<&Disk> = disks.iter().collect();
+            let said = verified(&used).expect("the log verifies");
+            proptest::prop_assert_eq!(said.report.events, confirmed);
+            proptest::prop_assert_eq!(said.report.unsealed, 0);
+        }
     }
 }

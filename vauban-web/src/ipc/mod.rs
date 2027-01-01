@@ -10,7 +10,7 @@ pub mod auth;
 pub mod clients;
 pub mod correlated;
 pub mod mcp_hitl_queue;
-pub mod mcp_pipe_writer;
+pub use shared::pipe_writer as mcp_pipe_writer;
 pub mod proxy_db;
 pub mod proxy_iacs;
 pub mod proxy_mcp;

@@ -438,15 +438,13 @@ pub fn wait_response(seconds: u64) -> axum::response::Response {
         .into_response()
 }
 
-/// Write the outcome of an API request about a target to the audit log.
-pub fn audit(
-    state: &AppState,
-    event_type: AuditEventType,
-    user_uuid: &str,
+/// The details of a line about an API request on a target.
+#[must_use]
+pub fn details(
     caller: ApiCaller,
     asset_uuid: Uuid,
     outcome: serde_json::Value,
-) {
+) -> serde_json::Value {
     let mut details = serde_json::json!({
         "asset": asset_uuid,
         "via": "api",
@@ -456,6 +454,19 @@ pub fn audit(
     {
         details.extend(outcome);
     }
+    details
+}
+
+/// Write the outcome of an API request about a target to the audit log.
+pub fn audit(
+    state: &AppState,
+    event_type: AuditEventType,
+    user_uuid: &str,
+    caller: ApiCaller,
+    asset_uuid: Uuid,
+    outcome: serde_json::Value,
+) {
+    let details = details(caller, asset_uuid, outcome);
     crate::services::emit_audit(
         state,
         crate::ipc::AuditEvent::new(event_type, details.to_string()).user(user_uuid.to_string()),

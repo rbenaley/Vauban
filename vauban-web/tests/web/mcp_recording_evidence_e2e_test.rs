@@ -314,10 +314,10 @@ async fn attack_seals_that_disagree_are_said_until_the_audit_holds_it() {
 
         // Web started without its audit channel: nothing is marked either.
         let audit = rig.state.audit_client.take();
-        vauban_web::services::audit::mcp_needs_the_audit(true);
+        vauban_web::services::audit::needs_the_audit(true);
         let row = rig.hydrate(app).await;
         let noted = note_alteration(&rig.state.db_pool, None, rig.uuid, "seal").await;
-        vauban_web::services::audit::mcp_needs_the_audit(false);
+        vauban_web::services::audit::needs_the_audit(false);
         rig.state.audit_client = audit;
         assert!(!noted && !marked(app, &rig).await, "{proxy_came_first}");
         assert!(row.recording_finalized_at.is_none(), "{proxy_came_first}");

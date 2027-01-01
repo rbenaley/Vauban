@@ -104,7 +104,7 @@ proptest! {
         value in "[a-z_.]{1,12}",
         name in prop::sample::select(vec!["x-data", "x-show", "@click", ":class", "x-bind:title"]),
     ) {
-        prop_assume!(!before.contains("{{") && !before.ends_with('{') && !after.starts_with('}'));
+        prop_assume!(!before.contains("{{") && !after.contains("{{") && !before.ends_with('{') && !after.starts_with('}'));
         let bad = format!("<p {name}=\"{before}{{{{ {value} }}}}{after}\">");
         prop_assert_eq!(interpolated(&bad), [name]);
         let good = format!("<p data-v=\"{{{{ {value} }}}}\" {name}=\"{before}$el.dataset.v{after}\">");

@@ -572,11 +572,13 @@ fn every_change_of_a_rule_looks_at_every_protocol() {
     let api = code(include_str!("../../src/handlers/api/access_rules.rs"));
     let web = code(include_str!("../../src/handlers/web/access_rules.rs"));
     let mcp = code(include_str!("../../src/handlers/web/mcp_access.rs"));
-    for (page, source, times) in [("api", api, 3), ("web", web, 3), ("mcp", mcp, 2)] {
+    for (page, source, times) in [("api", api, 3), ("web", web, 2), ("mcp", mcp, 2)] {
         let found = source
             .matches("mcp_recheck::notify_policy_changed(")
             .count();
         assert_eq!(found, times, "{page}");
     }
     assert!(!api.contains("} else {\n        crate::services::mcp_recheck"));
+    // The deletion on the page goes through the change it announced.
+    assert_eq!(web.matches("change.end_covered(").count(), 1);
 }

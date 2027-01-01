@@ -161,12 +161,11 @@ async fn e2e_a_rule_deletion_whose_browser_leaves_still_ends_every_visit() {
     test_db::cleanup(&mut conn).await;
 }
 
-/// The browser leaves in the middle of an action: one on an MCP server,
-/// visit or rule ends all the same; one on anything else stops there, as it
-/// always did.
+/// The browser leaves in the middle of an action: it ends all the same,
+/// whatever it is about. Announced, it is never left half done.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial]
-async fn e2e_only_an_action_on_mcp_outlives_its_browser() {
+async fn e2e_every_action_outlives_its_browser() {
     use axum::{Router, body::Body, extract::Request, routing::any};
     use tokio::sync::Notify;
     use tower::ServiceExt as _;
@@ -190,69 +189,38 @@ async fn e2e_only_an_action_on_mcp_outlives_its_browser() {
     let api_rule = |p: &str| json!({"name": "mcp", "allowed_protocols": [p]}).to_string();
     let none = String::new;
     let actions = [
-        (
-            format!("/sessions/{}/terminate", t.visits[0].1),
-            none(),
-            true,
-        ),
-        (
-            format!("/assets/manage/{}/edit", t.asset.uuid),
-            none(),
-            true,
-        ),
-        (format!("/assets/access/{}/delete", t.rule), none(), true),
-        ("/assets/manage/new".into(), form("mcp"), true),
-        ("/api/v1/access-rules".into(), api_rule("mcp"), true),
-        (format!("/sessions/{ssh_session}/terminate"), none(), false),
-        (format!("/assets/manage/{ssh_uuid}/edit"), none(), false),
-        ("/assets/manage/new".into(), form("ssh"), false),
-        ("/api/v1/access-rules".into(), api_rule("ssh"), false),
+        (format!("/sessions/{}/terminate", t.visits[0].1), none()),
+        (format!("/assets/manage/{}/edit", t.asset.uuid), none()),
+        (format!("/assets/access/{}/delete", t.rule), none()),
+        ("/assets/manage/new".into(), form("mcp")),
+        ("/api/v1/access-rules".into(), api_rule("mcp")),
+        (format!("/sessions/{ssh_session}/terminate"), none()),
+        (format!("/assets/manage/{ssh_uuid}/edit"), none()),
+        ("/assets/manage/new".into(), form("ssh")),
+        ("/api/v1/access-rules".into(), api_rule("ssh")),
         (
             format!("/accounts/users/{}/delete", t.users[0].user.uuid),
             none(),
-            false,
         ),
         // A group with an MCP rule or an MCP server, or that is given one.
-        (format!("/accounts/groups/{}/delete", t.group), none(), true),
-        (
-            format!("/accounts/groups/{}/delete", other.0),
-            none(),
-            false,
-        ),
-        (
-            format!("/accounts/groups/{}/members", t.group),
-            none(),
-            true,
-        ),
-        (
-            format!("/accounts/groups/{}/members", other.0),
-            none(),
-            false,
-        ),
-        (
-            format!("/assets/manage/groups/{}/delete", other.1),
-            none(),
-            false,
-        ),
+        (format!("/accounts/groups/{}/delete", t.group), none()),
+        (format!("/accounts/groups/{}/delete", other.0), none()),
+        (format!("/accounts/groups/{}/members", t.group), none()),
+        (format!("/accounts/groups/{}/members", other.0), none()),
+        (format!("/assets/manage/groups/{}/delete", other.1), none()),
         (
             format!("/assets/manage/groups/{}/add-asset", other.1),
             format!("asset_uuids={}", t.asset.uuid),
-            true,
         ),
         (
             format!("/assets/manage/groups/{}/add-asset", other.1),
             format!("asset_uuids={ssh_uuid}"),
-            false,
         ),
     ];
-    // Whether the group has MCP cannot be told: it is taken for one that has.
-    let untold = (
-        format!("/assets/manage/groups/{}/delete", other.1),
-        none(),
-        true,
-    );
+    // Whether the group has MCP cannot be told: it ends all the same.
+    let untold = (format!("/assets/manage/groups/{}/delete", other.1), none());
     let actions = actions.map(|action| (app.app_state.clone(), action));
-    for (state, (path, body, ends)) in actions.into_iter().chain([(dead_pool(app), untold)]) {
+    for (state, (path, body)) in actions.into_iter().chain([(dead_pool(app), untold)]) {
         let (started, go, done) = (
             std::sync::Arc::new(Notify::new()),
             std::sync::Arc::new(Notify::new()),
@@ -280,19 +248,17 @@ async fn e2e_only_an_action_on_mcp_outlives_its_browser() {
         call.abort();
         assert!(call.await.unwrap_err().is_cancelled());
         go.notify_one();
-        let limit = Duration::from_millis(if ends { 10_000 } else { 200 });
-        let end = tokio::time::timeout(limit, done.notified()).await;
-        assert_eq!(end.is_ok(), ends, "{path}");
+        let end = tokio::time::timeout(Duration::from_secs(10), done.notified()).await;
+        assert!(end.is_ok(), "{path}");
     }
     test_db::cleanup(&mut conn).await;
 }
 
 /// The administrator disables an account and leaves while its SSH session is
-/// being ended: the MCP visit of the account ends all the same, and the SSH
-/// session is left where it was before, to its own check.
+/// being ended: everything the account had ends all the same.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial]
-async fn e2e_an_account_disabled_whose_browser_leaves_ends_the_mcp_visit_alone() {
+async fn e2e_an_account_disabled_whose_browser_leaves_ends_every_session() {
     let app = TestApp::spawn().await;
     let t = three_visits(app, "ve_gone").await;
     let mut conn = app.get_conn().await;
@@ -311,7 +277,11 @@ async fn e2e_an_account_disabled_whose_browser_leaves_ends_the_mcp_visit_alone()
     }
     hold.commit().await;
     all_end(app, &t.visits[..1]).await;
-    assert_ne!(row(app, ssh_session).await.status, "terminated");
+    let limit = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while row(app, ssh_session).await.status != "terminated" {
+        assert!(std::time::Instant::now() < limit, "the SSH session goes on");
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
     for (_, other) in &t.visits[1..] {
         assert_eq!(row(app, *other).await.status, "active");
     }

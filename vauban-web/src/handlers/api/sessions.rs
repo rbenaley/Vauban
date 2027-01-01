@@ -482,7 +482,7 @@ pub async fn terminate_session(
     {
         crate::services::access_decision::REASON_OWNER_ENDED
     } else {
-        "user_terminated"
+        crate::services::session_termination::REASON_USER_TERMINATED
     };
     // An MCP visit ends whole even when its caller hangs up
     // (`middleware::run_to_end`).
@@ -494,7 +494,8 @@ pub async fn terminate_session(
     )
     .await?;
 
-    crate::services::emit_audit(
+    // Cut whatever the audit says: its line is sent again until it is written.
+    crate::services::audit::correct_apart(
         &state,
         crate::ipc::AuditEvent::new(shared::messages::AuditEventType::SessionTerminated, "{}")
             .user(user.uuid.clone())

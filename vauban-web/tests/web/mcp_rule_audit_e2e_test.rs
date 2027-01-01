@@ -195,16 +195,20 @@ async fn attack_no_mcp_rule_is_deleted_without_its_audit_line() {
     test_db::cleanup(&mut conn).await;
 }
 
-/// A rule without MCP is deleted as before: one line, sent after the
-/// delete, that an audit which refuses does not stop.
+/// A rule without MCP is deleted like an MCP one: announced first, and kept
+/// when the audit refuses.
 #[tokio::test]
 #[serial]
-async fn e2e_a_rule_without_mcp_is_deleted_from_its_page_as_before() {
+async fn attack_a_rule_without_mcp_is_not_deleted_without_its_line() {
     let app = TestApp::spawn().await;
     let f = fixture(app, "ra_ssh").await;
-    for accepts in [true, false] {
-        let r = rule(app, &f, (None, None, None)).await;
+    for accepts in [false, true] {
         let mut conn = app.get_conn().await;
+        diesel::delete(access_rules::table.filter(access_rules::user_group_id.eq(f.ug_id)))
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        let r = rule(app, &f, (None, None, None)).await;
         diesel::sql_query("UPDATE access_rules SET allowed_protocols = '{ssh}' WHERE uuid = $1")
             .bind::<diesel::sql_types::Uuid, _>(r)
             .execute(&mut conn)
@@ -215,17 +219,17 @@ async fn e2e_a_rule_without_mcp_is_deleted_from_its_page_as_before() {
         let server = TestServer::new(build_test_router(state)).unwrap();
         let path = format!("/assets/access/{r}/delete");
         let said = flash_of(&post(app, &server, &f.admin, &path, &[]).await);
-        assert!(said.contains("Access rule deleted"), "{said}");
-        assert_eq!(rules_of(app, &f).await, 0);
-        let mut said = Vec::new();
-        for _ in 0..200 {
-            said = lines(&log, AuditEventType::AccessRuleDeleted);
-            if !said.is_empty() {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
-        assert_eq!(said, [json!({ "rule": r.to_string() })]);
+        let says = if accepts {
+            "Access rule deleted"
+        } else {
+            "the audit log did not confirm"
+        };
+        assert!(said.contains(says), "{said}");
+        assert_eq!(rules_of(app, &f).await, i64::from(!accepts));
+        let lines = lines(&log, AuditEventType::AccessRuleDeleted);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert_eq!(lines[0]["rule"], r.to_string());
+        assert_eq!(lines[0]["allowed_protocols"], json!(["ssh"]));
     }
     let mut conn = app.get_conn().await;
     test_db::cleanup(&mut conn).await;
@@ -595,9 +599,9 @@ async fn attack_no_mcp_server_is_made_in_a_group_without_an_audit_line() {
     assert_eq!(said.len(), 3, "{said:?}");
     assert_eq!(said[2]["asset_group"], f.ag_uuid.to_string());
 
-    // Neither a server in no group nor an asset of another kind has a rule
-    // of MCP to announce.
-    for (kind, groups) in [("mcp", &[][..]), ("ssh", &[f.ag_id][..])] {
+    // A server in no group joins none; an asset of another kind is announced
+    // like an MCP server.
+    for (kind, groups, joins) in [("mcp", &[][..], 3), ("ssh", &[f.ag_id][..], 4)] {
         let name = unique_name("ra-made-quiet");
         assert_eq!(
             make(state.clone(), kind, &name, groups).await,
@@ -605,7 +609,8 @@ async fn attack_no_mcp_server_is_made_in_a_group_without_an_audit_line() {
             "{kind}"
         );
         assert_eq!(made(&name).await, 1, "{kind}");
-        assert_eq!(lines(&log, AuditEventType::AssetGroupMemberAdded).len(), 3);
+        let said = lines(&log, AuditEventType::AssetGroupMemberAdded);
+        assert_eq!(said.len(), joins, "{kind}");
     }
 
     // The rules of the group cannot be cleaned: nothing is announced.
@@ -615,7 +620,7 @@ async fn attack_no_mcp_server_is_made_in_a_group_without_an_audit_line() {
     });
     assert_eq!(make(state, "mcp", &name, &[f.ag_id]).await, 503);
     assert_eq!(made(&name).await, 0);
-    assert_eq!(lines(&log, AuditEventType::AssetGroupMemberAdded).len(), 3);
+    assert_eq!(lines(&log, AuditEventType::AssetGroupMemberAdded).len(), 4);
 
     // The database is lost once the join is announced: it is corrected.
     let mut state = own_pool(app.app_state.clone()).await;
@@ -1105,12 +1110,11 @@ async fn attack_a_database_lost_after_the_announcement_changes_no_group() {
     for (action, of) in [
         ("add-asset", AuditEventType::AssetGroupMemberAdded),
         ("remove-asset", AuditEventType::AssetGroupMemberRemoved),
-        ("delete", AuditEventType::AccessRuleDeleted),
     ] {
         let f = fixture(app, "ra_db_lost").await;
         let away = fixture(app, "ra_db_away").await;
         let asset = mcp_asset(app, f.ag_id, catalogue(&["echo"], true)).await;
-        let r = rule(app, &f, (pg(&["echo"]), None, None)).await;
+        rule(app, &f, (pg(&["echo"]), None, None)).await;
         let mut state = own_pool(app.app_state.clone()).await;
         state.config.assets.allow_multiple_groups_per_asset = true;
         let pool = state.db_pool.clone();
@@ -1130,11 +1134,7 @@ async fn attack_a_database_lost_after_the_announcement_changes_no_group() {
         );
         assert_eq!(groups_of(app, asset.id).await, [f.ag_id], "{action}");
         assert_eq!(rules_of(app, &f).await, 1, "{action}");
-        if action == "delete" {
-            announced_then_corrected(&log, of, "rule", &r.to_string());
-        } else {
-            announced_then_corrected(&log, of, "asset", &id);
-        }
+        announced_then_corrected(&log, of, "asset", &id);
     }
     let mut conn = app.get_conn().await;
     test_db::cleanup(&mut conn).await;
@@ -1204,7 +1204,7 @@ async fn attack_a_second_line_refused_takes_the_first_one_back() {
     let server = TestServer::new(build_test_router(state)).unwrap();
     let path = "/accounts/groups/no-uuid/delete";
     let said = flash_of(&post(app, &server, &f.admin, path, &[]).await);
-    assert!(said.contains("Failed to delete group"), "{said}");
+    assert!(said.contains("Group not found"), "{said}");
     assert!(log.lock().unwrap().is_empty());
     assert_eq!(rules_of(app, &f).await, 1);
     test_db::cleanup(&mut conn).await;
@@ -1242,7 +1242,7 @@ async fn e2e_an_unknown_error_is_checked_before_the_log_says_not_applied() {
         cause: None,
         actor: "admin",
     };
-    let joined = announce_group_join(&state, &join).await.unwrap().unwrap();
+    let joined = announce_group_join(&state, &join).await.unwrap();
     assert!(
         joined.announced_rule().is_none(),
         "only a deletion names it"

@@ -9,7 +9,6 @@ use crate::ipc::AuditEvent;
 use crate::models::api_key::ApiKeyScope;
 use crate::models::session::ProxySession;
 use crate::schema::{proxy_sessions, users};
-use crate::services::audit::emit_audit_critical;
 use crate::services::mcp_lost_answer::{Fate, Seen, answer_lost, fate};
 use crate::services::mcp_recheck;
 use crate::services::mcp_rule_audit::OUTCOME_UNKNOWN;
@@ -19,8 +18,9 @@ use shared::messages::AuditEventType;
 use uuid::Uuid;
 
 /// Soft-revoke or rotate aftermath: kill live MCP visits for this key + WORM.
-/// `actor_user_uuid` is who did it; `None` for the sanction of a drift, which
-/// nobody decided and which announced the revocation in its own line.
+/// `actor_user_uuid` is who did it, and announced it; `None` for the sanction
+/// of a drift, which nobody decided and which announced the revocation in its
+/// own line.
 pub async fn after_api_key_invalidated(
     state: &AppState,
     key_uuid: Uuid,
@@ -44,7 +44,9 @@ pub async fn after_api_key_invalidated(
         ApiKeyLifecycleAction::Revoked => AuditEventType::ApiKeyRevoked,
         ApiKeyLifecycleAction::Rotated => AuditEventType::ApiKeyRotated,
     };
-    if let Some(actor) = actor_user_uuid {
+    // The revocation is in the log already, announced before it was made: this
+    // line says what it ended.
+    if let Some(actor) = actor_user_uuid.filter(|_| terminated > 0) {
         // Sent again while the audit refuses it: the key is already gone.
         let line = AuditEvent::new(event_type, details).user(actor.to_string());
         crate::services::audit::correct(state, line).await;
@@ -149,26 +151,19 @@ pub fn scopes_to_issue(
     Ok(scopes)
 }
 
-/// Record that a key was issued: who, which one, what it may do and
-/// until when. Never the key nor its hash.
-pub async fn after_api_key_issued(
-    state: &AppState,
+/// The line of a key about to be issued: which one, what it may do and until
+/// when. Never the key nor its hash.
+#[must_use]
+pub fn issued_details(
     key_uuid: Uuid,
     scopes: &[ApiKeyScope],
     expires_at: Option<chrono::DateTime<chrono::Utc>>,
-    actor_user_uuid: &str,
-) {
-    let details = serde_json::json!({
+) -> serde_json::Value {
+    serde_json::json!({
         "api_key_id": key_uuid.to_string(),
         "scopes": scopes,
         "expires_at": expires_at.map(|at| at.to_rfc3339()),
     })
-    .to_string();
-    let _ = emit_audit_critical(
-        state,
-        AuditEvent::new(AuditEventType::ApiKeyIssued, details).user(actor_user_uuid.to_string()),
-    )
-    .await;
 }
 
 #[derive(Debug, Clone, Copy)]

@@ -109,7 +109,7 @@ async fn require_provenance(
                 state,
                 crate::ipc::AuditEvent::new(
                     shared::messages::AuditEventType::VaultProvenanceDenied,
-                    format!(r#"{{"source_ip":"{source_ip}"}}"#),
+                    serde_json::json!({"source_ip": source_ip}).to_string(),
                 )
                 .user(user.uuid.clone()),
             );
@@ -308,13 +308,11 @@ pub async fn get_vault_secret_value(
         &state,
         crate::ipc::AuditEvent::new(
             shared::messages::AuditEventType::VaultSecretRead,
-            format!(
-                r#"{{"secret":"{}","name":"{}","version":{},"source_asset":"{}"}}"#,
-                secret.uuid,
-                secret.name.replace('"', ""),
-                secret.version,
-                source_asset.uuid
-            ),
+            serde_json::json!({
+                "secret": secret.uuid, "name": secret.name, "version": secret.version,
+                "source_asset": source_asset.uuid,
+            })
+            .to_string(),
         )
         .user(user.uuid.clone()),
     )

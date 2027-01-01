@@ -401,8 +401,8 @@ async fn take_away(
     failed
 }
 
-/// Add the user to a group the directory names. One an MCP rule names gives
-/// its tools: that is in the audit log first, and `false` (not added) when
+/// Add the user to a group the directory names. It gives what its rules
+/// allow: that is in the audit log first, and `false` (not added) when
 /// the audit does not confirm it.
 async fn join(state: &AppState, user: &User, group: &VaubanGroupInfo) -> AppResult<bool> {
     let joining = GroupJoin {
@@ -424,8 +424,8 @@ async fn join(state: &AppState, user: &User, group: &VaubanGroupInfo) -> AppResu
         .access_client
         .add_group_member(group.id, user.id)
         .await;
-    if let (Err(e), Some(change)) = (&added, &announced) {
-        change.failed(state, e).await;
+    if let Err(e) = &added {
+        announced.failed(state, e).await;
     }
     added.map(|()| true)
 }

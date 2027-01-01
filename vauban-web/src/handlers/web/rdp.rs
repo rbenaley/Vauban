@@ -582,7 +582,7 @@ pub async fn connect_rdp(
                 &state,
                 crate::ipc::AuditEvent::new(
                     shared::messages::AuditEventType::SessionRequested,
-                    format!(r#"{{"protocol":"rdp","asset":"{}"}}"#, asset_uuid),
+                    serde_json::json!({"protocol": "rdp", "asset": asset_uuid}).to_string(),
                 )
                 .user(auth_user.uuid.to_string())
                 .session(session_id.clone())
@@ -933,7 +933,33 @@ pub async fn fetch_rdp_server_cert(
         .expecting("rdp_server_cert_spki", stored_spki.as_deref())
         .at_address(&asset.hostname, asset.port)
         .stamped_by(actor_id);
-    match crate::models::asset::patch_connection_config(&mut conn, asset_uuid, &patch).await {
+    // In the audit log first, with no connection held meanwhile: this is who
+    // the asset is from now on.
+    drop(conn);
+    let announced = match crate::services::announced::Announced::one(
+        &state,
+        shared::messages::AuditEventType::AssetAnchorPinned,
+        serde_json::json!({
+            "asset": asset_uuid, "anchor": "rdp_server_cert", "outcome": "pinned",
+            "fingerprint": fingerprint,
+        }),
+        &auth_user.uuid,
+    )
+    .await
+    {
+        Ok(said) => said,
+        Err(_) => return htmx_error_response(crate::services::announced::AUDIT_REFUSED),
+    };
+    let mut conn = match state.db_pool.get().await {
+        Ok(conn) => conn,
+        Err(_) => {
+            announced.not_done();
+            return htmx_error_response("Database connection error. Please try again.");
+        }
+    };
+    let pinned = crate::models::asset::patch_connection_config(&mut conn, asset_uuid, &patch).await;
+    announced.settle_rows(&pinned);
+    match pinned {
         Ok(1) => {}
         Ok(_) => {
             tracing::warn!(

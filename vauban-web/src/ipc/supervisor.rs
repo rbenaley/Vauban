@@ -122,6 +122,8 @@ pub struct SupervisorClientInner {
     ldap_mapping_tx: Mutex<Option<std::sync::mpsc::SyncSender<LdapMappingProvisionData>>>,
     /// DB pool for admin command processing (set after pool creation).
     admin_db_pool: OnceLock<crate::db::DbPool>,
+    /// Where the commands of an operator are announced.
+    admin_audit: OnceLock<Arc<super::AuditClient>>,
     /// Tokio runtime handle for running async admin commands from the sync IPC thread.
     tokio_handle: OnceLock<tokio::runtime::Handle>,
     /// SPKI pin of the MCP tunnel identity (`SHA256:<b64>`).
@@ -182,6 +184,7 @@ impl SupervisorClient {
             tls_cert_tx: Mutex::new(Some(tls_cert_tx)),
             ldap_mapping_tx: Mutex::new(Some(ldap_mapping_tx)),
             admin_db_pool: OnceLock::new(),
+            admin_audit: OnceLock::new(),
             tokio_handle: OnceLock::new(),
             broker_latency: Arc::new(BrokerLatencyTracker::default()),
             tunnel_spki: Mutex::new(None),
@@ -440,6 +443,13 @@ impl SupervisorClient {
     pub fn set_admin_pool(&self, pool: crate::db::DbPool) {
         if self.inner.admin_db_pool.set(pool).is_err() {
             warn!("Admin DB pool already set, ignoring duplicate");
+        }
+    }
+
+    /// Register the audit client the admin commands are announced to.
+    pub fn set_admin_audit(&self, audit: Arc<super::AuditClient>) {
+        if self.inner.admin_audit.set(audit).is_err() {
+            warn!("Admin audit client already set, ignoring duplicate");
         }
     }
 
@@ -754,9 +764,13 @@ fn supervisor_ipc_loop(inner: Arc<SupervisorClientInner>) {
                 command,
             }) => {
                 info!(request_id, cmd = ?std::mem::discriminant(&command), "Admin command received");
-                let response = match (inner.admin_db_pool.get(), inner.tokio_handle.get()) {
-                    (Some(pool), Some(handle)) => {
-                        handle.block_on(super::admin::handle_admin_command(pool, command))
+                let response = match (
+                    inner.admin_db_pool.get(),
+                    inner.tokio_handle.get(),
+                    inner.admin_audit.get(),
+                ) {
+                    (Some(pool), Some(handle), Some(audit)) => {
+                        handle.block_on(super::admin::handle_announced(pool, audit, command))
                     }
                     _ => {
                         warn!("Admin command received but DB pool or Tokio handle not configured");

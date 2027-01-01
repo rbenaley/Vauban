@@ -9,6 +9,7 @@ use axum::{
 use diesel::prelude::*;
 use diesel_async::RunQueryDsl;
 use serde::Deserialize;
+use shared::messages::AuditEventType;
 
 use crate::AppState;
 use crate::auth::PermissionContext;
@@ -19,6 +20,7 @@ use crate::models::user::{
     AuthSource, CreateUserRequest, NewUser, UpdateUserRequest, User, UserDto,
 };
 use crate::schema::users::dsl::*;
+use crate::services::announced::{Announced, unavailable};
 
 /// Query parameters for list users.
 #[derive(Debug, Deserialize)]
@@ -111,7 +113,7 @@ fn sanitize_text(value: Option<String>) -> Option<String> {
 /// preventing staff from escalating privileges by going through the API.
 pub async fn create_user(
     State(state): State<AppState>,
-    _user: AuthUser,
+    caller: AuthUser,
     perms: PermissionContext,
     ApiJson(mut request): ApiJson<CreateUserRequest>,
 ) -> AppResult<Json<UserDto>> {
@@ -131,12 +133,6 @@ pub async fn create_user(
     // one account. Validation runs first on the raw input (the regex
     // accepts mixed case); normalization happens after.
     request.username = shared::username::normalize_username(&request.username);
-
-    let mut conn = state
-        .db_pool
-        .get()
-        .await
-        .map_err(|e| AppError::Internal(anyhow::anyhow!("DB error: {}", e)))?;
 
     let hashed_password = crate::services::auth::hash_password_via_auth(
         state.auth_ipc_client.as_ref(),
@@ -169,10 +165,32 @@ pub async fn create_user(
         external_id: None,
     };
 
-    let user: User = diesel::insert_into(users)
+    // In the audit log first, with no connection held meanwhile.
+    let announced = Announced::one(
+        &state,
+        AuditEventType::UserCreated,
+        serde_json::json!({
+            "target": new_user.uuid, "username": new_user.username,
+            "is_staff": new_user.is_staff, "is_superuser": new_user.is_superuser, "via": "api",
+        }),
+        &caller.uuid,
+    )
+    .await
+    .map_err(unavailable)?;
+    let mut conn = match state.db_pool.get().await {
+        Ok(conn) => conn,
+        Err(e) => {
+            announced.not_done();
+            return Err(AppError::Internal(anyhow::anyhow!("DB error: {}", e)));
+        }
+    };
+    let made: Result<User, AppError> = diesel::insert_into(users)
         .values(&new_user)
         .get_result(&mut conn)
-        .await?;
+        .await
+        .map_err(AppError::from);
+    announced.settle(&made);
+    let user = made?;
 
     Ok(Json(user.to_dto()))
 }
@@ -301,6 +319,18 @@ pub async fn update_user(
     // the pool is not pinned with two checkouts at once.
     drop(conn);
 
+    // In the audit log first.
+    let target = serde_json::json!({"target": user_uuid, "via": "api"});
+    let mut lines = vec![(AuditEventType::UserUpdated, target.clone())];
+    match new_is_active {
+        Some(true) if !old_is_active => lines.push((AuditEventType::UserActivated, target)),
+        Some(false) if old_is_active => lines.push((AuditEventType::UserDeactivated, target)),
+        _ => {}
+    }
+    let announced = Announced::all(&state, lines, &auth_user.uuid)
+        .await
+        .map_err(unavailable)?;
+
     let closer = if old_is_active && new_is_active == Some(false) {
         crate::services::session_termination::decided_by(&state, &auth_user.uuid).await
     } else {
@@ -363,6 +393,10 @@ pub async fn update_user(
             // pre-tx read and this transaction.
             check_superuser_target_edit(&in_tx_before, can_manage_admins)
                 .map_err(CheckError::Violation)?;
+            // What was announced was judged on the first reading.
+            if b_active != old_is_active {
+                return Err(CheckError::Db(diesel::result::Error::RollbackTransaction));
+            }
 
             // Last-active-superuser fence on `is_active=false` only.
             // The API does not flip `is_superuser`, so `Deactivate` is
@@ -403,11 +437,19 @@ pub async fn update_user(
         crate::services::access_decision::forget_account_closer(&state, &noted, closer, error)
             .await;
     }
+    match &outcome {
+        Ok(_) => announced.done(),
+        Err(CheckError::Violation(_)) => announced.not_done(),
+        Err(CheckError::Db(e)) => announced.db_failed(e),
+    }
     let updated_user = outcome.map_err(|e| match e {
         CheckError::Violation(v) => AppError::Authorization(v.flash_message().to_string()),
         CheckError::Db(diesel::result::Error::NotFound) => {
             AppError::NotFound("User not found".to_string())
         }
+        CheckError::Db(diesel::result::Error::RollbackTransaction) => AppError::Conflict(
+            "The account was changed meanwhile: nothing was saved, try again".to_string(),
+        ),
         CheckError::Db(e) => AppError::Database(e),
     })?;
 

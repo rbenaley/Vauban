@@ -99,6 +99,48 @@ was loaded*. The same on the edit page of an asset.
 
 **Pass:** both sessions end within a few seconds, not at the next periodic check.
 
+## 3. Audit log (*security*)
+
+`<seg>` is a segment under the `audit/` directory of the recordings, `<pub>`
+the public key written by `vauban-vault seal-audit-key`.
+
+### 3.1 No action without its line
+
+1. Stop `vauban-audit` and keep it stopped: `pkill -STOP -f vauban-audit`.
+2. Within a few seconds: create a group, edit an asset, revoke an API key,
+   remove a member from a group.
+3. `pkill -CONT -f vauban-audit`.
+
+**Pass:** each action answers *Nothing was saved: the audit log did not confirm
+this action*, and nothing changed. An open SSH session can still be ended from
+its page, and *Log out* still works.
+
+### 3.2 What was done is in the log, before it was done
+
+1. Create an asset, rename it, delete it.
+2. `grep -E 'Asset(Created|Updated|Deleted)' <seg>`
+
+**Pass:** one line for each, with the account. None carries `"applied"`.
+
+### 3.3 A full disk loses no order
+
+On a staging bastion, with the recordings on a small file system of their own.
+
+1. Fill the file system. Edit an asset: it is refused.
+2. Free some space. Edit the asset again: it is saved.
+3. `vauban-audit verify --pubkey <pub> <every segment since the start, in order>`
+
+**Pass:** `OK`, and a `NOTE` that one segment ends with a line that could not be
+written. The refused edit is in no line.
+
+### 3.4 A stop ends with a seal
+
+1. Stop Vauban cleanly, then verify the last segments.
+
+**Pass:** `OK`, without the `WARNING` about events after the last seal. Each run
+of the service before the last one has a `WARNING` that says where it ends:
+expected.
+
 ## Related
 
 - [Adversarial review](adversarial_review.md)

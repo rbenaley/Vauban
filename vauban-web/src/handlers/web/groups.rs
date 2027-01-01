@@ -1,13 +1,13 @@
 /// Vauban group management page handlers.
 use super::rule_form::named_texts;
 use super::*;
+use crate::services::announced::Announced;
 use crate::services::mcp_lost_answer::Fate;
 use crate::services::mcp_rule_audit::{
-    GROUP_DELETION_UNKNOWN, GroupJoin, RuleChange, announce_group_deletion, announce_group_join,
-    announced_rules, late_group_deletion, late_group_leave,
+    GROUP_DELETION_UNKNOWN, GroupDeletion, GroupJoin, RuleChange, announce_group_join,
 };
 use crate::services::text_limits::NAME_MAX;
-use shared::messages::VaubanGroupInfo as IpcVaubanGroupInfo;
+use shared::messages::{AuditEventType, VaubanGroupInfo as IpcVaubanGroupInfo};
 
 /// Format RFC3339 date string to display format in the caller's timezone.
 fn format_rfc3339_date(s: &str, tz: chrono_tz::Tz) -> String {
@@ -409,6 +409,13 @@ pub async fn create_vauban_group_web(
         Err(said) => return flash_redirect(flash.error(said), "/accounts/groups/new"),
     };
 
+    // It has no identifier yet: the line that follows its creation names it.
+    let details = serde_json::json!({"group": null, "name": sanitized_name, "requested": true});
+    let kind = AuditEventType::GroupCreated;
+    let announced = match Announced::one(&state, kind, details, &auth_user.uuid).await {
+        Ok(announced) => announced,
+        Err(said) => return flash_redirect(flash.error(said), "/accounts/groups/new"),
+    };
     let client = &state.access_client;
     match client
         .create_vauban_group(&sanitized_name, sanitized_description.clone())
@@ -418,17 +425,19 @@ pub async fn create_vauban_group_web(
             crate::services::emit_audit(
                 &state,
                 crate::ipc::AuditEvent::new(
-                    shared::messages::AuditEventType::GroupCreated,
-                    format!(r#"{{"group":"{}","name":"{}"}}"#, info.uuid, sanitized_name),
+                    kind,
+                    serde_json::json!({"group": info.uuid, "name": sanitized_name}).to_string(),
                 )
                 .user(auth_user.uuid.clone()),
             );
+            announced.done();
             flash_redirect(
                 flash.success(format!("Group '{}' created successfully", sanitized_name)),
                 &format!("/accounts/groups/{}", info.uuid),
             )
         }
         Err(e) => {
+            announced.failed(&e);
             let err_msg = e.to_string();
             let is_already_exists = err_msg.to_lowercase().contains("already exists")
                 || err_msg.to_lowercase().contains("duplicate");
@@ -563,29 +572,36 @@ pub async fn update_vauban_group_web(
         }
     };
 
+    let details = serde_json::json!({"group": canonical(&uuid_str), "name": sanitized_name});
+    let kind = AuditEventType::GroupUpdated;
+    let announced = match Announced::one(&state, kind, details, &auth_user.uuid).await {
+        Ok(announced) => announced,
+        Err(said) => {
+            return flash_redirect(
+                flash.error(said),
+                &format!("/accounts/groups/{}/edit", uuid_str),
+            );
+        }
+    };
     let client = &state.access_client;
     match client
         .update_vauban_group(&uuid_str, &sanitized_name, sanitized_description)
         .await
     {
         Ok(_) => {
-            crate::services::emit_audit(
-                &state,
-                crate::ipc::AuditEvent::new(
-                    shared::messages::AuditEventType::GroupUpdated,
-                    format!(r#"{{"group":"{}","name":"{}"}}"#, uuid_str, sanitized_name),
-                )
-                .user(auth_user.uuid.clone()),
-            );
+            announced.done();
             flash_redirect(
                 flash.success("Group updated successfully"),
                 &format!("/accounts/groups/{}", uuid_str),
             )
         }
-        Err(_) => flash_redirect(
-            flash.error("Failed to update group. Please try again."),
-            &format!("/accounts/groups/{}/edit", uuid_str),
-        ),
+        Err(e) => {
+            announced.failed(&e);
+            flash_redirect(
+                flash.error("Failed to update group. Please try again."),
+                &format!("/accounts/groups/{}/edit", uuid_str),
+            )
+        }
     }
 }
 
@@ -850,7 +866,7 @@ pub async fn add_group_member_web(
         }
     };
 
-    // A group an MCP rule names gives its tools: in the audit log first.
+    // The group gives what its rules allow: in the audit log first.
     let joining = GroupJoin {
         group_uuid: &group_info.uuid,
         group_id: group_info.id,
@@ -870,9 +886,9 @@ pub async fn add_group_member_web(
     };
     let added = client.add_group_member(group_info.id, user_id).await;
     let mut maybe_made = false;
-    if let (Err(e), Some(change)) = (&added, &announced) {
+    if let Err(e) = &added {
         // It may have been made: its rules may take away from open visits.
-        maybe_made = change.failed(&state, e).await;
+        maybe_made = announced.failed(&state, e).await;
         if maybe_made {
             let by = crate::services::session_termination::decided_by(&state, &auth_user.uuid);
             crate::services::mcp_recheck::notify_policy_changed(&state, by.await).await;
@@ -880,19 +896,6 @@ pub async fn add_group_member_web(
     }
     match added {
         Ok(_) => {
-            if announced.is_none() {
-                crate::services::emit_audit(
-                    &state,
-                    crate::ipc::AuditEvent::new(
-                        shared::messages::AuditEventType::GroupMemberAdded,
-                        format!(
-                            r#"{{"group":"{}","member":"{}"}}"#,
-                            uuid_str, form.user_uuid
-                        ),
-                    )
-                    .user(auth_user.uuid.clone()),
-                );
-            }
             // A new group brings its rules: the MCP Allow intersection of
             // the member's open visits can only shrink, never widen.
             crate::services::mcp_recheck::notify_policy_changed(
@@ -1041,6 +1044,24 @@ pub async fn remove_group_member_web(
         crate::services::session_termination::decided_by(&state, &auth_user.uuid).await,
     )
     .await;
+    // A right taken away is announced too: what the log does not know of is
+    // not done. The sessions of the member can still be cut meanwhile.
+    let leaving = GroupJoin {
+        group_uuid: &group_uuid_str,
+        group_id: group_info.id,
+        member_uuid: &user_uuid_str,
+        member_id: user_id,
+        cause: None,
+        actor: &auth_user.uuid,
+    };
+    let leaving = RuleChange::group_leave(&leaving);
+    if let Err(said) = leaving.announce(&state).await {
+        return htmx_or_flash_redirect(
+            &headers,
+            flash.error(said),
+            &format!("/accounts/groups/{}", group_uuid_str),
+        );
+    }
     // Underway from its write to the end of its pass: the background check
     // never ends in between, as nobody's, the visits this removal closes.
     let removal = async {
@@ -1063,17 +1084,6 @@ pub async fn remove_group_member_web(
         };
         match removed {
             Ok(_) => {
-                crate::services::emit_audit(
-                    &state,
-                    crate::ipc::AuditEvent::new(
-                        shared::messages::AuditEventType::GroupMemberRemoved,
-                        format!(
-                            r#"{{"group":"{}","member":"{}"}}"#,
-                            group_uuid_str, user_uuid_str
-                        ),
-                    )
-                    .user(auth_user.uuid.clone()),
-                );
                 pass().await;
                 htmx_or_flash_redirect(
                     &headers,
@@ -1083,25 +1093,15 @@ pub async fn remove_group_member_web(
             }
             Err(e) => {
                 pass().await;
-                let left = GroupJoin {
-                    group_uuid: &group_uuid_str,
-                    group_id: group_info.id,
-                    member_uuid: &user_uuid_str,
-                    member_id: user_id,
-                    cause: None,
-                    actor: &auth_user.uuid,
-                };
-                let fate = late_group_leave(&state, &left, &e).await;
-                if matches!(fate, Some(Fate::Made(()) | Fate::Unknown)) {
+                let fate = leaving.fate(&state, &e).await;
+                if matches!(fate, Fate::Made(()) | Fate::Unknown) {
                     // It may have been made after the first look.
                     pass().await;
                 }
                 let said = match fate {
-                    Some(Fate::Made(())) => flash.success("Member removed successfully"),
-                    Some(Fate::Unknown) => flash.error(MEMBER_REMOVAL_UNKNOWN),
-                    Some(Fate::NotMade) | None => {
-                        flash.error("Failed to remove member. Please try again.")
-                    }
+                    Fate::Made(()) => flash.success("Member removed successfully"),
+                    Fate::Unknown => flash.error(MEMBER_REMOVAL_UNKNOWN),
+                    Fate::NotMade => flash.error("Failed to remove member. Please try again."),
                 };
                 htmx_or_flash_redirect(
                     &headers,
@@ -1158,9 +1158,18 @@ pub async fn delete_vauban_group_web(
         );
     }
 
-    // The MCP rules of the group go with it: in the audit log first.
-    let rules = match announce_group_deletion(&state, &uuid_str, &auth_user.uuid).await {
-        Ok(rules) => rules,
+    if ::uuid::Uuid::parse_str(&uuid_str).is_err() {
+        return htmx_or_flash_redirect(
+            &headers,
+            flash.error("Group not found"),
+            "/accounts/groups",
+        );
+    }
+
+    // Its rules go with it: in the audit log first.
+    let group = RuleChange::user_group_gone(&canonical(&uuid_str), &auth_user.uuid);
+    let going = match GroupDeletion::announce(&state, group, &uuid_str, &auth_user.uuid).await {
+        Ok(going) => going,
         Err(said) => {
             return htmx_or_flash_redirect(
                 &headers,
@@ -1170,16 +1179,13 @@ pub async fn delete_vauban_group_web(
         }
     };
     let client = &state.access_client;
-    let deleted = client
-        .delete_vauban_group(&uuid_str, announced_rules(&rules))
-        .await;
+    let deleted = client.delete_vauban_group(&uuid_str, going.rules()).await;
     if let Err(e) = &deleted {
-        // Deleted only once empty: these rules cover no visit.
-        let group = RuleChange::user_group_gone(&uuid_str, &auth_user.uuid);
-        let said = match late_group_deletion(&state, &group, &rules, e).await {
-            Some(Fate::Made(())) => Some((true, "Group deleted successfully")),
-            Some(Fate::Unknown) => Some((false, GROUP_DELETION_UNKNOWN)),
-            Some(Fate::NotMade) | None => None,
+        // Deleted only once empty: these rules cover no session.
+        let said = match going.fate(&state, e).await {
+            Fate::Made(()) => Some((true, "Group deleted successfully")),
+            Fate::Unknown => Some((false, GROUP_DELETION_UNKNOWN)),
+            Fate::NotMade => None,
         };
         if let Some((made, said)) = said {
             let said = if made {
@@ -1191,21 +1197,11 @@ pub async fn delete_vauban_group_web(
         }
     }
     match deleted {
-        Ok(_) => {
-            crate::services::emit_audit(
-                &state,
-                crate::ipc::AuditEvent::new(
-                    shared::messages::AuditEventType::GroupDeleted,
-                    format!(r#"{{"group":"{}"}}"#, uuid_str),
-                )
-                .user(auth_user.uuid.clone()),
-            );
-            htmx_or_flash_redirect(
-                &headers,
-                flash.success("Group deleted successfully"),
-                "/accounts/groups",
-            )
-        }
+        Ok(_) => htmx_or_flash_redirect(
+            &headers,
+            flash.success("Group deleted successfully"),
+            "/accounts/groups",
+        ),
         Err(AppError::Conflict(said)) => htmx_or_flash_redirect(
             &headers,
             flash.error(said),

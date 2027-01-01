@@ -2328,6 +2328,20 @@ async fn dispatch_approval_decision(
     // hook (the IPC call below moves the original).
     let decision_reason_clone = decision_reason.clone();
 
+    // In the audit log first: what a decision gives or takes away leaves no
+    // doubt about who made it.
+    let (kind, label) = decision_line(decision);
+    let details = serde_json::json!({
+        "decision": label, "duration_seconds": duration_override_seconds,
+    });
+    let line = crate::ipc::AuditEvent::new(kind, details.to_string())
+        .user(auth_user.uuid.clone())
+        .session(session_uuid.to_string())
+        .ip(Some(resolved_ip));
+    let announced = crate::services::announced::Announced::events(state, vec![line])
+        .await
+        .map_err(crate::services::announced::unavailable)?;
+
     let outcome = state
         .access_client
         .record_approval_decision(
@@ -2342,7 +2356,15 @@ async fn dispatch_approval_decision(
         )
         .await;
 
-    // Before the audit and the mail, which may be slow. Whatever access
+    match &outcome {
+        Ok(Ok(_)) => announced.done(),
+        // Access says "not found" of a database that failed it, too.
+        Ok(Err(shared::messages::ApprovalDenyReason::SessionNotFound)) => drop(announced),
+        Ok(Err(_)) => announced.not_done(),
+        Err(e) => announced.failed(e),
+    }
+
+    // Before the mail, which may be slow. Whatever access
     // answered: a revocation whose answer was lost is made all the same, and
     // cannot be asked twice.
     // Access says "not found" of a database that failed it, too.
@@ -2433,37 +2455,6 @@ async fn dispatch_approval_decision(
                 "JIT access request decision recorded via IPC"
             );
 
-            // Audit: an approval grants privileged access -> escalation.
-            // The decision is already durable on the access side, so a
-            // failed critical emit is logged (we cannot un-grant), but the
-            // WORM record is still attempted with delivery confirmation.
-            let (ev, label) = match decision {
-                shared::messages::ApprovalDecisionKind::Approve => {
-                    (shared::messages::AuditEventType::ApprovalGranted, "granted")
-                }
-                shared::messages::ApprovalDecisionKind::Reject => {
-                    (shared::messages::AuditEventType::ApprovalDenied, "denied")
-                }
-                shared::messages::ApprovalDecisionKind::Revoke => {
-                    (shared::messages::AuditEventType::ApprovalRevoked, "revoked")
-                }
-                shared::messages::ApprovalDecisionKind::UpdateDuration => (
-                    shared::messages::AuditEventType::ApprovalDurationUpdated,
-                    "duration_updated",
-                ),
-            };
-            if let Err(e) = crate::services::emit_audit_critical(
-                state,
-                crate::ipc::AuditEvent::new(ev, format!(r#"{{"decision":"{label}"}}"#))
-                    .user(auth_user.uuid.clone())
-                    .session(session_uuid.to_string())
-                    .ip(Some(resolved_ip)),
-            )
-            .await
-            {
-                tracing::error!(error = %e, "approval decision: critical audit emit failed");
-            }
-
             // Email the requester (Issue #10). Best-effort: a failure
             // here is logged but never bubbles up -- the audit row is
             // already durable on the access-side, so the user has
@@ -2514,6 +2505,19 @@ async fn dispatch_approval_decision(
             );
             Ok(ApprovalOutcome::Denied(reason))
         }
+    }
+}
+
+/// The audit line of a decision, and its name there.
+fn decision_line(
+    decision: shared::messages::ApprovalDecisionKind,
+) -> (shared::messages::AuditEventType, &'static str) {
+    use shared::messages::{ApprovalDecisionKind as Kind, AuditEventType as Event};
+    match decision {
+        Kind::Approve => (Event::ApprovalGranted, "granted"),
+        Kind::Reject => (Event::ApprovalDenied, "denied"),
+        Kind::Revoke => (Event::ApprovalRevoked, "revoked"),
+        Kind::UpdateDuration => (Event::ApprovalDurationUpdated, "duration_updated"),
     }
 }
 

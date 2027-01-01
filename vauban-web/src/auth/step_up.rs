@@ -135,7 +135,7 @@ pub async fn enforce_totp_step_up(
             state,
             crate::ipc::AuditEvent::new(
                 shared::messages::AuditEventType::AccessDenied,
-                format!(r#"{{"seam":"step_up","reason":"{err:?}"}}"#),
+                serde_json::json!({"seam": "step_up", "reason": format!("{err:?}")}).to_string(),
             )
             .user(operator_uuid_str.to_string()),
         );

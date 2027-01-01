@@ -842,7 +842,7 @@ pub async fn connect_ssh(
                     &state,
                     crate::ipc::AuditEvent::new(
                         shared::messages::AuditEventType::SessionRequested,
-                        format!(r#"{{"protocol":"ssh","asset":"{}"}}"#, asset.name),
+                        serde_json::json!({"protocol": "ssh", "asset": asset.name}).to_string(),
                     )
                     .user(auth_user.uuid.to_string())
                     .session(session_id.clone())
@@ -1107,15 +1107,40 @@ pub async fn fetch_ssh_host_key(
     // When the key changes, the SQL assets that use this asset as
     // their gateway are re-versioned in the same transaction.
     let key_changes = stored_host_key.as_deref() != Some(host_key.as_str());
-    match crate::services::db_route::pin_host_key(
+    // In the audit log first, with no connection held meanwhile: this is who
+    // the asset is from now on.
+    drop(conn);
+    let announced = match crate::services::announced::Announced::one(
+        &state,
+        shared::messages::AuditEventType::AssetAnchorPinned,
+        serde_json::json!({
+            "asset": asset_uuid, "anchor": "ssh_host_key", "outcome": "pinned",
+            "fingerprint": fingerprint,
+        }),
+        &auth_user.uuid,
+    )
+    .await
+    {
+        Ok(said) => said,
+        Err(_) => return htmx_error_response(crate::services::announced::AUDIT_REFUSED),
+    };
+    let mut conn = match state.db_pool.get().await {
+        Ok(conn) => conn,
+        Err(_) => {
+            announced.not_done();
+            return htmx_error_response("Database connection error. Please try again.");
+        }
+    };
+    let pinned = crate::services::db_route::pin_host_key(
         &mut conn,
         asset_uuid,
         asset.id,
         &patch,
         key_changes,
     )
-    .await
-    {
+    .await;
+    announced.settle_rows(&pinned);
+    match pinned {
         Ok(1) => {}
         Ok(_) => {
             tracing::warn!(
@@ -1321,7 +1346,23 @@ pub async fn push_ssh_public_key(
         probe: false,
     };
 
-    if let Err(e) = proxy_client
+    // A key that opens the target for good: in the audit log first, with no
+    // connection held meanwhile.
+    drop(conn);
+    let announced = match crate::services::announced::Announced::one(
+        &state,
+        shared::messages::AuditEventType::AssetUpdated,
+        serde_json::json!({
+            "asset": asset_uuid, "action": "push_public_key", "public_key": public_key,
+        }),
+        &auth_user.uuid,
+    )
+    .await
+    {
+        Ok(said) => said,
+        Err(_) => return htmx_error_response(crate::services::announced::AUDIT_REFUSED),
+    };
+    let pushed = proxy_client
         .push_public_key(
             &asset.hostname,
             asset.port as u16,
@@ -1332,32 +1373,40 @@ pub async fn push_ssh_public_key(
             supervisor_ref,
             Some(identity),
         )
-        .await
-    {
+        .await;
+    let conn = state.db_pool.get().await;
+    if let Err(e) = pushed {
+        // Dropped: the key may be there although the answer was an error.
+        drop(announced);
         tracing::warn!(asset_uuid = %asset_uuid, error = %e, "Failed to push SSH public key");
         // The push checks the pinned host key: a mismatch seen here marks
         // the asset, as one seen while connecting does.
         if crate::services::ssh_open_failure::of_error(&e)
             == Some(shared::messages::SshOpenFailure::HostKeyMismatch)
+            && let Ok(mut conn) = conn
         {
             flag_ssh_host_key_mismatch(&mut conn, asset_uuid, &asset.connection_config).await;
         }
         return htmx_error_response(crate::services::ssh_open_failure::operation_message(&e));
     }
 
-    // Mark the key as pushed so the UI can reflect the new state. One
-    // key, set in place: the asset was read before the round trip to the
-    // target.
-    let actor_id =
-        crate::services::audit_authors::resolve_actor_id(&mut conn, &auth_user.uuid).await;
-    let patch = crate::models::asset::ConfigPatch::new()
-        .set("ssh_pubkey_pushed", true)
-        .stamped_by(actor_id);
-    if let Err(e) =
-        crate::models::asset::patch_connection_config(&mut conn, asset_uuid, &patch).await
-    {
-        tracing::error!(asset_uuid = %asset_uuid, error = %e, "Failed to persist ssh_pubkey_pushed");
-        // The key was pushed; surface success but note the flag did not persist.
+    announced.done();
+
+    if let Ok(mut conn) = conn {
+        // Mark the key as pushed so the UI can reflect the new state. One
+        // key, set in place: the asset was read before the round trip to the
+        // target.
+        let actor_id =
+            crate::services::audit_authors::resolve_actor_id(&mut conn, &auth_user.uuid).await;
+        let patch = crate::models::asset::ConfigPatch::new()
+            .set("ssh_pubkey_pushed", true)
+            .stamped_by(actor_id);
+        if let Err(e) =
+            crate::models::asset::patch_connection_config(&mut conn, asset_uuid, &patch).await
+        {
+            tracing::error!(asset_uuid = %asset_uuid, error = %e, "Failed to persist ssh_pubkey_pushed");
+            // The key was pushed; surface success but note the flag did not persist.
+        }
     }
 
     tracing::info!(asset_uuid = %asset_uuid, "SSH public key pushed to target");

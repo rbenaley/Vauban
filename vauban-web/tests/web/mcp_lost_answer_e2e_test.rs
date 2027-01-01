@@ -468,7 +468,7 @@ async fn attack_a_server_change_whose_answer_is_lost_stays_in_the_log() {
             ("move by page", "UPDATE \"assets\""),
             ("move by api", "COMMIT"),
             ("key by page", "UPDATE \"assets\""),
-            ("join", "INSERT INTO \"asset_asset_groups\""),
+            ("join", "COMMIT"),
             ("leave", "DELETE FROM \"asset_asset_groups\""),
             ("made by api", "COMMIT"),
             ("made by page", "INSERT INTO \"assets\""),
@@ -1220,7 +1220,7 @@ async fn attack_no_mcp_right_changes_without_an_audit_client() {
     struct Needed;
     impl Drop for Needed {
         fn drop(&mut self) {
-            vauban_web::services::audit::mcp_needs_the_audit(false);
+            vauban_web::services::audit::needs_the_audit(false);
         }
     }
     let app = TestApp::spawn().await;
@@ -1234,7 +1234,7 @@ async fn attack_no_mcp_right_changes_without_an_audit_client() {
     let mut state = app.app_state.clone();
     state.audit_client = None;
     let _needed = Needed;
-    vauban_web::services::audit::mcp_needs_the_audit(true);
+    vauban_web::services::audit::needs_the_audit(true);
     let said = catalogue_action(app, &state, &f.admin, &asset, "approve-mcp-tools").await;
     assert!(flash_of(&said).contains("Nothing was saved"));
     assert_eq!(config_of(app, &asset).await, asset.connection_config);
@@ -1264,7 +1264,7 @@ async fn attack_no_mcp_right_changes_without_an_audit_client() {
     assert_eq!(config_of(app, &asset).await, asset.connection_config);
     // Read by the program at its start.
     let main = include_str!("../../src/main.rs");
-    assert!(main.contains("audit::mcp_needs_the_audit(true);"));
+    assert!(main.contains("audit::needs_the_audit(true);"));
 
     test_db::cleanup(&mut conn).await;
 }
@@ -1708,11 +1708,11 @@ async fn a_refused_removal_from_a_group_is_corrected() {
     test_db::cleanup(&mut conn).await;
 }
 
-/// An asset of another protocol is told once it is made, by the page as by
-/// the API: nothing announced, nothing to correct, and none when refused.
+/// An asset of another protocol is announced like an MCP server, by the page
+/// as by the API, and a refusal is corrected.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial]
-async fn an_asset_that_is_no_mcp_server_is_told_once_made() {
+async fn an_asset_of_any_protocol_is_announced() {
     let app = TestApp::spawn().await;
     let mut conn = app.get_conn().await;
     test_db::cleanup(&mut conn).await;
@@ -1760,7 +1760,7 @@ async fn an_asset_that_is_no_mcp_server_is_told_once_made() {
         flash_of(&page)
     );
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    while lines_of(&log, AuditEventType::AssetCreated).len() < 2
+    while lines_of(&log, AuditEventType::AssetCreated).len() < 4
         || lines_of(&log, AuditEventType::AssetUpdated).is_empty()
     {
         assert!(
@@ -1770,9 +1770,12 @@ async fn an_asset_that_is_no_mcp_server_is_told_once_made() {
         );
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
-    assert_eq!(lines_of(&log, AuditEventType::AssetCreated).len(), 2);
+    // Made, refused and corrected, made by the page.
+    assert_eq!(lines_of(&log, AuditEventType::AssetCreated).len(), 4);
     assert_eq!(lines_of(&log, AuditEventType::AssetUpdated).len(), 1);
-    assert!(second_thoughts(&log).is_empty(), "{:?}", all_lines(&log));
+    let back = second_thoughts(&log);
+    assert_eq!(back.len(), 1, "{:?}", all_lines(&log));
+    assert_eq!(back[0]["applied"], false);
     test_db::cleanup(&mut conn).await;
 }
 

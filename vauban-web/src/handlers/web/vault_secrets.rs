@@ -16,7 +16,9 @@
 /// - Delete is a hard delete; the WORM audit trail is the trace.
 use super::rule_form::named_texts;
 use super::*;
+use crate::services::announced::Announced;
 use crate::services::text_limits::LONG_NAME_MAX;
+use shared::messages::AuditEventType;
 
 use crate::templates::secrets::{
     SecretCreateForm, SecretCreateTemplate, SecretDetailData, SecretDetailTemplate, SecretEditData,
@@ -317,9 +319,22 @@ pub async fn create_vault_secret_web(
         }
     };
 
+    let secret_uuid = ::uuid::Uuid::new_v4();
+    let announced = match Announced::one(
+        &state,
+        AuditEventType::VaultSecretCreated,
+        serde_json::json!({"secret": secret_uuid, "name": sanitized_name}),
+        &auth_user.uuid,
+    )
+    .await
+    {
+        Ok(said) => said,
+        Err(said) => return flash_redirect(flash.error(said), "/vault/secrets/new"),
+    };
     let mut conn = match state.db_pool.get().await {
         Ok(c) => c,
         Err(_) => {
+            announced.not_done();
             return flash_redirect(
                 flash.error("Database connection error. Please try again."),
                 "/vault/secrets/new",
@@ -338,7 +353,7 @@ pub async fn create_vault_secret_web(
     };
 
     let new_secret = crate::models::vault_secret::NewVaultSecret {
-        uuid: ::uuid::Uuid::new_v4(),
+        uuid: secret_uuid,
         name: sanitized_name.clone(),
         description: sanitized_desc,
         ciphertext,
@@ -347,30 +362,17 @@ pub async fn create_vault_secret_web(
         updated_by_id: actor_id,
     };
 
-    let inserted_uuid: Result<::uuid::Uuid, _> = diesel::insert_into(vault_secrets::table)
+    let inserted = diesel::insert_into(vault_secrets::table)
         .values(&new_secret)
-        .returning(vault_secrets::uuid)
-        .get_result(&mut conn)
+        .execute(&mut conn)
         .await;
+    announced.settle_rows(&inserted);
 
-    match inserted_uuid {
-        Ok(secret_uuid) => {
-            crate::services::emit_audit(
-                &state,
-                crate::ipc::AuditEvent::new(
-                    shared::messages::AuditEventType::VaultSecretCreated,
-                    format!(
-                        r#"{{"secret":"{}","name":"{}"}}"#,
-                        secret_uuid, sanitized_name
-                    ),
-                )
-                .user(auth_user.uuid.clone()),
-            );
-            flash_redirect(
-                flash.success(format!("Secret '{}' created", sanitized_name)),
-                &format!("/vault/secrets/{}", secret_uuid),
-            )
-        }
+    match inserted {
+        Ok(_) => flash_redirect(
+            flash.success(format!("Secret '{}' created", sanitized_name)),
+            &format!("/vault/secrets/{}", secret_uuid),
+        ),
         Err(diesel::result::Error::DatabaseError(
             diesel::result::DatabaseErrorKind::UniqueViolation,
             _,
@@ -652,9 +654,34 @@ pub async fn update_vault_secret_web(
     };
     let is_active = form.is_active.is_some();
 
+    let sealed = match new_value {
+        None => None,
+        Some(plaintext) => match seal_secret_value(&state, plaintext).await {
+            Ok(ct) => Some(ct),
+            Err(e) => {
+                tracing::error!("Failed to encrypt vault secret value: {}", e);
+                return flash_redirect(
+                    flash.error("Failed to encrypt the secret value"),
+                    &edit_url,
+                );
+            }
+        },
+    };
+    let announced = match Announced::one(
+        &state,
+        AuditEventType::VaultSecretUpdated,
+        serde_json::json!({"secret": parsed_uuid, "name": sanitized_name, "value_rotated": new_value.is_some()}),
+        &auth_user.uuid,
+    )
+    .await
+    {
+        Ok(said) => said,
+        Err(said) => return flash_redirect(flash.error(said), &edit_url),
+    };
     let mut conn = match state.db_pool.get().await {
         Ok(c) => c,
         Err(_) => {
+            announced.not_done();
             return flash_redirect(
                 flash.error("Database connection error. Please try again."),
                 &edit_url,
@@ -675,17 +702,7 @@ pub async fn update_vault_secret_web(
     // Two shapes: metadata-only update (value untouched, version kept) vs
     // value rotation (re-encrypt + version bump). Split so a
     // description-only edit does not re-encrypt (and does not rotate).
-    let result = if let Some(plaintext) = new_value {
-        let ciphertext = match seal_secret_value(&state, plaintext).await {
-            Ok(ct) => ct,
-            Err(e) => {
-                tracing::error!("Failed to encrypt vault secret value: {}", e);
-                return flash_redirect(
-                    flash.error("Failed to encrypt the secret value"),
-                    &edit_url,
-                );
-            }
-        };
+    let result = if let Some(ciphertext) = sealed {
         diesel::update(vault_secrets::table.filter(vault_secrets::uuid.eq(parsed_uuid)))
             .set((
                 vault_secrets::name.eq(&sanitized_name),
@@ -711,27 +728,13 @@ pub async fn update_vault_secret_web(
             .await
     };
 
+    announced.settle_rows(&result);
     match result {
         Ok(0) => flash_redirect(flash.error("Secret not found"), "/vault/secrets"),
-        Ok(_) => {
-            crate::services::emit_audit(
-                &state,
-                crate::ipc::AuditEvent::new(
-                    shared::messages::AuditEventType::VaultSecretUpdated,
-                    format!(
-                        r#"{{"secret":"{}","name":"{}","value_rotated":{}}}"#,
-                        uuid_str,
-                        sanitized_name,
-                        new_value.is_some()
-                    ),
-                )
-                .user(auth_user.uuid.clone()),
-            );
-            flash_redirect(
-                flash.success(format!("Secret '{}' updated", sanitized_name)),
-                &format!("/vault/secrets/{}", uuid_str),
-            )
-        }
+        Ok(_) => flash_redirect(
+            flash.success(format!("Secret '{}' updated", sanitized_name)),
+            &format!("/vault/secrets/{}", uuid_str),
+        ),
         Err(diesel::result::Error::DatabaseError(
             diesel::result::DatabaseErrorKind::UniqueViolation,
             _,
@@ -796,9 +799,27 @@ pub async fn delete_vault_secret_web(
         );
     };
 
+    let announced = match Announced::one(
+        &state,
+        AuditEventType::VaultSecretDeleted,
+        serde_json::json!({"secret": parsed_uuid}),
+        &auth_user.uuid,
+    )
+    .await
+    {
+        Ok(said) => said,
+        Err(said) => {
+            return htmx_or_flash_redirect(
+                &headers,
+                flash.error(said),
+                &format!("/vault/secrets/{}", uuid_str),
+            );
+        }
+    };
     let mut conn = match state.db_pool.get().await {
         Ok(c) => c,
         Err(_) => {
+            announced.not_done();
             return htmx_or_flash_redirect(
                 &headers,
                 flash.error("Database connection error. Please try again."),
@@ -807,22 +828,15 @@ pub async fn delete_vault_secret_web(
         }
     };
 
-    match diesel::delete(vault_secrets::table.filter(vault_secrets::uuid.eq(parsed_uuid)))
+    let deleted = diesel::delete(vault_secrets::table.filter(vault_secrets::uuid.eq(parsed_uuid)))
         .execute(&mut conn)
-        .await
-    {
+        .await;
+    announced.settle_rows(&deleted);
+    match deleted {
         Ok(0) => {
             htmx_or_flash_redirect(&headers, flash.error("Secret not found"), "/vault/secrets")
         }
         Ok(_) => {
-            crate::services::emit_audit(
-                &state,
-                crate::ipc::AuditEvent::new(
-                    shared::messages::AuditEventType::VaultSecretDeleted,
-                    format!(r#"{{"secret":"{}"}}"#, uuid_str),
-                )
-                .user(auth_user.uuid.clone()),
-            );
             htmx_or_flash_redirect(&headers, flash.success("Secret deleted"), "/vault/secrets")
         }
         Err(e) => {
