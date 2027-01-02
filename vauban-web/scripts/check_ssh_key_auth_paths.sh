@@ -127,9 +127,15 @@ if require_file "${PROXY_VAULT}"; then
         echo "       #4: the proxy decrypts credentials in its own address space."
         errors=1
     fi
-    if ! hasE 'DOMAIN_CREDENTIALS[[:space:]]*:[[:space:]]*&str[[:space:]]*=[[:space:]]*"credentials"' "${vault_contents}"; then
-        echo "[lint] forbidden: ${PROXY_VAULT} DOMAIN_CREDENTIALS must equal \"credentials\""
-        echo "       to match vauban-vault's authz allowlist (least privilege)."
+    vault_prod="$(sed '/^#\[cfg(test)\]/,$d' <<<"${vault_contents}")"
+    if ! has 'domain: DOMAIN_SSH.to_string()' "${vault_prod}" \
+        || ! has 'unlabel(opened.expose_secret(), used_for, asset_uuid)' "${vault_prod}"; then
+        echo "[lint] forbidden: ${PROXY_VAULT} must ask for the \`credentials_ssh\` domain"
+        echo "       and compare the label of the secret with the asset of the session (ADR 016)."
+        errors=1
+    fi
+    if has 'pub async fn decrypt' "${vault_prod}"; then
+        echo "[lint] forbidden: ${PROXY_VAULT} gives out a secret without checking whose it is."
         errors=1
     fi
 fi
@@ -143,8 +149,12 @@ if require_file "${PROXY_MAIN}"; then
         echo "       decrypting the vault ciphertexts proxy-side."
         errors=1
     fi
-    if ! hasE 'decrypt\(DOMAIN_CREDENTIALS' "${stripped_main}"; then
-        echo "[lint] forbidden: ${PROXY_MAIN} no longer decrypts via DOMAIN_CREDENTIALS."
+    if [[ "$(grep -c 'SecretUse::Ssh' <<<"${stripped_main}")" -lt 6 ]]; then
+        echo "[lint] forbidden: ${PROXY_MAIN} no longer opens each secret for its use and asset."
+        errors=1
+    fi
+    if [[ "$(grep -cE '!may_operate\(&caller, &(push|test)_session_id\)' <<<"${stripped_main}")" -ne 2 ]]; then
+        echo "[lint] forbidden: ${PROXY_MAIN} pushes or tests a key without checking the token."
         errors=1
     fi
 fi

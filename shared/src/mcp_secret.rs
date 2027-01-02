@@ -1,8 +1,8 @@
 //! The label a secret of an MCP asset carries inside its ciphertext.
 //!
-//! MCP secrets live in the vault's shared `credentials` domain, like SSH,
-//! RDP and SQL ones: the vault does not know whose secret it opens. So
-//! vauban-web encrypts, with the secret, the asset it belongs to and what
+//! MCP secrets live in a vault domain of their own
+//! ([`crate::asset_secret::DOMAIN_MCP`]), but the vault does not know whose
+//! secret it opens. So vauban-web encrypts, with the secret, the asset it belongs to and what
 //! it is for, and vauban-proxy-mcp compares both with the session its
 //! token names once the vault opened the text, before anything is sent or
 //! signed.
@@ -85,23 +85,49 @@ pub fn label(kind: McpSecretKind, asset_uuid: &str, secret: &str) -> Option<Zero
     if !is_canonical_uuid(asset_uuid) || secret.is_empty() {
         return None;
     }
-    let kind = kind.as_str();
-    // Sized up front: growing would leave a copy of the secret behind.
-    let size = LABEL_MAGIC.len() + LABEL_VERSION.len() + kind.len() + asset_uuid.len() + 3;
-    let mut text = Zeroizing::new(String::with_capacity(size + secret.len()));
-    for part in [
+    Some(write(
         LABEL_MAGIC,
         LABEL_VERSION,
-        ":",
-        kind,
-        ":",
+        kind.as_str(),
         asset_uuid,
-        ":",
         secret,
-    ] {
+    ))
+}
+
+/// `<magic><version>:<kind>:<asset uuid>:<secret>`.
+pub(crate) fn write(
+    magic: &str,
+    version: &str,
+    kind: &str,
+    asset_uuid: &str,
+    secret: &str,
+) -> Zeroizing<String> {
+    // Sized up front: growing would leave a copy of the secret behind.
+    let size = magic.len() + version.len() + kind.len() + asset_uuid.len() + 3;
+    let mut text = Zeroizing::new(String::with_capacity(size + secret.len()));
+    for part in [magic, version, ":", kind, ":", asset_uuid, ":", secret] {
         text.push_str(part);
     }
-    Some(text)
+    text
+}
+
+/// The kind, the asset and the secret [`write`] wrote.
+pub(crate) fn read<'a>(
+    opened: &'a str,
+    magic: &str,
+    version: &str,
+) -> Result<(&'a str, &'a str, &'a str), LabelError> {
+    let rest = opened.strip_prefix(magic).ok_or(LabelError::Unlabelled)?;
+    let mut parts = rest.splitn(4, ':');
+    let (Some(named_version), Some(kind), Some(asset), Some(secret)) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return Err(LabelError::Unreadable);
+    };
+    if named_version != version || !is_canonical_uuid(asset) || secret.is_empty() {
+        return Err(LabelError::Unreadable);
+    }
+    Ok((kind, asset, secret))
 }
 
 /// The secret in `opened`, when its label names this asset and this kind.
@@ -110,19 +136,8 @@ pub fn unlabel<'a>(
     kind: McpSecretKind,
     asset_uuid: &str,
 ) -> Result<&'a str, LabelError> {
-    let rest = opened
-        .strip_prefix(LABEL_MAGIC)
-        .ok_or(LabelError::Unlabelled)?;
-    let mut parts = rest.splitn(4, ':');
-    let (Some(LABEL_VERSION), Some(named_kind), Some(named_asset), Some(secret)) =
-        (parts.next(), parts.next(), parts.next(), parts.next())
-    else {
-        return Err(LabelError::Unreadable);
-    };
+    let (named_kind, named_asset, secret) = read(opened, LABEL_MAGIC, LABEL_VERSION)?;
     let named_kind = McpSecretKind::parse(named_kind).ok_or(LabelError::Unreadable)?;
-    if !is_canonical_uuid(named_asset) || secret.is_empty() {
-        return Err(LabelError::Unreadable);
-    }
     if named_asset != asset_uuid {
         return Err(LabelError::OtherAsset);
     }

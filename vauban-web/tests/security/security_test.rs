@@ -4970,8 +4970,9 @@ fn test_proxy_converts_sensitive_to_secret() {
         "proxy must build SshCredential by decrypting vault ciphertexts"
     );
     assert!(
-        source.contains("decrypt(DOMAIN_CREDENTIALS"),
-        "proxy must decrypt via the `credentials` vault domain"
+        source.matches(".open(SecretUse::Ssh").count() + source.matches(".open(\n").count() >= 6
+            && !source.contains(".decrypt("),
+        "proxy must open every secret for the asset of its token"
     );
     // Regression guard: the proxy must not resurrect the old SensitiveString
     // clear-text-over-IPC conversion path.
@@ -5314,8 +5315,8 @@ fn test_vau002_matrix_denies_mfa_secret_exfiltration() {
         "web VaultDecrypt must be limited to the secrets domain"
     );
     assert!(
-        !source.contains("domain == DOMAIN_CREDENTIALS || domain == DOMAIN_SECRETS"),
-        "web VaultDecrypt must NOT cover the credentials domain"
+        !source.contains("Message::VaultDecrypt { domain, .. }) => CREDENTIAL_DOMAINS"),
+        "web VaultDecrypt must NOT cover the domains of credentials"
     );
     assert!(
         !source.contains("(VaultPeer::Web, Message::VaultDecrypt { domain, .. }) => true"),
@@ -5574,17 +5575,22 @@ fn test_migrate_handles_mfa_secrets() {
 /// migrate_secrets must migrate credential secrets in connection_config.
 #[test]
 fn test_migrate_handles_credential_secrets() {
-    let source = include_str!("../../../vauban-supervisor/src/admin.rs");
+    let admin = include_str!("../../../vauban-supervisor/src/admin.rs");
+    let step = include_str!("../../../vauban-supervisor/src/asset_secret_migration.rs");
     assert!(
-        source.contains("migrate_credential_secrets"),
-        "migrate_secrets must have migrate_credential_secrets function"
+        admin.matches("asset_secret_migration::run").count() >= 2,
+        "migrate-secrets and migrate-asset-secrets must run the same step"
     );
-    assert!(
-        source.contains("\"password\"")
-            && source.contains("\"private_key\"")
-            && source.contains("\"passphrase\""),
-        "migrate_secrets must encrypt password, private_key, and passphrase fields"
-    );
+    for field in ["password", "private_key", "passphrase"] {
+        assert!(
+            step.contains(&format!("\"{field}\"")),
+            "{field} must be sealed"
+        );
+        assert!(
+            step.contains(&format!("\"gateway_{field}\"")),
+            "the copy of {field} for the SQL proxy must be known"
+        );
+    }
 }
 
 // =============================================================================

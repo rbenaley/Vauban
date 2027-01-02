@@ -21,3 +21,4 @@ doc-family only).
 | [013](013-signed-session-tokens.md) | Session tokens are signed with a hybrid key; only `vauban-access` signs | Accepted |
 | [014](014-live-session-monitoring.md) | A live view of a session is announced, passive and rebuilt on the server | Accepted (qualified on FreeBSD, 2026-12-22) |
 | [015](015-mcp-identity-composite-signature.md) | The identity forwarded to an MCP server is signed with a composite key (RFC 10073) | Accepted |
+| [016](016-vault-domain-per-protocol.md) | Each protocol has its own vault domain, and every secret names its asset | Accepted |

@@ -1,4 +1,4 @@
-//! Reads the former format of MCP secrets, for `migrate-mcp-secrets`.
+//! Reads the former format of MCP secrets, for `migrate-asset-secrets`.
 //!
 //! For a time the secrets of an MCP asset had two key domains of their
 //! own, and the vault sealed each ciphertext for the asset's UUID. They now

@@ -1913,7 +1913,7 @@ fn the_vault_refusal_sentences_are_frozen() {
     assert_eq!(
         crate::vault::SECRET_SEAL_REFUSED,
         "the vault cannot open the secret (forged, damaged, or saved before the upgrade; refused): \
-         run `vauban-supervisor migrate-mcp-secrets`, or enter the secret again"
+         run `vauban-supervisor migrate-asset-secrets`, or enter the secret again"
     );
     assert_eq!(
         crate::vault::VAULT_UNAVAILABLE_SENTENCE,
@@ -1950,7 +1950,7 @@ fn the_vault_refusal_sentences_are_frozen() {
     assert_eq!(
         open(&seal),
         "Credential refused: the vault cannot open the secret (forged, damaged, or saved before the upgrade; refused): \
-         run `vauban-supervisor migrate-mcp-secrets`, or enter the secret again"
+         run `vauban-supervisor migrate-asset-secrets`, or enter the secret again"
     );
     assert_eq!(
         open(&late),
@@ -1965,7 +1965,7 @@ fn the_vault_refusal_sentences_are_frozen() {
     assert_eq!(
         discover(&seal),
         "Credential refused: the vault cannot open the secret (forged, damaged, or saved before the upgrade; refused): \
-         run `vauban-supervisor migrate-mcp-secrets`, or enter the secret again"
+         run `vauban-supervisor migrate-asset-secrets`, or enter the secret again"
     );
     assert_eq!(
         discover(&late),
@@ -1979,7 +1979,7 @@ fn the_vault_refusal_sentences_are_frozen() {
     assert_eq!(
         crate::identity_refusal(crate::IDENTITY_NOT_SIGNED, &seal),
         "Identity cannot be signed: the vault cannot open the secret (forged, damaged, or saved \
-         before the upgrade; refused): run `vauban-supervisor migrate-mcp-secrets`, or enter \
+         before the upgrade; refused): run `vauban-supervisor migrate-asset-secrets`, or enter \
          the secret again"
     );
     // Every way the vault fails to answer, as the open reads it after the

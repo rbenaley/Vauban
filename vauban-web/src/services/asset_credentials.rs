@@ -21,6 +21,10 @@ use shared::vault_envelope::is_vault_envelope;
 use crate::error::{AppError, AppResult};
 use crate::ipc::VaultCryptoClient;
 use crate::models::asset::{AssetType, CREDENTIAL_FIELDS, TrustAnchorFlag};
+use shared::asset_secret::{
+    DOMAIN_GATEWAY, DOMAIN_MCP, DOMAIN_RDP, DOMAIN_SQL, DOMAIN_SSH, FORMAT, FORMAT_KEY, SSH_FIELDS,
+    SecretUse,
+};
 
 /// Shown when a secret cannot be encrypted. Nothing was written.
 pub const VAULT_UNAVAILABLE_MESSAGE: &str =
@@ -387,6 +391,11 @@ pub fn keeps_a_stored_secret(stored: &Value, next: &Value) -> bool {
 /// secret and no vault to encrypt it, or when a new value pretends to
 /// be encrypted already. A document without a new secret needs no vault.
 ///
+/// The copies of SSH secrets for the SQL proxy follow the secrets: see
+/// [`encrypt_connection_config`]. A document is marked as following ADR 016
+/// (`shared::asset_secret::FORMAT_KEY`) unless it keeps a ciphertext of before,
+/// which no proxy opens and which only the offline migration can read.
+///
 /// An identity seed the row holds in clear is removed, not sealed
 /// (`mcp_identity_key::forget_a_stored_clear_seed`).
 pub async fn seal(
@@ -398,12 +407,15 @@ pub async fn seal(
     if asset_type == AssetType::Mcp {
         crate::services::mcp_identity_key::forget_a_stored_clear_seed(config, stored);
     }
+    follow_gateway_copies(config, stored, asset_type);
     let mut has_new = false;
+    let mut keeps_an_old_one = false;
     for field in CREDENTIAL_FIELDS {
         let Some(value) = secret(config, field) else {
             continue;
         };
         if secret(stored, field) == Some(value) {
+            keeps_an_old_one |= stored.get(FORMAT_KEY).is_none() && is_vault_envelope(value);
             continue;
         }
         if is_vault_envelope(value.trim()) {
@@ -412,9 +424,36 @@ pub async fn seal(
         has_new = true;
     }
     match vault {
-        Some(vault) => encrypt_connection_config(vault, config, asset_type, asset_uuid).await,
-        None if has_new => Err(AppError::Ipc(VAULT_UNAVAILABLE_MESSAGE.to_string())),
-        None => Ok(()),
+        Some(vault) => encrypt_connection_config(vault, config, asset_type, asset_uuid).await?,
+        None if has_new => return Err(AppError::Ipc(VAULT_UNAVAILABLE_MESSAGE.to_string())),
+        None => return Ok(()),
+    }
+    if let Some(obj) = config.as_object_mut() {
+        if keeps_an_old_one || !given_fields().any(|f| obj.contains_key(f)) {
+            obj.remove(FORMAT_KEY);
+        } else {
+            obj.insert(FORMAT_KEY.to_string(), FORMAT.into());
+        }
+    }
+    Ok(())
+}
+
+/// The copies of the SSH secrets for the SQL proxy, before anything is
+/// encrypted: the copy of a secret that is kept is the one the row holds, and
+/// there is none for a secret that is gone, that is new (it is encrypted with
+/// it), or of another protocol. What the document says of them is not read.
+fn follow_gateway_copies(config: &mut Value, stored: &Value, asset_type: AssetType) {
+    for (field, copy, _) in SSH_FIELDS {
+        let kept = asset_type == AssetType::Ssh
+            && secret(config, field).is_some_and(|now| secret(stored, field) == Some(now));
+        let copied = stored.get(copy).filter(|_| kept).cloned();
+        let Some(obj) = config.as_object_mut() else {
+            return;
+        };
+        match copied {
+            Some(value) => obj.insert(copy.to_string(), value),
+            None => obj.remove(copy),
+        };
     }
 }
 
@@ -1386,56 +1425,75 @@ pub(crate) fn compute_updated_connection_config(
 /// Encrypts the `CREDENTIAL_FIELDS` in-place. Non-credential fields
 /// (username, auth_type, host_key, etc.) are left as-is.
 ///
-/// Every secret goes to the vault's `credentials` domain. An MCP asset's
-/// is encrypted with a label naming the asset (`asset_uuid`) and what the
-/// secret is for (`shared::mcp_secret`): the MCP proxy uses only a secret
-/// whose label names the asset of its session, so no SSH / RDP secret nor
-/// another asset's can be sent to an MCP upstream.
+/// Every secret is encrypted in the domain of its protocol, behind a label
+/// that names the asset and what the secret is for ([`labelled`], ADR 016):
+/// the proxy of the protocol alone opens it, and uses it for this asset alone.
+/// An SSH secret is encrypted a second time for the SQL proxy, which signs in
+/// to an SSH gateway and is refused what the SSH proxy opens. A field this type
+/// of asset does not use is removed: no proxy would open it.
 pub(crate) async fn encrypt_connection_config(
     vault: &crate::ipc::VaultCryptoClient,
     config: &mut serde_json::Value,
     asset_type: AssetType,
     asset_uuid: &uuid::Uuid,
 ) -> crate::error::AppResult<()> {
-    let credential_fields = crate::models::asset::CREDENTIAL_FIELDS;
     let asset_id = asset_uuid.to_string();
-    if let Some(obj) = config.as_object_mut() {
-        for field in &credential_fields {
-            if let Some(serde_json::Value::String(val)) = obj.get(*field)
-                && !val.is_empty()
-                && !is_vault_envelope(val)
-            {
-                // `label` always takes a `Uuid` and a secret that is not
-                // empty; without a label the MCP proxy would refuse it.
-                let labelled = mcp_secret_kind(asset_type, field)
-                    .and_then(|kind| shared::mcp_secret::label(kind, &asset_id, val));
-                let text = labelled.as_ref().map_or(val.as_str(), |t| t.as_str());
-                let encrypted = vault.encrypt("credentials", text).await?;
-                let clear = obj.insert(field.to_string(), serde_json::Value::String(encrypted));
-                if let Some(serde_json::Value::String(mut clear)) = clear {
-                    zeroize::Zeroize::zeroize(&mut clear);
-                }
+    let Some(obj) = config.as_object_mut() else {
+        return Ok(());
+    };
+    for field in CREDENTIAL_FIELDS {
+        let Some(Value::String(val)) = obj.get(field) else {
+            continue;
+        };
+        if val.is_empty() || is_vault_envelope(val) {
+            continue;
+        }
+        let mut writes = Vec::new();
+        if let Some((domain, text)) = labelled(asset_type, field, &asset_id, val) {
+            writes.push((field, vault.encrypt(domain, &text).await?));
+            let copy = SSH_FIELDS.iter().find(|(f, _, _)| *f == field);
+            if let Some((_, copy, _)) = copy.filter(|_| asset_type == AssetType::Ssh) {
+                writes.push((*copy, vault.encrypt(DOMAIN_GATEWAY, &text).await?));
             }
+        }
+        if let Some(Value::String(mut clear)) = obj.remove(field) {
+            zeroize::Zeroize::zeroize(&mut clear);
+        }
+        for (name, ciphertext) in writes {
+            obj.insert(name.to_string(), Value::String(ciphertext));
         }
     }
     Ok(())
 }
 
-/// What a credential field of an MCP asset is for. `None` for every other
-/// asset, and for a field an MCP asset does not use: encrypted without a
-/// label, the MCP proxy would refuse it.
-pub(crate) fn mcp_secret_kind(
+/// The vault domain of a credential field of an asset, and the text to
+/// encrypt there. `None` for a field this type of asset does not use.
+pub(crate) fn labelled(
     asset_type: AssetType,
     field: &str,
-) -> Option<shared::mcp_secret::McpSecretKind> {
-    use shared::mcp_secret::McpSecretKind;
-    match (asset_type, field) {
-        (AssetType::Mcp, "password") => Some(McpSecretKind::Bearer),
+    asset_uuid: &str,
+    secret: &str,
+) -> Option<(&'static str, zeroize::Zeroizing<String>)> {
+    use shared::mcp_secret::{McpSecretKind, label as mcp_label};
+    let mcp = |kind| Some((DOMAIN_MCP, mcp_label(kind, asset_uuid, secret)?));
+    let (domain, used_for) = match (asset_type, field) {
+        (AssetType::Mcp, "password") => return mcp(McpSecretKind::Bearer),
         (AssetType::Mcp, crate::services::mcp_identity_key::SIGNING_KEY_FIELD) => {
-            Some(McpSecretKind::IdentityKey)
+            return mcp(McpSecretKind::IdentityKey);
         }
-        _ => None,
-    }
+        (AssetType::Ssh, "password") => (DOMAIN_SSH, SecretUse::SshPassword),
+        (AssetType::Ssh, "private_key") => (DOMAIN_SSH, SecretUse::SshPrivateKey),
+        (AssetType::Ssh, "passphrase") => (DOMAIN_SSH, SecretUse::SshPassphrase),
+        (AssetType::Rdp, "password") => (DOMAIN_RDP, SecretUse::RdpPassword),
+        (AssetType::Mysql | AssetType::Postgres, "password") => {
+            (DOMAIN_SQL, SecretUse::SqlPassword)
+        }
+        _ => return None,
+    };
+    Some((
+        domain,
+        shared::asset_secret::label(used_for, asset_uuid, secret)?,
+    ))
 }
 
 /// Store the hop-2 transport of an MCP asset. Blank keeps the stored
@@ -1713,6 +1771,57 @@ mod tests {
             .await
             .is_ok()
         );
+    }
+
+    /// The copy of an SSH secret for the SQL proxy follows it: kept with it,
+    /// gone with it, and never taken from what is asked to be stored.
+    #[tokio::test]
+    async fn attack_a_forged_gateway_copy_is_rejected() {
+        let asset = uuid::Uuid::nil();
+        let stored = json!({
+            "password": STORED, "gateway_password": "v1:Q09QWQ==", "credential_format": 2,
+        });
+        for (asset_type, asked, want) in [
+            // Kept, whatever is said of the copy.
+            (
+                AssetType::Ssh,
+                json!({ "password": STORED, "gateway_password": "v1:Zm9yZ2Vk" }),
+                Some("v1:Q09QWQ=="),
+            ),
+            (
+                AssetType::Ssh,
+                json!({ "password": STORED }),
+                Some("v1:Q09QWQ=="),
+            ),
+            // Gone.
+            (
+                AssetType::Ssh,
+                json!({ "gateway_password": "v1:Q09QWQ==" }),
+                None,
+            ),
+            // Another field, another protocol.
+            (
+                AssetType::Ssh,
+                json!({ "password": STORED, "gateway_private_key": "v1:Zm9yZ2Vk" }),
+                Some("v1:Q09QWQ=="),
+            ),
+            (
+                AssetType::Rdp,
+                json!({ "password": STORED, "gateway_password": "v1:Q09QWQ==" }),
+                None,
+            ),
+        ] {
+            let mut config = asked.clone();
+            seal(None, &mut config, &stored, (asset_type, &asset))
+                .await
+                .expect("nothing new");
+            assert_eq!(
+                config.get("gateway_password").and_then(Value::as_str),
+                want,
+                "{asked}"
+            );
+            assert!(config.get("gateway_private_key").is_none(), "{asked}");
+        }
     }
 
     #[test]

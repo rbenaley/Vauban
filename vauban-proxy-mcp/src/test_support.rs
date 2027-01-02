@@ -111,11 +111,11 @@ pub(crate) fn json_request(body: serde_json::Value) -> axum::extract::Request {
 
 /// The vault's key ring for asset secrets, as the vault derives it.
 fn credentials() -> vauban_vault::keyring::Keyring {
-    vauban_vault::keyring::Keyring::new(&[7; 32], "credentials", 1)
+    vauban_vault::keyring::Keyring::new(&[7; 32], "credentials_mcp", 1)
 }
 
-/// What the database holds for an SSH, RDP or SQL secret, or for an MCP one
-/// saved before labels: `secret` really encrypted in `credentials`.
+/// A secret of the domain of MCP secrets
+/// without its label: `secret` really encrypted in `credentials_mcp`.
 pub(crate) fn unlabelled(secret: &str) -> Vec<u8> {
     credentials()
         .encrypt(secret.as_bytes())

@@ -93,7 +93,8 @@ async fn insert_gateway(pool: &DbPool, config: serde_json::Value) -> i32 {
 }
 
 fn gateway_config() -> serde_json::Value {
-    serde_json::json!({ "auth_type": "password", "password": "v1:c", "ssh_host_key": HOST_KEY })
+    serde_json::json!({ "auth_type": "password", "password": "v1:ssh",
+        "gateway_password": "v1:c", "ssh_host_key": HOST_KEY })
 }
 
 /// A SQL asset of `engine`, direct or through `gateway`.

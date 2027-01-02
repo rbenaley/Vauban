@@ -15,6 +15,7 @@ use russh::keys::PrivateKey;
 use russh::server::{self, Auth, ChannelOpenHandle, Msg, Session};
 use russh::{Channel, MethodKind, MethodSet};
 use secrecy::SecretString;
+use shared::asset_secret::SecretUse;
 use shared::messages::{DbChannelResolution, DbGatewayAccess, DbRouteMode};
 use shared::session_token::TokenRoute;
 use tokio::net::{TcpListener, TcpStream};
@@ -333,7 +334,12 @@ pub struct Vault {
 
 #[async_trait::async_trait]
 impl Secrets for Vault {
-    async fn decrypt(&self, ciphertext: &str) -> Result<SecretString, VaultError> {
+    async fn decrypt(
+        &self,
+        _: SecretUse,
+        _: &str,
+        ciphertext: &str,
+    ) -> Result<SecretString, VaultError> {
         self.asked.lock().unwrap().push(ciphertext.to_string());
         ciphertext
             .strip_prefix("v1:")

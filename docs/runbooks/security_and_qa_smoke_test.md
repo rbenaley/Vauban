@@ -311,6 +311,44 @@ Only with ACME configured.
 
 **Pass:** sessions open normally during the two minutes it takes to give up.
 
+## 8. Secrets in the vault (*security*)
+
+Needs a copy of the database of before the upgrade, with an SSH, an RDP, a SQL
+and an MCP asset that open, and a SQL asset behind an SSH gateway.
+
+### 8.1 The upgrade
+
+1. Install, run `migrate`, and start Vauban.
+2. Stop it. Run `vauban-supervisor migrate-asset-secrets --dry-run`, then
+   without `--dry-run` (with `--accept-shared` for the MCP asset). Start Vauban.
+3. Run the command once more.
+
+**Pass:** 1 is refused and names the command. After 2 every asset opens, the one
+behind the gateway too, with no secret typed. 3 seals nothing.
+
+### 8.2 A copied secret
+
+On a staging bastion, after 8.1.
+
+1. In the database, copy `connection_config.password` of one RDP asset onto
+   another one. Open the second.
+2. Do the same between two SSH assets, and test the key of an SSH asset that was
+   given the `private_key` of another.
+
+**Pass:** each is refused, the log of the proxy says *the stored secret is the
+one of another asset* or *secret refused* with the asset, and the target sees no
+attempt to sign in. Enter the secret again: the asset opens.
+
+### 8.3 A copied secret at the upgrade
+
+On the copy of the database, before the migration.
+
+1. Copy the password of an SSH asset onto an RDP one. Run the command.
+2. Run it again, then with `--accept-shared` and the UUID of the SSH asset.
+
+**Pass:** 1 and 2 name both assets. After the last run the SSH asset opens and
+the RDP one is still refused, whatever the number of runs.
+
 ## Related
 
 - [Adversarial review](adversarial_review.md)

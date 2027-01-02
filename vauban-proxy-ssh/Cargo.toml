@@ -59,6 +59,8 @@ bytes = "1"
 async-trait.workspace = true
 
 [dev-dependencies]
+# Installs the key of a test in the token gate; never in a production build.
+shared = { workspace = true, features = ["test-seams"] }
 # Testing utilities
 tokio = { workspace = true, features = ["test-util"] }
 nix.workspace = true

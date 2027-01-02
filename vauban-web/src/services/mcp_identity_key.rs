@@ -506,7 +506,7 @@ mod tests {
         assert_eq!(seal["former_key_replaced"], true);
         let save = forwarding_audit_details("a", Some(&before), &cfg, true).unwrap();
         assert_eq!(save["former_key_replaced"], true);
-        // Forwarding off: removed, so that `migrate-mcp-secrets` passes once
+        // Forwarding off: removed, so that `migrate-asset-secrets` passes once
         // the asset is saved.
         let mut off = former_pair();
         off["forward_identity_headers"] = json!(false);

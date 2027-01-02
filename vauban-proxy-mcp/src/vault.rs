@@ -14,9 +14,9 @@
 //!
 //! SECURITY: vauban-web ships only vault ciphertext in
 //! `McpSessionOpen.credential_blob` and `McpSessionSigningKey.key_blob`.
-//! The vault opens any secret of the `credentials` domain (SSH, RDP, SQL
-//! and MCP ones) without knowing whose it is; authz: `VaultPeer::ProxyMcp`
-//! → `Decrypt{credentials}` only (`vauban-vault/src/authz.rs`). So this
+//! The vault opens any secret of the `credentials_mcp` domain without knowing
+//! whose it is; authz: `VaultPeer::ProxyMcp` → `Decrypt{credentials_mcp}` only
+//! (`vauban-vault/src/authz.rs`): never an SSH, RDP or SQL secret. So this
 //! client reads the label inside the opened text (`shared::mcp_secret`)
 //! and gives back a secret only when it names the asset of the session
 //! token and what the secret is asked for: a compromised web can hand over
@@ -40,14 +40,14 @@ use tracing::{debug, error, info, warn};
 /// the audit).
 pub use shared::mcp_secret::McpSecretKind as SecretKind;
 
-/// The vault domain of every asset secret.
-const DOMAIN: &str = "credentials";
+/// The vault domain of the secrets of MCP assets (ADR 016).
+const DOMAIN: &str = shared::asset_secret::DOMAIN_MCP;
 
 /// Why a secret without a label is refused, and what the operator runs
 /// once to label those saved before the upgrade.
 pub const SECRET_NOT_SEALED_FOR_ASSET: &str = "the secret is not sealed for this MCP asset \
 (saved before the upgrade, or taken from another asset): run `vauban-supervisor \
-migrate-mcp-secrets`, or enter the secret again";
+migrate-asset-secrets`, or enter the secret again";
 
 /// Why a secret labelled for another asset is refused.
 pub const SECRET_OF_ANOTHER_ASSET: &str = "the secret is sealed for another asset (refused)";
@@ -81,7 +81,7 @@ pub const VAULT_UNAVAILABLE: &str = "vault_unavailable";
 /// What an open reads when the vault cannot open a secret with its key.
 /// The vault's own words go to the log only.
 pub const SECRET_SEAL_REFUSED: &str = "the vault cannot open the secret (forged, damaged, or \
-saved before the upgrade; refused): run `vauban-supervisor migrate-mcp-secrets`, or enter the \
+saved before the upgrade; refused): run `vauban-supervisor migrate-asset-secrets`, or enter the \
 secret again";
 
 /// What an open reads first when the vault cannot answer; the detail
@@ -564,7 +564,7 @@ mod tests {
         assert_eq!(
             SECRET_NOT_SEALED_FOR_ASSET,
             "the secret is not sealed for this MCP asset (saved before the upgrade, \
-             or taken from another asset): run `vauban-supervisor migrate-mcp-secrets`, \
+             or taken from another asset): run `vauban-supervisor migrate-asset-secrets`, \
              or enter the secret again"
         );
         assert_eq!(
@@ -719,7 +719,7 @@ mod tests {
         );
     }
 
-    /// The only decrypt the proxy sends names the `credentials` domain and
+    /// The only decrypt the proxy sends names the `credentials_mcp` domain and
     /// carries the ciphertext as web gave it.
     #[tokio::test]
     async fn the_proxy_asks_the_vault_in_the_credentials_domain() {
@@ -744,7 +744,7 @@ mod tests {
             } => (domain, ciphertext),
             other => panic!("expected VaultDecrypt, got {other:?}"),
         });
-        assert_eq!(asked, want.map(|ct| ("credentials".to_string(), ct)));
+        assert_eq!(asked, want.map(|ct| ("credentials_mcp".to_string(), ct)));
         reader.await.unwrap();
     }
 

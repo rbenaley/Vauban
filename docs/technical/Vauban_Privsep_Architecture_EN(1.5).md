@@ -8,12 +8,16 @@
 > [Vauban_Privsep_Architecture_EN(1.4).md](Vauban_Privsep_Architecture_EN(1.4).md).
 >
 > **1.5 amended 30 December 2026 (no version bump, crates 1.0.0-rc.1):**
-> MCP secrets use the `credentials` domain of the vault, as SSH, RDP and
-> SQL ones do. `vauban-web` encrypts them with a label naming their asset
+> `vauban-web` encrypts MCP secrets with a label naming their asset
 > and kind; `vauban-proxy-mcp` has the vault open them (`VaultDecrypt`)
 > and compares the label with the visit's asset before it sends or signs
-> anything. Accepted limit: a compromised MCP proxy can decrypt any
-> `credentials` secret whose ciphertext it holds.
+> anything.
+>
+> **1.5 amended 31 December 2026 (no version bump):** each protocol has its
+> own domain in the vault, and every proxy does for its secrets what the MCP
+> proxy did ([ADR 016](../adr/016-vault-domain-per-protocol.md)). Accepted
+> limit: a compromised proxy can decrypt any secret of its own protocol whose
+> ciphertext it holds.
 > `TOPOLOGY` is unchanged. See
 > [Vauban_MCP_Architecture_EN(1.1).md](Vauban_MCP_Architecture_EN(1.1).md).
 >
@@ -1420,7 +1424,7 @@ Only two services maintain direct database connections. All other services opera
 |---------|----------------|--------|
 | `vauban-web` | **Direct** (Diesel, connection pool) | Manages users, assets, sessions, groups |
 | `vauban-access` | **Direct** (Diesel, optional) | Manages access rules, groups, asset groups |
-| `vauban-supervisor` | **Direct** (Diesel, admin commands only) | CLI operations: create-superuser, seed-data, migrate-secrets |
+| `vauban-supervisor` | **Direct** (Diesel, admin commands only) | CLI operations: create-superuser, seed-data, migrate-secrets, migrate-asset-secrets |
 | `vauban-auth` | None | Password hashing and LDAPS via a mandatory IPC channel (Web -> Auth). TOTP and JWT stay in vauban-web. |
 | `vauban-vault` | None | Key management in memory, no DB, no network |
 | `vauban-audit` | None | Recording files via FD passing from supervisor |

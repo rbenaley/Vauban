@@ -1,15 +1,12 @@
 //! Decrypt-only IPC client for vauban-vault.
 //!
 //! SECURITY (least privilege): vauban-proxy-ssh only ever needs to
-//! *decrypt* asset credentials that vauban-web sealed at create/edit
-//! time (the `credentials` keyring). It never encrypts and never reads
-//! MFA secrets, so this client deliberately exposes a single
-//! [`VaultDecryptClient::decrypt`] method. The matching authorization
-//! rule already exists vault-side
-//! (`vauban-vault/src/authz.rs`: `(VaultPeer::ProxySsh,
-//! VaultDecrypt { domain }) => domain == DOMAIN_CREDENTIALS`) and the
-//! `ProxySsh -> Vault` IPC edge is part of the supervisor topology, so
-//! this module only had to grow the proxy-side half of the channel.
+//! *decrypt* the SSH credentials vauban-web sealed at create/edit time. The
+//! vault opens the `credentials_ssh` domain for it and no other (ADR 016,
+//! `vauban-vault/src/authz.rs`), and the vault does not know whose secret it
+//! opens. So the one thing this client gives is
+//! [`VaultDecryptClient::open`]: the secret of a named asset, for a named
+//! use. A text whose label says another asset or another use is wiped here.
 //!
 //! This is the seam that removes weakness #4 (credentials in clear on
 //! the web->proxy IPC): vauban-web now ships only vault ciphertexts in
@@ -18,7 +15,8 @@
 //! own sandboxed address space.
 
 use crate::ipc::AsyncIpcChannel;
-use secrecy::SecretString;
+use secrecy::{ExposeSecret, SecretString};
+use shared::asset_secret::{DOMAIN_SSH, SecretUse, refusal, unlabel};
 use shared::ipc::IpcChannel;
 use shared::messages::Message;
 use std::collections::HashMap;
@@ -27,9 +25,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::sync::{Mutex, oneshot};
 use tracing::{debug, error, info, warn};
 
-/// Vault keyring domain that holds asset connection credentials. MUST
-/// match `vauban-vault`'s `DOMAIN_CREDENTIALS` and the authz allowlist.
-pub const DOMAIN_CREDENTIALS: &str = "credentials";
+/// Longest a session waits for the vault to open one secret.
+const VAULT_WITHIN: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// Outcome of a single decrypt request, routed back to the awaiting
 /// caller via the `pending_requests` map.
@@ -44,7 +41,7 @@ struct DecryptOutcome {
 /// One instance is created at proxy boot (when the supervisor wired the
 /// `VAUBAN_VAULT_IPC_READ` / `VAUBAN_VAULT_IPC_WRITE` pipe). A single
 /// background task drives [`VaultDecryptClient::process_incoming`];
-/// every [`decrypt`](Self::decrypt) call registers a oneshot in
+/// every [`open`](Self::open) call registers a oneshot in
 /// `pending_requests` keyed by `request_id` and awaits the reply.
 pub struct VaultDecryptClient {
     channel: AsyncIpcChannel,
@@ -68,17 +65,41 @@ impl VaultDecryptClient {
         }))
     }
 
-    /// Decrypt a versioned ciphertext (e.g. `"v1:BASE64..."`) sealed in
-    /// the `credentials` keyring, returning the plaintext as a
-    /// `SecretString` (zeroize-on-drop) ready to feed a russh credential.
-    pub async fn decrypt(&self, domain: &str, ciphertext: &str) -> Result<SecretString, String> {
+    /// The secret of `asset_uuid` for this use, as a `SecretString`
+    /// (zeroize-on-drop) ready to feed a russh credential.
+    ///
+    /// `asset_uuid` is the asset of the session token the caller verified. A
+    /// ciphertext of another asset, which whoever writes in the database can
+    /// put there, is opened by the vault and refused here.
+    pub async fn open(
+        &self,
+        used_for: SecretUse,
+        asset_uuid: &str,
+        ciphertext: &str,
+    ) -> Result<SecretString, String> {
+        let opened = self.decrypt(ciphertext).await?;
+        match unlabel(opened.expose_secret(), used_for, asset_uuid) {
+            Ok(secret) => Ok(SecretString::from(secret.to_string())),
+            Err(error) => {
+                warn!(
+                    asset_uuid,
+                    used_for = used_for.as_str(),
+                    ?error,
+                    "secret refused"
+                );
+                Err(refusal(error).to_string())
+            }
+        }
+    }
+
+    async fn decrypt(&self, ciphertext: &str) -> Result<SecretString, String> {
         let request_id = self.next_request_id.fetch_add(1, Ordering::SeqCst);
         let (tx, rx) = oneshot::channel();
         self.pending_requests.lock().await.insert(request_id, tx);
 
         let msg = Message::VaultDecrypt {
             request_id,
-            domain: domain.to_string(),
+            domain: DOMAIN_SSH.to_string(),
             ciphertext: ciphertext.to_string(),
         };
         if let Err(e) = self.channel.send(&msg) {
@@ -86,11 +107,15 @@ impl VaultDecryptClient {
             self.pending_requests.lock().await.remove(&request_id);
             return Err(format!("vault send error: {e}"));
         }
-        debug!(request_id, domain, "VaultDecrypt request sent");
+        debug!(request_id, "VaultDecrypt request sent");
 
-        let outcome = rx
-            .await
-            .map_err(|_| "vault response channel dropped".to_string())?;
+        let outcome = match tokio::time::timeout(VAULT_WITHIN, rx).await {
+            Ok(answer) => answer.map_err(|_| "vault response channel dropped".to_string())?,
+            Err(_) => {
+                self.pending_requests.lock().await.remove(&request_id);
+                return Err("vault did not answer".to_string());
+            }
+        };
 
         match outcome {
             DecryptOutcome {
@@ -142,6 +167,54 @@ mod tests {
     use secrecy::ExposeSecret;
     use shared::messages::SensitiveString;
 
+    const ASSET: &str = "00000000-0000-4000-8000-00000000000a";
+    const OTHER: &str = "00000000-0000-4000-8000-00000000000b";
+
+    fn labelled(used_for: SecretUse, asset: &str, secret: &str) -> String {
+        shared::asset_secret::label(used_for, asset, secret)
+            .unwrap()
+            .to_string()
+    }
+
+    /// What the vault opens is used for its asset and its use only: the
+    /// secret of another asset, the passphrase in place of the password, a
+    /// secret from before the labels.
+    #[tokio::test]
+    async fn attack_a_ciphertext_moved_between_assets_is_rejected() {
+        for (opened, accepted) in [
+            (labelled(SecretUse::SshPassword, ASSET, "pw"), true),
+            (labelled(SecretUse::SshPassword, OTHER, "pw"), false),
+            (labelled(SecretUse::SshPassphrase, ASSET, "pw"), false),
+            (labelled(SecretUse::SqlPassword, ASSET, "pw"), false),
+            ("pw".to_string(), false),
+        ] {
+            let (client_ch, vault_ch) = IpcChannel::pair().unwrap();
+            let client = VaultDecryptClient::new(client_ch).unwrap();
+            let reader = tokio::spawn(Arc::clone(&client).process_incoming());
+            let text = opened.clone();
+            let vault = tokio::task::spawn_blocking(move || {
+                let request_id = vault_ch.recv().unwrap().request_id().unwrap();
+                vault_ch
+                    .send(&Message::VaultDecryptResponse {
+                        request_id,
+                        plaintext: Some(SensitiveString::new(text)),
+                        error: None,
+                    })
+                    .unwrap();
+                vault_ch
+            });
+            let got = client.open(SecretUse::SshPassword, ASSET, "v1:C").await;
+            assert_eq!(got.is_ok(), accepted, "{opened}");
+            match got {
+                Ok(secret) => assert_eq!(secret.expose_secret(), "pw"),
+                // The refusal says what to do, not what the text was.
+                Err(said) => assert!(!said.contains("pw") && !said.contains(OTHER), "{said}"),
+            }
+            let _ = vault.await;
+            reader.abort();
+        }
+    }
+
     /// End-to-end round-trip over an in-process pipe: a fake vault peer
     /// answers a `VaultDecrypt` with a `VaultDecryptResponse`, and the
     /// client surfaces the plaintext as a `SecretString`.
@@ -162,19 +235,23 @@ mod tests {
                 } => (request_id, domain, ciphertext),
                 other => panic!("expected VaultDecrypt, got {other:?}"),
             };
-            assert_eq!(domain, DOMAIN_CREDENTIALS);
+            assert_eq!(domain, "credentials_ssh");
             assert_eq!(ciphertext, "v1:CIPHER");
             vault_ch
                 .send(&Message::VaultDecryptResponse {
                     request_id,
-                    plaintext: Some(SensitiveString::new("super-secret".to_string())),
+                    plaintext: Some(SensitiveString::new(labelled(
+                        SecretUse::SshPassword,
+                        ASSET,
+                        "super-secret",
+                    ))),
                     error: None,
                 })
                 .unwrap();
         });
 
         let secret = client
-            .decrypt(DOMAIN_CREDENTIALS, "v1:CIPHER")
+            .open(SecretUse::SshPassword, ASSET, "v1:CIPHER")
             .await
             .expect("decrypt ok");
         assert_eq!(secret.expose_secret(), "super-secret");
@@ -200,7 +277,7 @@ mod tests {
         });
 
         let err = client
-            .decrypt(DOMAIN_CREDENTIALS, "v9:BAD")
+            .open(SecretUse::SshPassword, ASSET, "v9:BAD")
             .await
             .expect_err("must surface vault error");
         assert!(err.contains("key version unknown"), "got: {err}");

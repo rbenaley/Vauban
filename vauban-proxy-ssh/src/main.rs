@@ -43,6 +43,7 @@ use session_manager::{
     SessionManager,
 };
 use shared::access_guard::{AccessGuard, AccessGuardMetrics, AccessGuardWiring, PROTOCOL_SSH};
+use shared::asset_secret::SecretUse;
 use shared::correlated_ipc::{FD_WITHIN, await_fd_of};
 use shared::ipc::IpcChannel;
 use shared::messages::{ControlMessage, Message, ServiceStats, SshOpenFailure};
@@ -58,7 +59,7 @@ use tokio::sync::{Mutex, mpsc};
 use tracing::{debug, error, info, warn};
 use vauban_proxy_ssh::sftp::broker::BrokerClient;
 use vauban_proxy_ssh::sftp::server::Listener as SftpListener;
-use vault::{DOMAIN_CREDENTIALS, VaultDecryptClient};
+use vault::VaultDecryptClient;
 
 /// Service runtime state (shared across async tasks).
 struct ServiceState {
@@ -914,9 +915,11 @@ type ResponseSender = mpsc::UnboundedSender<Message>;
 /// decrypt-only [`VaultDecryptClient`] inside the proxy's address space
 /// (#4: vauban-web never holds the clear-text secret on the hot path).
 /// Fail-closed: returns `Err` if the vault is unavailable, a ciphertext
-/// is missing, or the vault refuses to decrypt.
+/// is missing, the vault refuses to decrypt, or the secret is not the one of
+/// `asset_uuid`, the asset of the verified session token.
 async fn build_credential_via_vault(
     vault: Option<&Arc<VaultDecryptClient>>,
+    asset_uuid: &str,
     auth_type: &str,
     password_ciphertext: Option<String>,
     private_key_ciphertext: Option<String>,
@@ -927,9 +930,15 @@ async fn build_credential_via_vault(
         "ssh_key" => {
             let key_ct = private_key_ciphertext
                 .ok_or_else(|| "missing private key ciphertext".to_string())?;
-            let key_pem = vault.decrypt(DOMAIN_CREDENTIALS, &key_ct).await?;
+            let key_pem = vault
+                .open(SecretUse::SshPrivateKey, asset_uuid, &key_ct)
+                .await?;
             let passphrase = match passphrase_ciphertext {
-                Some(ct) => Some(vault.decrypt(DOMAIN_CREDENTIALS, &ct).await?),
+                Some(ct) => Some(
+                    vault
+                        .open(SecretUse::SshPassphrase, asset_uuid, &ct)
+                        .await?,
+                ),
                 None => None,
             };
             Ok(SshCredential::PrivateKey {
@@ -940,10 +949,26 @@ async fn build_credential_via_vault(
         _ => {
             let pwd_ct =
                 password_ciphertext.ok_or_else(|| "missing password ciphertext".to_string())?;
-            let pwd = vault.decrypt(DOMAIN_CREDENTIALS, &pwd_ct).await?;
+            let pwd = vault
+                .open(SecretUse::SshPassword, asset_uuid, &pwd_ct)
+                .await?;
             Ok(SshCredential::Password(pwd))
         }
     }
+}
+
+/// Whether the token of a one-shot operation (key push, key test) is for its
+/// user, its asset and this request. The protocol is one of those
+/// vauban-access signs for these operations.
+fn may_operate(caller: &shared::messages::SshOperationCaller, session_id: &str) -> bool {
+    ["ssh", "ssh-fetch", "ssh-probe"].contains(&caller.protocol.as_str())
+        && session_token_gate::verify_proxy(
+            &caller.session_token,
+            &caller.user_uuid,
+            &caller.asset_uuid,
+            &caller.protocol,
+            session_id,
+        )
 }
 
 #[allow(clippy::too_many_arguments)] // dispatch handler; arguments map 1:1 onto IPC dependencies and grouping would only add indirection
@@ -1148,6 +1173,7 @@ async fn handle_web_message(
                 // collapses to a session-open failure.
                 let credential = match build_credential_via_vault(
                     vault_clone.as_ref(),
+                    &asset_id,
                     &auth_type,
                     password_ciphertext,
                     private_key_ciphertext,
@@ -1324,6 +1350,7 @@ async fn handle_web_message(
             public_key,
             password_ciphertext,
             expected_host_key,
+            caller,
         } => {
             info!(
                 asset_host = %asset_host,
@@ -1340,6 +1367,18 @@ async fn handle_web_message(
                 None
             };
 
+            // The secret of an asset is opened for a caller vauban-access
+            // named, on that asset and for this request: the label of the
+            // secret is compared with the asset of this token.
+            if !may_operate(&caller, &push_session_id) {
+                let _ = response_tx.send(Message::SshPushPublicKeyResult {
+                    request_id,
+                    success: false,
+                    error: Some(SshOpenFailure::AccessDenied.as_str().to_string()),
+                });
+                return Ok(());
+            }
+
             let response_tx_clone = response_tx.clone();
             let vault_clone = vault_client.clone();
 
@@ -1350,7 +1389,11 @@ async fn handle_web_message(
                         SshOpenFailure::CredentialsUnavailable
                     })?;
                     let password = vault
-                        .decrypt(DOMAIN_CREDENTIALS, &password_ciphertext)
+                        .open(
+                            SecretUse::SshPassword,
+                            &caller.asset_uuid,
+                            &password_ciphertext,
+                        )
                         .await
                         .map_err(|e| {
                             warn!(error = %e, "SSH public key push: credential decrypt failed");
@@ -1402,6 +1445,7 @@ async fn handle_web_message(
             private_key_ciphertext,
             passphrase_ciphertext,
             expected_host_key,
+            caller,
         } => {
             info!(
                 asset_host = %asset_host,
@@ -1416,6 +1460,18 @@ async fn handle_web_message(
                 None
             };
 
+            // The secret of an asset is opened for a caller vauban-access
+            // named, on that asset and for this request: the label of the
+            // secret is compared with the asset of this token.
+            if !may_operate(&caller, &test_session_id) {
+                let _ = response_tx.send(Message::SshTestKeyAuthResult {
+                    request_id,
+                    success: false,
+                    error: Some(SshOpenFailure::AccessDenied.as_str().to_string()),
+                });
+                return Ok(());
+            }
+
             let response_tx_clone = response_tx.clone();
             let vault_clone = vault_client.clone();
 
@@ -1429,13 +1485,13 @@ async fn handle_web_message(
                         .as_ref()
                         .ok_or_else(|| unavailable(&"vault client not available"))?;
                     let key_pem = vault
-                        .decrypt(DOMAIN_CREDENTIALS, &private_key_ciphertext)
+                        .open(SecretUse::SshPrivateKey, &caller.asset_uuid, &private_key_ciphertext)
                         .await
                         .map_err(|e| unavailable(&e))?;
                     let passphrase = match passphrase_ciphertext {
                         Some(ct) => Some(
                             vault
-                                .decrypt(DOMAIN_CREDENTIALS, &ct)
+                                .open(SecretUse::SshPassphrase, &caller.asset_uuid, &ct)
                                 .await
                                 .map_err(|e| unavailable(&e))?,
                         ),
@@ -1510,6 +1566,98 @@ mod tests {
         let state = ServiceState::default();
         assert_eq!(state.requests_processed.load(Ordering::SeqCst), 0);
         assert!(!state.draining.load(Ordering::SeqCst));
+    }
+
+    /// SECURITY: a key is pushed, or tested, for a caller and an asset
+    /// vauban-access signed, for this request and once. Any other is refused
+    /// before the vault is asked for the secret.
+    #[test]
+    fn attack_a_key_operation_without_its_token_is_rejected() {
+        use shared::messages::{Service, SshOperationCaller};
+        use shared::session_token::{SessionToken, SessionTokenParams, TokenIssuerKey};
+        let (user, asset, other) = (
+            "00000000-0000-4000-8000-0000000000aa",
+            "00000000-0000-4000-8000-00000000000a",
+            "00000000-0000-4000-8000-00000000000b",
+        );
+        let issuer = TokenIssuerKey::generate().unwrap();
+        // The gate is the one of the process: no other test installs it.
+        session_token_gate::init_with_key(issuer.verifying_key()).unwrap();
+        let caller = |protocol: &str, session_id: &str| {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs();
+            let token = SessionToken::mint(
+                &issuer,
+                now,
+                SessionTokenParams {
+                    session_id: session_id.to_string(),
+                    user_uuid: user.to_string(),
+                    asset_uuid: asset.to_string(),
+                    protocol: protocol.to_string(),
+                    host: "srv01.contoso.com".to_string(),
+                    port: 22,
+                    target_service: Service::ProxySsh,
+                },
+            )
+            .unwrap();
+            SshOperationCaller {
+                user_uuid: user.to_string(),
+                asset_uuid: asset.to_string(),
+                protocol: protocol.to_string(),
+                session_token: token.to_bytes().unwrap(),
+            }
+        };
+        for protocol in ["ssh", "ssh-fetch", "ssh-probe"] {
+            let good = caller(protocol, "push-pubkey-7");
+            assert!(may_operate(&good, "push-pubkey-7"), "{protocol}");
+            assert!(!may_operate(&good, "push-pubkey-7"), "used twice");
+        }
+        let fresh = || caller("ssh-fetch", "push-pubkey-7");
+        for (forged, session_id) in [
+            // The secret of another asset.
+            (
+                SshOperationCaller {
+                    asset_uuid: other.to_string(),
+                    ..fresh()
+                },
+                "push-pubkey-7",
+            ),
+            (
+                SshOperationCaller {
+                    user_uuid: other.to_string(),
+                    ..fresh()
+                },
+                "push-pubkey-7",
+            ),
+            (fresh(), "push-pubkey-8"),
+            (fresh(), "test-keyauth-7"),
+            (
+                SshOperationCaller {
+                    session_token: Vec::new(),
+                    ..fresh()
+                },
+                "push-pubkey-7",
+            ),
+            // Another protocol, even signed.
+            (caller("sftp", "push-pubkey-7"), "push-pubkey-7"),
+            (caller("rdp", "push-pubkey-7"), "push-pubkey-7"),
+        ] {
+            assert!(!may_operate(&forged, session_id), "{forged:?} {session_id}");
+        }
+        // Both handlers ask, before the vault.
+        let source = include_str!("main.rs");
+        for (request, id) in [
+            ("Message::SshPushPublicKey {", "&push_session_id"),
+            ("Message::SshTestKeyAuth {", "&test_session_id"),
+        ] {
+            let body = &source[source.find(request).unwrap()..];
+            let asked = body
+                .find(&format!("if !may_operate(&caller, {id}) {{"))
+                .unwrap();
+            assert!(asked < body.find(".open(").unwrap(), "{request}");
+        }
     }
 
     #[test]

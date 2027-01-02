@@ -303,7 +303,7 @@ mod tests {
         // The client closes its own end.
         std::mem::forget(web);
         let start = tokio::time::Instant::now();
-        assert!(client.encrypt("credentials", "x").await.is_err());
+        assert!(client.encrypt("credentials_ssh", "x").await.is_err());
         let took = start.elapsed();
         assert!(
             took >= super::VAULT_WAIT && took < 2 * super::VAULT_WAIT,

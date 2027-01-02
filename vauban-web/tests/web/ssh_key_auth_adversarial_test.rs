@@ -288,7 +288,7 @@ async fn create_rdp_smuggled_public_key_is_dropped() {
     assert_eq!(
         cfg.get("password")
             .and_then(|v| v.as_str())
-            .and_then(crate::common::provisioning_mocks::open_envelope)
+            .and_then(crate::common::provisioning_mocks::open_secret)
             .as_deref(),
         Some("rdp-secret")
     );
@@ -486,7 +486,7 @@ async fn edit_ssh_switch_to_password_strips_key_material() {
     assert_eq!(
         cfg.get("password")
             .and_then(|v| v.as_str())
-            .and_then(crate::common::provisioning_mocks::open_envelope)
+            .and_then(crate::common::provisioning_mocks::open_secret)
             .as_deref(),
         Some("now-a-password")
     );

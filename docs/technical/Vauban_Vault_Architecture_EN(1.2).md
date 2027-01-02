@@ -28,6 +28,11 @@ change of wire format, domain or key.
 checks whose they are; `web` encrypts `credentials` but does not decrypt
 them. No change of wire format, domain or key.
 
+**Amended:** 31 December 2026 (crates 1.0.0-rc.1) — [ADR 016](../adr/016-vault-domain-per-protocol.md):
+the `credentials` domain is replaced by one per protocol, and every secret of an
+asset names its asset and its use. §3.2, §4.8, §8 and §12 say it. The wire format
+does not change; the stored secrets do, and have to be migrated.
+
 ---
 
 ## Table of Contents
@@ -112,7 +117,7 @@ flowchart LR
         VK["Crypto Layer"]
         VK1["master_key (32 bytes)"]
         VK2["keyring 'mfa'"]
-        VK3["keyring 'credentials'"]
+        VK3["keyrings 'credentials_*'"]
         VK4["keyring 'audit'"]
         VK --- VK1
         VK --- VK2
@@ -226,15 +231,18 @@ Master Key (32 bytes, from file)
 ├── HKDF-SHA3-256(info="vauban-mfa-v1")           → AES-256-GCM key for MFA secrets
 ├── HKDF-SHA3-256(info="vauban-mfa-v2")           → (after rotation)
 │
-├── HKDF-SHA3-256(info="vauban-credentials-v1")   → AES-256-GCM key for SSH credentials
-├── HKDF-SHA3-256(info="vauban-credentials-v2")   → (after rotation)
+├── HKDF-SHA3-256(info="vauban-credentials_ssh-v1")      → SSH credentials, for proxy_ssh
+├── HKDF-SHA3-256(info="vauban-credentials_gateway-v1")  → their copies, for proxy_db
+├── HKDF-SHA3-256(info="vauban-credentials_rdp-v1")      → RDP passwords
+├── HKDF-SHA3-256(info="vauban-credentials_db-v1")       → passwords of SQL roles
+├── HKDF-SHA3-256(info="vauban-credentials_mcp-v1")      → MCP secrets
 │
 ├── HKDF-SHA3-256(info="vauban-secrets-v1")       → AES-256-GCM key for organisational vault secrets
 │
 └── (future domains derived the same way)
 ```
 
-Each **domain** (e.g. `mfa`, `credentials`, `audit`, `secrets`) has its own keyring with independently versioned derived keys. Compromising one domain's ciphertext provides zero information about another domain. The `audit` domain seals the WORM log's Ed25519 signing-key seed and is decryptable only by the `audit` peer (see the per-peer matrix in 4.8). The `secrets` domain protects the organisational Vault Secrets store (Section 11) and is reachable only by the `web` peer.
+Each **domain** (e.g. `mfa`, `credentials_ssh`, `audit`, `secrets`) has its own keyring with independently versioned derived keys. Compromising one domain's ciphertext provides zero information about another domain. The `audit` domain seals the WORM log's Ed25519 signing-key seed and is decryptable only by the `audit` peer (see the per-peer matrix in 4.8). The `secrets` domain protects the organisational Vault Secrets store (Section 11) and is reachable only by the `web` peer.
 
 ### 3.3 Ciphertext Format
 
@@ -346,7 +354,7 @@ Added to `shared/src/messages.rs`:
 /// Encrypt plaintext with a named key domain.
 VaultEncrypt {
     request_id: u64,
-    /// Key domain: "credentials", "mfa", etc.
+    /// Key domain: "credentials_ssh", "mfa", etc.
     domain: String,
     /// Plaintext to encrypt.
     /// Wrapped in SensitiveString for zeroize-on-drop during IPC transport.
@@ -483,8 +491,8 @@ sequenceDiagram
 
     A->>W: POST /assets (host, username, password="s3cret")
     
-    W->>V: VaultEncrypt(domain="credentials", plaintext="s3cret")
-    Note over V: Encrypt with keyring["credentials"]
+    W->>V: VaultEncrypt(domain="credentials_ssh", plaintext="s3cret")
+    Note over V: Encrypt with keyring["credentials_ssh"]
     V->>W: VaultEncryptResponse(ciphertext="v1:BASE64...")
     
     W->>DB: INSERT INTO assets (connection_config = {"password": "v1:BASE64..."})
@@ -504,8 +512,8 @@ sequenceDiagram
     U->>W: POST /assets/{uuid}/connect
     W->>DB: SELECT connection_config FROM assets WHERE uuid = ?
     
-    W->>V: VaultDecrypt(domain="credentials", ciphertext="v1:BASE64...")
-    Note over V: Decrypt with keyring["credentials"]<br/>Return plaintext in SensitiveString
+    W->>V: VaultDecrypt(domain="credentials_ssh", ciphertext="v1:BASE64...")
+    Note over V: Decrypt with keyring["credentials_ssh"]<br/>Return plaintext in SensitiveString
     V->>W: VaultDecryptResponse(plaintext="s3cret")
     
     Note over W: Wrap in SecretString<br/>Send to proxy via IPC
@@ -584,27 +592,26 @@ supervisor handed it. Authorization is thus a pure function of
 `is_authorized(VaultPeer, &Message)` is an EXHAUSTIVE match with a
 `_ => false` catch-all (no fail-open arm). Only these couples are allowed:
 
-- `web`: `Encrypt{credentials, mfa, secrets}`, `Decrypt{secrets}`,
+- `web`: `Encrypt{credentials_*, mfa, secrets}`, `Decrypt{secrets}`,
   `MfaGenerate`, `MfaVerify`, `MfaGetSecret`. The `secrets` domain backs the
   organisational Vault Secrets store (Section 11); no other peer may touch it.
 - `auth`: `MfaVerify` only. Deliberately NOT `MfaGetSecret` nor
   `Decrypt{mfa}` -- those return the TOTP secret in clear, whereas auth only
   needs a yes/no on a submitted code.
-- `proxy_ssh`, `proxy_rdp`: `Decrypt{credentials}` (read-only).
-- `proxy_mcp`: `Decrypt{credentials}` only. This peer is a live client:
-  the leaf asks the vault to materialise the upstream bearer and the
-  identity signing seed for a visit. It cannot encrypt, and it cannot
-  touch `mfa`, `secrets`, or `audit`. The vault does not check whose
+- `proxy_ssh`: `Decrypt{credentials_ssh}` only.
+- `proxy_rdp`: `Decrypt{credentials_rdp}` only.
+- `proxy_mcp`: `Decrypt{credentials_mcp}` only: the upstream bearer and the
+  identity signing seed of a visit.
+- `proxy_db`: `Decrypt{credentials_db, credentials_gateway}` only: the
+  password of the SQL role of an asset, and the credential of the SSH
+  gateway in front of it, at the moment it signs in.
+- No proxy encrypts, none touches `mfa`, `secrets` or `audit`, and none
+  takes a value stored in clear for a secret. The vault does not check whose
   secret it opens: see "What the vault does not check" below.
-- `proxy_db`: `Decrypt{credentials}` only. The SQL proxy asks for the
-  password of the SQL role of an asset, and for the credential of the
-  SSH gateway in front of it, at the moment it signs in. It requires
-  a vault envelope: a value stored in clear is refused, not used. It
-  cannot encrypt, and it cannot touch `mfa`, `secrets`, or `audit`.
 - `audit`: `Decrypt{audit}` only. The audit service unseals its Ed25519
   signing-key seed (sealed with the dedicated `audit` keyring) exactly once at
   boot, then signs WORM segment seals locally. It can do nothing else: it
-  cannot read `credentials`/`mfa`, cannot encrypt, and cannot reach any MFA
+  cannot read `credentials_*`/`mfa`, cannot encrypt, and cannot reach any MFA
   verb. Conversely **no other peer** may `Decrypt{audit}`, so the signing seed
   never leaves the audit process's reach. See the WORM section of the IAM /
   audit architecture document for how the unsealed seed is used.
@@ -613,44 +620,43 @@ supervisor handed it. Authorization is thus a pure function of
   full-access forwarding path).
 - unknown label / any couple not listed: denied.
 
-The `audit` and `secrets` domains are additional keyrings (`mfa`,
-`credentials`, `audit`, `secrets`) derived the same way (HKDF-SHA3-256 context
+The `audit` and `secrets` domains are additional keyrings derived the same way (HKDF-SHA3-256 context
 separation): compromising one keyring's ciphertext yields zero information
-about the others. Domain separation also means a `credentials` ciphertext can
+about the others. Domain separation also means a `credentials_*` ciphertext can
 never be opened through the vault-secrets path (and vice versa), even if a
 handler bug routes a ciphertext to the wrong surface.
 
-`auth`, `proxy_ssh` and `proxy_rdp` do not emit vault traffic yet (web
-decrypts and forwards plaintext over its own peer pipe). Their
-least-privilege grants are pre-declared so wiring them later never
-requires relaxing the vault. `proxy_mcp` and `proxy_db` are not in that
-set: they already send `Decrypt{credentials}`. The SQL proxy receives
-the credential of an asset as a vault envelope and decrypts it itself;
-`vauban-web` never forwards it a plaintext.
+The four proxies receive the secret of an asset as a vault envelope and have
+it opened themselves; `vauban-web` never forwards one in clear. `auth` does not
+emit vault traffic yet: its grant is declared so that wiring it later does not
+relax the vault.
 
 #### What the vault does not check
 
-A `credentials` ciphertext says neither its protocol nor its asset, and the
-vault does not know the session it is opened for. So:
+The vault does not know the session a ciphertext is opened for. Whoever writes
+in the database can put the ciphertext of one asset on another. So the text that
+is encrypted says whose it is ([ADR 016](../adr/016-vault-domain-per-protocol.md)):
 
-- **Accepted limit.** A compromised proxy that may `Decrypt{credentials}`
-  (`proxy_ssh`, `proxy_rdp`, `proxy_mcp`, `proxy_db`) can open any SSH, RDP,
-  SQL or MCP secret whose ciphertext it holds.
-- **MCP.** `vauban-web` puts a label in front of an MCP secret before it is
-  encrypted (asset UUID and kind, `shared::mcp_secret`), and
-  `vauban-proxy-mcp` refuses an opened text whose label is not the one of
-  its session. A compromised web, which cannot decrypt `credentials`,
-  cannot put that label on an SSH password. See the MCP Architecture, §8,
-  "Secrets labelled for their asset".
-- **SSH, RDP and SQL** secrets carry no label and their proxies read none:
-  a compromised web can attach the ciphertext of one asset, an MCP one
-  included, to a session towards another.
+```text
+vauban-asset-secret:v1:<use>:<asset uuid>:<secret>     SSH, RDP, SQL
+vauban-mcp-secret:v1:<kind>:<asset uuid>:<secret>      MCP
+```
 
-For a time MCP secrets were sealed for their asset by the vault itself, in
-two domains (`mcp_credentials`, `mcp_identity`). The service has neither
-these keys nor that format any more; only the offline
-`vauban-supervisor migrate-mcp-secrets` reads them
-(`vauban_vault::legacy_mcp_seal`), and `check_vault_authz.sh` keeps it so.
+- `vauban-web` writes the label before it encrypts. It opens no domain of
+  credentials, so it cannot put the label of an asset on the secret of another.
+- Each proxy compares the label with the asset of the session token it verified
+  and with what it wants the secret for. A refused text is wiped and never used.
+  Pushing a public key and testing one carry such a token too.
+- **Accepted limit.** A compromised proxy checks nothing: it opens any secret of
+  its own domain whose ciphertext it holds. `proxy_db` holds a copy of SSH
+  secrets (`credentials_gateway`) because it signs in to SSH gateways.
+
+Before, all four protocols shared one domain, `credentials`, and for a time MCP
+secrets were sealed by the vault itself in `mcp_credentials` and `mcp_identity`.
+The service has none of these keys any more; only the offline
+`vauban-supervisor migrate-asset-secrets` reads them
+(`vauban_vault::legacy_mcp_seal`), and `check_vault_authz.sh` keeps it so. The
+supervisor does not start while an asset holds a secret of that time.
 
 #### Enforcement and observability
 
@@ -844,7 +850,7 @@ echo 3 > /var/vauban/vault/key_version
 fn build_keyrings(master_key: &[u8; 32], max_version: u32) -> HashMap<String, Keyring> {
     let mut keyrings = HashMap::new();
 
-    for domain in ["mfa", "credentials", "audit", "secrets"] {
+    for domain in ["mfa", "credentials_ssh", "credentials_gateway", "credentials_rdp", "credentials_db", "credentials_mcp", "audit", "secrets"] {
         let mut keyring = Keyring::new(domain);
         for v in 1..=max_version {
             let key = derive_key(master_key, domain, v);
@@ -925,8 +931,8 @@ Five points of intervention in `vauban-web`:
 
 | File | Function | Current | Target |
 |------|----------|---------|--------|
-| `handlers/web.rs:build_connection_config()` | Asset create/edit | Store plaintext in JSON | `vault_client.encrypt("credentials", plaintext)` |
-| `handlers/web.rs:connect_ssh()` (L.7082) | SSH session start | Read plaintext from JSON | `vault_client.decrypt("credentials", ciphertext)` |
+| `handlers/web.rs:build_connection_config()` | Asset create/edit | Store plaintext in JSON | `vault_client.encrypt(<domain of the protocol>, <label + secret>)` |
+| `handlers/web.rs:connect_ssh()` (L.7082) | SSH session start | Read plaintext from JSON | ciphertext forwarded; `vauban-proxy-ssh` has it opened in `credentials_ssh` |
 | `handlers/api/assets.rs` | API create/edit | Store plaintext | Encrypt before storage |
 
 #### 7.1.4 vauban-web: Vault IPC Client
@@ -1277,10 +1283,10 @@ Extend to all credential types with zero vault code changes (new domains only):
 
 | Credential Type | Domain Label | Stored In |
 |-----------------|-------------|-----------|
-| SSH password/key/passphrase | `credentials` | `assets.connection_config` (JSONB) |
-| Windows/RDP credentials | `credentials` | `assets.connection_config` (JSONB) |
-| Unix credentials | `credentials` | `assets.connection_config` (JSONB) |
-| MCP upstream secret and identity key | `credentials`, labelled for the asset (§4.8) | `assets.connection_config` (JSONB) |
+| SSH password/key/passphrase | `credentials_ssh`, and a copy in `credentials_gateway` | `assets.connection_config` (JSONB) |
+| Windows/RDP credentials | `credentials_rdp` | `assets.connection_config` (JSONB) |
+| Password of a SQL role | `credentials_db` | `assets.connection_config` (JSONB) |
+| MCP upstream secret and identity key | `credentials_mcp` | `assets.connection_config` (JSONB) |
 | LDAP/OIDC bind secrets | `credentials` | Auth service config |
 | Third-party application secrets | `external` | New `secrets` table via REST API |
 
@@ -1374,7 +1380,7 @@ sequenceDiagram
 
     S->>W: Trigger rotation for asset X
     W->>W: Generate new password (OsRng)
-    W->>V: VaultEncrypt(domain="credentials", new_password)
+    W->>V: VaultEncrypt(domain="credentials_ssh", new_password)
     V->>W: VaultEncryptResponse(new_ciphertext)
     
     W->>DB: SELECT old encrypted_password
@@ -1583,7 +1589,7 @@ audit event types covering the admin CRUD, rule changes, and M2M reads.
 | Stolen API key replayed from an attacker's machine | Provenance: the caller IP must match a registered asset that proves its pinned host identity (11.5) |
 | DNS poisoning of an asset's FQDN | The active challenge targets the request's source IP, never a DNS name |
 | IP takeover (DHCP reuse, spoofed source) | The impostor cannot present the pinned SSH host key / RDP certificate; mismatch is audited as critical |
-| Cross-domain ciphertext confusion | Dedicated `secrets` HKDF domain: a `credentials` or `mfa` ciphertext cannot be opened through the vault-secrets path (Section 3.2) |
+| Cross-domain ciphertext confusion | Dedicated `secrets` HKDF domain: a `credentials_*` or `mfa` ciphertext cannot be opened through the vault-secrets path (Section 3.2) |
 | Secret value exposure through the admin UI | Values are write-only in the UI; only the M2M value endpoint returns plaintext, under full rule + provenance evaluation |
 | Cache leakage of values | `Cache-Control: no-store` on the whole API surface |
 

@@ -1453,7 +1453,7 @@ async fn an_mcp_assets_secrets_are_sealed_for_the_asset() {
         let seen = seen.lock().unwrap();
         assert_eq!(seen.len(), 1, "the identity key alone");
         let (domain, text) = &seen[0];
-        assert_eq!(domain, "credentials");
+        assert_eq!(domain, "credentials_mcp");
         let seed = shared::mcp_secret::unlabel(
             text,
             shared::mcp_secret::McpSecretKind::IdentityKey,
@@ -2792,7 +2792,10 @@ fn stored_secret(asset: Uuid, secret: &str) -> String {
 
 /// The one encryption a new upstream secret asks for.
 fn bearer_encryption(asset: Uuid, secret: &str) -> (String, String) {
-    ("credentials".to_string(), labelled_bearer(asset, secret))
+    (
+        "credentials_mcp".to_string(),
+        labelled_bearer(asset, secret),
+    )
 }
 
 /// The upstream secrets the vault was asked to encrypt.

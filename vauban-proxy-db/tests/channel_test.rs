@@ -11,6 +11,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use russh::keys::{Algorithm, PrivateKey};
 use secrecy::SecretString;
+use shared::asset_secret::SecretUse;
 use shared::db_mandate::{Engine as SqlEngine, format_secret, hash_secret};
 use shared::messages::{
     DbChannelResolution, DbCloseCause, DbRouteMode, DbSessionEnd, DbTransportResolution, Message,
@@ -286,7 +287,7 @@ struct NoSecrets;
 
 #[async_trait::async_trait]
 impl Secrets for NoSecrets {
-    async fn decrypt(&self, _ciphertext: &str) -> Result<SecretString, VaultError> {
+    async fn decrypt(&self, _: SecretUse, _: &str, _: &str) -> Result<SecretString, VaultError> {
         Err(VaultError::Unavailable)
     }
 }

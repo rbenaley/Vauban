@@ -50,6 +50,8 @@ fn api_handler_never_touches_other_domains_or_bypasses() {
 
     let forbidden: Vec<String> = vec![
         format!("\"{}\"", "credentials"),
+        format!("\"{}_", "credentials"),
+        "asset_secret".to_string(),
         format!("\"{}\"", "mfa"),
         format!("read{}all", "_"),
         format!("is{}superuser", "_"),

@@ -924,6 +924,28 @@ pub struct DbTransportResolution {
     pub transport_deadline: Option<i64>,
 }
 
+/// Who pushes a key or tests one, and on which asset, with the token
+/// vauban-access signed for it (the one the supervisor connected with).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SshOperationCaller {
+    pub user_uuid: String,
+    pub asset_uuid: String,
+    /// `ssh`, `ssh-fetch` or `ssh-probe`.
+    pub protocol: String,
+    pub session_token: Vec<u8>,
+}
+
+impl std::fmt::Debug for SshOperationCaller {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SshOperationCaller")
+            .field("user_uuid", &self.user_uuid)
+            .field("asset_uuid", &self.asset_uuid)
+            .field("protocol", &self.protocol)
+            .field("session_token", &"[REDACTED]")
+            .finish()
+    }
+}
+
 /// The SSH gateway of a routed SQL asset, as the proxy needs it to
 /// open the hop. Carries no clear credential: vault ciphertexts only.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -4970,6 +4992,9 @@ pub enum Message {
         password_ciphertext: String,
         /// Pinned host key in OpenSSH format. MUST be present and match.
         expected_host_key: Option<String>,
+        /// Whose operation it is, and on which asset: the proxy opens the
+        /// secret of this asset and no other.
+        caller: SshOperationCaller,
     },
 
     /// Response to [`Message::SshPushPublicKey`].
@@ -4999,6 +5024,9 @@ pub enum Message {
         passphrase_ciphertext: Option<String>,
         /// Pinned host key in OpenSSH format. MUST be present and match.
         expected_host_key: Option<String>,
+        /// Whose operation it is, and on which asset: the proxy opens the
+        /// secret of this asset and no other.
+        caller: SshOperationCaller,
     },
 
     /// Response to [`Message::SshTestKeyAuth`].

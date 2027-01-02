@@ -23,33 +23,29 @@
 //!
 //! Only the couples below are allowed; everything else is DENIED:
 //!
-//! - `web`: Encrypt{credentials, mfa, secrets}, Decrypt{secrets},
+//! - `web`: Encrypt{credentials_*, mfa, secrets}, Decrypt{secrets},
 //!   MfaGenerate, MfaVerify, MfaGetSecret. The `secrets` domain protects the
 //!   organisational vault-secrets store (user-facing M2M retrieval API);
 //!   only web ever touches it.
 //! - `auth`: MfaVerify ONLY. Deliberately NOT MfaGetSecret nor Decrypt{mfa}:
 //!   those return the TOTP secret in clear, while auth only needs a yes/no on
 //!   a submitted code.
-//! - `proxy_ssh`: Decrypt{credentials} (read-only).
-//! - `proxy_rdp`: Decrypt{credentials} (read-only).
-//! - `proxy_mcp`: Decrypt{credentials} (read-only). Materialises the MCP
-//!   upstream bearer and the identity signing seed at session open and at
-//!   admin Discover; web never forwards them in clear. The vault does not
-//!   know whose secret it opens: the proxy checks the label inside the text
-//!   (`shared::mcp_secret`) before it uses it.
-//! - `proxy_db`: Decrypt{credentials} (read-only). Materialises the
+//! - `proxy_ssh`: Decrypt{credentials_ssh} (read-only).
+//! - `proxy_rdp`: Decrypt{credentials_rdp} (read-only).
+//! - `proxy_mcp`: Decrypt{credentials_mcp} (read-only): the MCP upstream bearer
+//!   and the identity signing seed.
+//! - `proxy_db`: Decrypt{credentials_db, credentials_gateway} (read-only): the
 //!   password of the SQL role of an asset, and the credential of its SSH
-//!   gateway, for the connection it opens; nothing else.
+//!   gateway. Never what `proxy_ssh` opens.
+//!   A proxy opens the secrets of its own protocol and no others (ADR 016).
+//!   The vault does not know whose secret it opens: each proxy checks the label
+//!   inside the text (`shared::asset_secret`, `shared::mcp_secret`) before it
+//!   uses it.
 //! - `audit`: Decrypt{audit} ONLY. The audit service unseals its Ed25519
 //!   signing-key seed at boot from the dedicated `audit` key domain; it can do
 //!   nothing else (no Encrypt, no credentials/mfa, no Mfa* verb).
 //! - `supervisor`: NOTHING. The supervisor channel is control-only.
 //! - unknown label / any other couple: NOTHING.
-//!
-//! `proxy_mcp` is a live client. `auth` / `proxy_ssh` / `proxy_rdp` do not
-//! send vault traffic yet (web decrypts and forwards plaintext over its own
-//! peer pipe), but their least-privilege grant is pre-declared so wiring them
-//! later does not require relaxing the vault.
 
 use shared::messages::Message;
 
@@ -139,15 +135,17 @@ impl VaultPeer {
     }
 }
 
-/// Key domain for credential secrets (asset passwords, SSH private keys).
-pub const DOMAIN_CREDENTIALS: &str = "credentials";
+/// Key domains of the credentials of assets, one per protocol.
+pub use shared::asset_secret::{
+    DOMAIN_GATEWAY, DOMAIN_MCP, DOMAIN_RDP, DOMAIN_SQL, DOMAIN_SSH, DOMAINS as CREDENTIAL_DOMAINS,
+};
 /// Key domain for TOTP / MFA secrets.
 pub const DOMAIN_MFA: &str = "mfa";
 /// Key domain for the audit Ed25519 signing-key seed (WORM log).
 pub const DOMAIN_AUDIT: &str = "audit";
 /// Key domain for organisational vault secrets (M2M retrieval API). Only the
 /// `web` peer holds Encrypt/Decrypt on it: cryptographic domain separation
-/// guarantees a `credentials`/`mfa` ciphertext can never be opened through
+/// guarantees a `credentials_*`/`mfa` ciphertext can never be opened through
 /// the vault-secrets path (and vice versa), even if a handler bug routes a
 /// ciphertext to the wrong surface.
 pub const DOMAIN_SECRETS: &str = "secrets";
@@ -162,7 +160,9 @@ pub fn is_authorized(peer: VaultPeer, msg: &Message) -> bool {
     match (peer, msg) {
         // ---- web: full credential + MFA + org-secrets surface ----
         (VaultPeer::Web, Message::VaultEncrypt { domain, .. }) => {
-            domain == DOMAIN_CREDENTIALS || domain == DOMAIN_MFA || domain == DOMAIN_SECRETS
+            CREDENTIAL_DOMAINS.contains(&domain.as_str())
+                || domain == DOMAIN_MFA
+                || domain == DOMAIN_SECRETS
         }
         (VaultPeer::Web, Message::VaultDecrypt { domain, .. }) => domain == DOMAIN_SECRETS,
         (VaultPeer::Web, Message::VaultMfaGenerate { .. }) => true,
@@ -172,11 +172,13 @@ pub fn is_authorized(peer: VaultPeer, msg: &Message) -> bool {
         // ---- auth: MFA code verification ONLY (never reads the secret) ----
         (VaultPeer::Auth, Message::VaultMfaVerify { .. }) => true,
 
-        // ---- proxies: read-only credential decryption ----
-        (VaultPeer::ProxySsh, Message::VaultDecrypt { domain, .. }) => domain == DOMAIN_CREDENTIALS,
-        (VaultPeer::ProxyRdp, Message::VaultDecrypt { domain, .. }) => domain == DOMAIN_CREDENTIALS,
-        (VaultPeer::ProxyMcp, Message::VaultDecrypt { domain, .. }) => domain == DOMAIN_CREDENTIALS,
-        (VaultPeer::ProxyDb, Message::VaultDecrypt { domain, .. }) => domain == DOMAIN_CREDENTIALS,
+        // ---- proxies: read-only, the secrets of their own protocol ----
+        (VaultPeer::ProxySsh, Message::VaultDecrypt { domain, .. }) => domain == DOMAIN_SSH,
+        (VaultPeer::ProxyRdp, Message::VaultDecrypt { domain, .. }) => domain == DOMAIN_RDP,
+        (VaultPeer::ProxyMcp, Message::VaultDecrypt { domain, .. }) => domain == DOMAIN_MCP,
+        (VaultPeer::ProxyDb, Message::VaultDecrypt { domain, .. }) => {
+            domain == DOMAIN_SQL || domain == DOMAIN_GATEWAY
+        }
 
         // ---- audit: read-only decryption of the audit signing-key seed ----
         (VaultPeer::Audit, Message::VaultDecrypt { domain, .. }) => domain == DOMAIN_AUDIT,
@@ -292,16 +294,20 @@ mod tests {
     fn expected(peer: VaultPeer, verb: &str, domain: &str) -> bool {
         match peer {
             VaultPeer::Web => match verb {
-                "Encrypt" => domain == "credentials" || domain == "mfa" || domain == "secrets",
+                "Encrypt" => {
+                    domain.starts_with("credentials_") || domain == "mfa" || domain == "secrets"
+                }
                 "Decrypt" => domain == "secrets",
                 "MfaGenerate" | "MfaVerify" | "MfaGetSecret" => true,
                 _ => false,
             },
             VaultPeer::Auth => verb == "MfaVerify",
-            VaultPeer::ProxySsh
-            | VaultPeer::ProxyRdp
-            | VaultPeer::ProxyMcp
-            | VaultPeer::ProxyDb => verb == "Decrypt" && domain == "credentials",
+            VaultPeer::ProxySsh => verb == "Decrypt" && domain == "credentials_ssh",
+            VaultPeer::ProxyRdp => verb == "Decrypt" && domain == "credentials_rdp",
+            VaultPeer::ProxyMcp => verb == "Decrypt" && domain == "credentials_mcp",
+            VaultPeer::ProxyDb => {
+                verb == "Decrypt" && ["credentials_db", "credentials_gateway"].contains(&domain)
+            }
             VaultPeer::Audit => verb == "Decrypt" && domain == "audit",
             VaultPeer::Supervisor => false,
         }
@@ -310,11 +316,17 @@ mod tests {
     #[test]
     fn full_cartesian_product_matches_expected_matrix() {
         let domains = [
-            "credentials",
+            "credentials_ssh",
+            "credentials_gateway",
+            "credentials_rdp",
+            "credentials_db",
+            "credentials_mcp",
             "mfa",
             "audit",
             "secrets",
-            // Former domains of MCP secrets: nobody reaches them.
+            // The domain every protocol shared, and the former ones of MCP
+            // secrets: nobody reaches them.
+            "credentials",
             "mcp_credentials",
             "mcp_identity",
             "unknown",
@@ -361,10 +373,10 @@ mod tests {
 
     #[test]
     fn web_has_full_documented_surface() {
-        assert!(is_authorized(VaultPeer::Web, &encrypt("credentials")));
+        assert!(is_authorized(VaultPeer::Web, &encrypt("credentials_ssh")));
         assert!(is_authorized(VaultPeer::Web, &encrypt("mfa")));
         assert!(is_authorized(VaultPeer::Web, &encrypt("secrets")));
-        assert!(!is_authorized(VaultPeer::Web, &decrypt("credentials")));
+        assert!(!is_authorized(VaultPeer::Web, &decrypt("credentials_ssh")));
         assert!(is_authorized(VaultPeer::Web, &decrypt("secrets")));
         assert!(is_authorized(VaultPeer::Web, &mfa_generate()));
         assert!(is_authorized(VaultPeer::Web, &mfa_verify()));
@@ -398,9 +410,39 @@ mod tests {
 
     #[test]
     fn attack_web_decrypt_credentials_is_rejected() {
-        assert!(!is_authorized(VaultPeer::Web, &decrypt("credentials")));
-        assert!(is_authorized(VaultPeer::Web, &encrypt("credentials")));
-        assert!(is_authorized(VaultPeer::ProxyRdp, &decrypt("credentials")));
+        assert!(!is_authorized(VaultPeer::Web, &decrypt("credentials_ssh")));
+        assert!(is_authorized(VaultPeer::Web, &encrypt("credentials_ssh")));
+        assert!(is_authorized(
+            VaultPeer::ProxyRdp,
+            &decrypt("credentials_rdp")
+        ));
+        for domain in CREDENTIAL_DOMAINS {
+            assert!(!is_authorized(VaultPeer::Web, &decrypt(domain)), "{domain}");
+        }
+    }
+
+    /// A compromised proxy opens the secrets of its own protocol: those of
+    /// the others, and those of before the separation, are refused.
+    #[test]
+    fn attack_a_proxy_that_opens_another_protocol_is_rejected() {
+        let own: [(VaultPeer, &[&str]); 4] = [
+            (VaultPeer::ProxySsh, &["credentials_ssh"]),
+            (VaultPeer::ProxyRdp, &["credentials_rdp"]),
+            (VaultPeer::ProxyMcp, &["credentials_mcp"]),
+            (
+                VaultPeer::ProxyDb,
+                &["credentials_db", "credentials_gateway"],
+            ),
+        ];
+        for (peer, opened) in own {
+            for domain in CREDENTIAL_DOMAINS.into_iter().chain(["credentials"]) {
+                assert_eq!(
+                    is_authorized(peer, &decrypt(domain)),
+                    opened.contains(&domain),
+                    "{peer:?} {domain}"
+                );
+            }
+        }
     }
 
     /// SECURITY: even web cannot decrypt the raw MFA secret via VaultDecrypt;
@@ -417,22 +459,22 @@ mod tests {
         assert!(is_authorized(VaultPeer::Auth, &mfa_verify()));
         assert!(!is_authorized(VaultPeer::Auth, &mfa_get_secret()));
         assert!(!is_authorized(VaultPeer::Auth, &decrypt("mfa")));
-        assert!(!is_authorized(VaultPeer::Auth, &decrypt("credentials")));
+        assert!(!is_authorized(VaultPeer::Auth, &decrypt("credentials_ssh")));
         assert!(!is_authorized(VaultPeer::Auth, &encrypt("mfa")));
     }
 
     /// SECURITY: proxies are read-only on credentials and nothing else.
     #[test]
     fn proxies_are_credentials_read_only() {
-        for peer in [
-            VaultPeer::ProxySsh,
-            VaultPeer::ProxyRdp,
-            VaultPeer::ProxyMcp,
-            VaultPeer::ProxyDb,
+        for (peer, domain) in [
+            (VaultPeer::ProxySsh, "credentials_ssh"),
+            (VaultPeer::ProxyRdp, "credentials_rdp"),
+            (VaultPeer::ProxyMcp, "credentials_mcp"),
+            (VaultPeer::ProxyDb, "credentials_db"),
         ] {
-            assert!(is_authorized(peer, &decrypt("credentials")));
+            assert!(is_authorized(peer, &decrypt(domain)));
             assert!(!is_authorized(peer, &decrypt("mfa")));
-            assert!(!is_authorized(peer, &encrypt("credentials")));
+            assert!(!is_authorized(peer, &encrypt(domain)));
             assert!(!is_authorized(peer, &mfa_verify()));
             assert!(!is_authorized(peer, &mfa_get_secret()));
         }
@@ -443,12 +485,12 @@ mod tests {
     fn supervisor_is_denied_everything() {
         assert!(!is_authorized(
             VaultPeer::Supervisor,
-            &encrypt("credentials")
+            &encrypt("credentials_ssh")
         ));
         assert!(!is_authorized(VaultPeer::Supervisor, &encrypt("mfa")));
         assert!(!is_authorized(
             VaultPeer::Supervisor,
-            &decrypt("credentials")
+            &decrypt("credentials_ssh")
         ));
         assert!(!is_authorized(VaultPeer::Supervisor, &decrypt("mfa")));
         assert!(!is_authorized(VaultPeer::Supervisor, &mfa_generate()));
@@ -487,10 +529,16 @@ mod tests {
     #[test]
     fn audit_can_only_decrypt_audit_domain() {
         assert!(is_authorized(VaultPeer::Audit, &decrypt("audit")));
-        assert!(!is_authorized(VaultPeer::Audit, &decrypt("credentials")));
+        assert!(!is_authorized(
+            VaultPeer::Audit,
+            &decrypt("credentials_ssh")
+        ));
         assert!(!is_authorized(VaultPeer::Audit, &decrypt("mfa")));
         assert!(!is_authorized(VaultPeer::Audit, &encrypt("audit")));
-        assert!(!is_authorized(VaultPeer::Audit, &encrypt("credentials")));
+        assert!(!is_authorized(
+            VaultPeer::Audit,
+            &encrypt("credentials_ssh")
+        ));
         assert!(!is_authorized(VaultPeer::Audit, &mfa_generate()));
         assert!(!is_authorized(VaultPeer::Audit, &mfa_verify()));
         assert!(!is_authorized(VaultPeer::Audit, &mfa_get_secret()));
@@ -525,14 +573,17 @@ mod tests {
             VaultPeer::from_channel_label("proxy_db"),
             Some(VaultPeer::ProxyDb)
         );
-        assert!(is_authorized(VaultPeer::ProxyDb, &decrypt("credentials")));
+        assert!(is_authorized(
+            VaultPeer::ProxyDb,
+            &decrypt("credentials_db")
+        ));
         for domain in ["mfa", "audit", "secrets", "unknown", ""] {
             assert!(
                 !is_authorized(VaultPeer::ProxyDb, &decrypt(domain)),
                 "{domain}"
             );
         }
-        for domain in ["credentials", "mfa", "secrets", "audit"] {
+        for domain in ["credentials_db", "mfa", "secrets", "audit"] {
             assert!(
                 !is_authorized(VaultPeer::ProxyDb, &encrypt(domain)),
                 "{domain}"
@@ -552,11 +603,17 @@ mod tests {
             VaultPeer::from_channel_label("proxy_mcp"),
             Some(VaultPeer::ProxyMcp)
         );
-        assert!(is_authorized(VaultPeer::ProxyMcp, &decrypt("credentials")));
+        assert!(is_authorized(
+            VaultPeer::ProxyMcp,
+            &decrypt("credentials_mcp")
+        ));
         for domain in ["mfa", "audit", "secrets", "unknown"] {
             assert!(!is_authorized(VaultPeer::ProxyMcp, &decrypt(domain)));
         }
-        assert!(!is_authorized(VaultPeer::ProxyMcp, &encrypt("credentials")));
+        assert!(!is_authorized(
+            VaultPeer::ProxyMcp,
+            &encrypt("credentials_mcp")
+        ));
         assert!(!is_authorized(VaultPeer::ProxyMcp, &mfa_generate()));
         assert!(!is_authorized(VaultPeer::ProxyMcp, &mfa_verify()));
         assert!(!is_authorized(VaultPeer::ProxyMcp, &mfa_get_secret()));
@@ -612,7 +669,7 @@ mod tests {
     #[test]
     fn denied_response_carries_no_secret_and_matches_verb() {
         // Encrypt -> EncryptResponse with no ciphertext.
-        match denied_response(&encrypt("credentials")) {
+        match denied_response(&encrypt("credentials_ssh")) {
             Some(Message::VaultEncryptResponse {
                 ciphertext: None,
                 error: Some(e),
@@ -650,8 +707,8 @@ mod tests {
     #[test]
     fn verb_and_domain_extraction() {
         assert_eq!(
-            verb_and_domain(&encrypt("credentials")),
-            Some(("VaultEncrypt", "credentials"))
+            verb_and_domain(&encrypt("credentials_ssh")),
+            Some(("VaultEncrypt", "credentials_ssh"))
         );
         assert_eq!(
             verb_and_domain(&decrypt("mfa")),

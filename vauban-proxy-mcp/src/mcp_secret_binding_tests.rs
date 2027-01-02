@@ -30,14 +30,14 @@ const SSH_PASSWORD: &str = "root-password";
 struct VaultSeen(Arc<std::sync::Mutex<Vec<Message>>>);
 
 impl VaultSeen {
-    /// How many decrypts were asked, each in the `credentials` domain.
+    /// How many decrypts were asked, each in the `credentials_mcp` domain.
     fn count(&self) -> usize {
         let seen = self.0.lock().unwrap();
         for msg in seen.iter() {
             let Message::VaultDecrypt { domain, .. } = msg else {
                 panic!("the proxy sent {msg:?}");
             };
-            assert_eq!(domain, "credentials");
+            assert_eq!(domain, "credentials_mcp");
         }
         seen.len()
     }
@@ -522,7 +522,7 @@ async fn a_refusal_the_audit_cannot_record_still_refuses() {
 /// What an open or a discovery reads when the vault's key does not open a
 /// secret (wire, frozen in `mcp_wire_tests.rs` too).
 const SEAL_REFUSED: &str = "the vault cannot open the secret (forged, damaged, or saved before \
-the upgrade; refused): run `vauban-supervisor migrate-mcp-secrets`, or enter the secret again";
+the upgrade; refused): run `vauban-supervisor migrate-asset-secrets`, or enter the secret again";
 
 /// What an open or a discovery reads first when the vault cannot answer.
 const VAULT_UNAVAILABLE: &str = "the vault is unavailable, try again: ";

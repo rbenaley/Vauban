@@ -1392,7 +1392,17 @@ pub async fn push_ssh_public_key(
         }
     };
 
-    let password_ciphertext = match vault.encrypt("credentials", &form.password).await {
+    // Sealed as the SSH password of this asset: the proxy opens it for the
+    // asset of its token only, as it does for a stored one.
+    let Some((domain, typed)) = crate::services::asset_credentials::labelled(
+        AssetType::Ssh,
+        "password",
+        &asset_uuid.to_string(),
+        &form.password,
+    ) else {
+        return htmx_error_response("Failed to secure the password");
+    };
+    let password_ciphertext = match vault.encrypt(domain, &typed).await {
         Ok(ct) => ct,
         Err(e) => {
             tracing::error!("Failed to encrypt one-shot password: {}", e);

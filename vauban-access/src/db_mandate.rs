@@ -1281,9 +1281,11 @@ async fn route_parts(conn: &mut DbConnection, target: &Target) -> Result<RoutePa
                     username,
                     auth_type: config_text(&gw_config, "auth_type")
                         .unwrap_or_else(|| "password".into()),
-                    password_ciphertext: config_text(&gw_config, "password"),
-                    private_key_ciphertext: config_text(&gw_config, "private_key"),
-                    passphrase_ciphertext: config_text(&gw_config, "passphrase"),
+                    // The copies sealed for the SQL proxy: the vault
+                    // refuses it the ones of the SSH proxy (ADR 016).
+                    password_ciphertext: config_text(&gw_config, "gateway_password"),
+                    private_key_ciphertext: config_text(&gw_config, "gateway_private_key"),
+                    passphrase_ciphertext: config_text(&gw_config, "gateway_passphrase"),
                     expected_host_key,
                 },
             ))

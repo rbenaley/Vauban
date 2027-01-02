@@ -2619,9 +2619,10 @@ have changed).
 
 **Secrets labelled for their asset.** An MCP asset's upstream bearer
 (`password`) and identity signing seed (`identity_signing_key`) are
-vault ciphertext of the `credentials` domain, the one SSH, RDP and SQL
-secrets use. The vault opens any of them without knowing whose it is, so
-the text itself says it. Before it encrypts, `vauban-web` puts a label in
+vault ciphertext of the `credentials_mcp` domain, which the vault opens for
+this proxy alone ([ADR 016](../adr/016-vault-domain-per-protocol.md)). The
+vault opens any of them without knowing whose it is, so the text itself says
+it. Before it encrypts, `vauban-web` puts a label in
 front of the secret (`shared::mcp_secret`, version 1, frozen):
 
 ```text
@@ -2667,10 +2668,10 @@ Web reads "Credential refused: …" for the bearer and "Identity cannot be
 signed: …" for the seed. For a secret without a label the sentence goes on
 with "the secret is not sealed for this MCP asset (saved before the
 upgrade, or taken from another asset): run `vauban-supervisor
-migrate-mcp-secrets`, or enter the secret again"; for one the vault's key
+migrate-asset-secrets`, or enter the secret again"; for one the vault's key
 does not open, with "the vault cannot open the secret (forged, damaged, or
 saved before the upgrade; refused): run `vauban-supervisor
-migrate-mcp-secrets`, or enter the secret again" (only the vault's words
+migrate-asset-secrets`, or enter the secret again" (only the vault's words
 `crypto error: decryption failed` count as that). Any other vault error (a
 capability denied, an unknown key version) fails the open with "Credential
 decrypt failed: vault decrypt error: …" and an `AccessDenied` line
@@ -3971,7 +3972,7 @@ what an auditor looks for afterwards.
 2. **Stop Vauban, then label the MCP secrets** (§8, "Secrets labelled for
    their asset"). A web of the former version still running would save
    secrets the old way, and the former proxy cannot use a labelled one.
-   `vauban-supervisor migrate-mcp-secrets --dry-run` shows what would
+   `vauban-supervisor migrate-asset-secrets --dry-run` shows what would
    change; then run it without the flag (`migrate-secrets` runs it too).
    It needs the vault master key and runs offline. It is idempotent (a
    field already labelled for its asset is left as is) and leaves a
@@ -4005,7 +4006,7 @@ what an auditor looks for afterwards.
    another asset's secret: check the upstream, then run again with
    --accept-shared <asset uuid>, or enter this secret again`). After
    checking that upstream, the operator runs `vauban-supervisor
-   migrate-mcp-secrets --accept-shared <asset uuid>` (repeatable, one
+   migrate-asset-secrets --accept-shared <asset uuid>` (repeatable, one
    flag per asset), or enters the secret again on the asset's edit page.
    `migrate-secrets` runs the MCP step with no asset accepted. The step
    also refuses, each on its own line, what it cannot seal: a secret
@@ -4020,14 +4021,14 @@ what an auditor looks for afterwards.
    clear, which Vauban never writes: save the asset again to make a new
    pair, then give its public key to the server"). An `--accept-shared`
    UUID that names no MCP asset prints `  ERROR: --accept-shared
-   <uuid>: no MCP asset has this UUID: nothing is accepted for it` and
-   fails the run ("--accept-shared names an asset that is not an MCP
-   asset: check the UUIDs and run again"). While an MCP secret is left,
+   <uuid>: no asset has this UUID: nothing is accepted for it` and
+   fails the run ("--accept-shared names an asset that does not
+   exist: check the UUIDs and run again"). While an MCP secret is left,
    or when an asset changed during the run (`assets_changed_meanwhile` >
-   0), both `migrate-mcp-secrets` and `migrate-secrets` exit non-zero
+   0), both `migrate-asset-secrets` and `migrate-secrets` exit non-zero
    ("some MCP secrets were not re-sealed: their assets stay refused
    until fixed"), so an upgrade script stops there; run it again. Each
-   `migrate-mcp-secrets` run ends with one JSON line (`event`
+   `migrate-asset-secrets` run ends with one JSON line (`event`
    `mcp_secret_migration`, `dry_run`, `assets_written`,
    `fields_sealed`, `fields_already_sealed`, `fields_refused`,
    `assets_changed_meanwhile`, `accepted_shared`,

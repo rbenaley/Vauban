@@ -134,6 +134,10 @@ else
         echo "  Database 'vauban' already exists -- applying pending migrations..."
         if su -m postgres -c "${MIGRATE_CMD}"; then
             echo "  Database schema is up to date."
+            echo "  Upgrading from a release before 1.0.0-rc.1? The secrets of assets"
+            echo "  must be sealed again before the service starts:"
+            echo "    vauban-supervisor migrate-asset-secrets --dry-run"
+            echo "    vauban-supervisor migrate-asset-secrets"
         else
             report_migrate_failure
         fi

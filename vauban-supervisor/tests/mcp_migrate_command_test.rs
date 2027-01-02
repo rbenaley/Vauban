@@ -138,8 +138,9 @@ fn e2e_the_command_dry_runs_and_writes_only_when_asked() {
 
     // A ciphertext without a label: perhaps another asset's.
     let shared = Keyring::new(&MASTER, "credentials", 1);
+    let own = Keyring::new(&MASTER, "credentials_mcp", 1);
     let opened = |stored: &serde_json::Value| -> String {
-        String::from_utf8(shared.decrypt(stored.as_str().unwrap()).unwrap()).unwrap()
+        String::from_utf8(own.decrypt(stored.as_str().unwrap()).unwrap()).unwrap()
     };
     let old = shared.encrypt(b"old-bearer").unwrap();
     let (doubtful, uuid) = seed(&mut conn, "mcp-shared", &old);

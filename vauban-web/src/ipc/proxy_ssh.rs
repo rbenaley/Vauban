@@ -547,9 +547,16 @@ impl ProxySshClient {
         port: u16,
         supervisor: Option<&super::SupervisorClient>,
         identity: Option<HostKeyFetchIdentity<'_>>,
-    ) -> AppResult<()> {
+    ) -> AppResult<shared::messages::SshOperationCaller> {
         let Some(sv) = supervisor else {
-            return Ok(());
+            // No token: the proxy opens no stored secret for this caller.
+            let named = identity.as_ref();
+            return Ok(shared::messages::SshOperationCaller {
+                user_uuid: named.map_or_else(String::new, |i| i.user_uuid.to_string()),
+                asset_uuid: named.map_or_else(String::new, |i| i.asset_uuid.to_string()),
+                protocol: "ssh".to_string(),
+                session_token: Vec::new(),
+            });
         };
         let identity = identity.ok_or_else(|| {
             AppError::Ipc(
@@ -567,7 +574,7 @@ impl ProxySshClient {
             session_id: session_id.to_string(),
             user_uuid: identity.user_uuid.to_string(),
             asset_uuid: identity.asset_uuid.to_string(),
-            protocol,
+            protocol: protocol.clone(),
             host: host.to_string(),
             port,
             target_service: shared::messages::Service::ProxySsh,
@@ -588,6 +595,12 @@ impl ProxySshClient {
                 .await?
                 .token
         };
+        let caller = shared::messages::SshOperationCaller {
+            user_uuid: identity.user_uuid.to_string(),
+            asset_uuid: identity.asset_uuid.to_string(),
+            protocol,
+            session_token: session_token.clone(),
+        };
         match sv
             .request_tcp_connect(
                 session_id,
@@ -598,7 +611,7 @@ impl ProxySshClient {
             )
             .await
         {
-            Ok(result) if result.success => Ok(()),
+            Ok(result) if result.success => Ok(caller),
             Ok(result) => Err(AppError::Ipc(format!(
                 "Supervisor TCP connect failed: {}",
                 result
@@ -634,7 +647,8 @@ impl ProxySshClient {
         let request_id = self.core.alloc_id();
         // Proxy reconstructs the same synthetic id from request_id.
         let session_id = format!("push-pubkey-{}", request_id);
-        self.broker_connect(&session_id, host, port, supervisor, identity)
+        let caller = self
+            .broker_connect(&session_id, host, port, supervisor, identity)
             .await?;
 
         let msg = Message::SshPushPublicKey {
@@ -645,6 +659,7 @@ impl ProxySshClient {
             public_key: public_key.to_string(),
             password_ciphertext: password_ciphertext.to_string(),
             expected_host_key,
+            caller,
         };
 
         match self
@@ -682,7 +697,8 @@ impl ProxySshClient {
     ) -> AppResult<()> {
         let request_id = self.core.alloc_id();
         let session_id = format!("test-keyauth-{}", request_id);
-        self.broker_connect(&session_id, host, port, supervisor, identity)
+        let caller = self
+            .broker_connect(&session_id, host, port, supervisor, identity)
             .await?;
 
         let msg = Message::SshTestKeyAuth {
@@ -693,6 +709,7 @@ impl ProxySshClient {
             private_key_ciphertext: private_key_ciphertext.to_string(),
             passphrase_ciphertext,
             expected_host_key,
+            caller,
         };
 
         match self

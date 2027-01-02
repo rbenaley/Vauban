@@ -37,6 +37,7 @@
 use std::sync::Arc;
 
 use secrecy::SecretString;
+use shared::asset_secret::SecretUse;
 use shared::messages::{DbChannelResolution, DbGatewayAccess, DbRouteMode, DbSessionEnd};
 use shared::session_token::TokenRoute;
 use shared::ssh_client::HostKeyRefusal;
@@ -117,7 +118,13 @@ pub trait Dialer: Send + Sync + 'static {
 /// Who turns a vault envelope into its clear value.
 #[async_trait::async_trait]
 pub trait Secrets: Send + Sync + 'static {
-    async fn decrypt(&self, ciphertext: &str) -> Result<SecretString, VaultError>;
+    /// The secret of this asset for this use, and no other.
+    async fn decrypt(
+        &self,
+        used_for: SecretUse,
+        asset_uuid: &str,
+        ciphertext: &str,
+    ) -> Result<SecretString, VaultError>;
 }
 
 /// Production: the process-wide verifying key and replay cache.
@@ -152,8 +159,13 @@ impl Dialer for Broker {
 
 #[async_trait::async_trait]
 impl Secrets for VaultClient {
-    async fn decrypt(&self, ciphertext: &str) -> Result<SecretString, VaultError> {
-        VaultClient::decrypt(self, ciphertext).await
+    async fn decrypt(
+        &self,
+        used_for: SecretUse,
+        asset_uuid: &str,
+        ciphertext: &str,
+    ) -> Result<SecretString, VaultError> {
+        VaultClient::decrypt(self, used_for, asset_uuid, ciphertext).await
     }
 }
 
@@ -162,7 +174,7 @@ pub struct NoVault;
 
 #[async_trait::async_trait]
 impl Secrets for NoVault {
-    async fn decrypt(&self, _ciphertext: &str) -> Result<SecretString, VaultError> {
+    async fn decrypt(&self, _: SecretUse, _: &str, _: &str) -> Result<SecretString, VaultError> {
         Err(VaultError::Unavailable)
     }
 }
@@ -306,6 +318,8 @@ impl Routes {
         &self,
         gateway: &DbGatewayAccess,
     ) -> Result<GatewayCredential, RouteError> {
+        // The gateway is an SSH asset of its own: its secrets name it.
+        let asset = gateway.asset_uuid.as_str();
         match gateway.auth_type.as_str() {
             "password" => {
                 let ciphertext = gateway
@@ -313,7 +327,9 @@ impl Routes {
                     .as_deref()
                     .ok_or(RouteError::GatewayCredential)?;
                 Ok(GatewayCredential::Password(
-                    self.secrets.decrypt(ciphertext).await?,
+                    self.secrets
+                        .decrypt(SecretUse::SshPassword, asset, ciphertext)
+                        .await?,
                 ))
             }
             "ssh_key" => {
@@ -321,9 +337,16 @@ impl Routes {
                     .private_key_ciphertext
                     .as_deref()
                     .ok_or(RouteError::GatewayCredential)?;
-                let key_pem = self.secrets.decrypt(ciphertext).await?;
+                let key_pem = self
+                    .secrets
+                    .decrypt(SecretUse::SshPrivateKey, asset, ciphertext)
+                    .await?;
                 let passphrase = match gateway.passphrase_ciphertext.as_deref() {
-                    Some(ciphertext) => Some(self.secrets.decrypt(ciphertext).await?),
+                    Some(ciphertext) => Some(
+                        self.secrets
+                            .decrypt(SecretUse::SshPassphrase, asset, ciphertext)
+                            .await?,
+                    ),
                     None => None,
                 };
                 Ok(GatewayCredential::PrivateKey {
@@ -413,7 +436,15 @@ impl Session {
     /// connection. `None` when the asset has none.
     pub async fn password(&self) -> Result<Option<SecretString>, VaultError> {
         match self.resolution.sql_password_ciphertext.as_deref() {
-            Some(ciphertext) => Ok(Some(self.secrets.decrypt(ciphertext).await?)),
+            Some(ciphertext) => Ok(Some(
+                self.secrets
+                    .decrypt(
+                        SecretUse::SqlPassword,
+                        &self.resolution.asset_uuid,
+                        ciphertext,
+                    )
+                    .await?,
+            )),
             None => Ok(None),
         }
     }
@@ -480,11 +511,22 @@ mod tests {
     #[derive(Default)]
     struct Vault {
         asked: Mutex<Vec<String>>,
+        /// For whom each secret was asked, and for what.
+        named: Mutex<Vec<(SecretUse, String)>>,
     }
 
     #[async_trait::async_trait]
     impl Secrets for Vault {
-        async fn decrypt(&self, ciphertext: &str) -> Result<SecretString, VaultError> {
+        async fn decrypt(
+            &self,
+            used_for: SecretUse,
+            asset_uuid: &str,
+            ciphertext: &str,
+        ) -> Result<SecretString, VaultError> {
+            self.named
+                .lock()
+                .unwrap()
+                .push((used_for, asset_uuid.to_string()));
             self.asked.lock().unwrap().push(ciphertext.to_string());
             match ciphertext.strip_prefix("v1:") {
                 Some(clear) if clear != "refused" => Ok(SecretString::from(clear.to_string())),
@@ -932,6 +974,23 @@ mod tests {
         assert_eq!(
             *bench.vault.asked.lock().unwrap(),
             vec!["v1:not-a-key".to_string(), "v1:passphrase".to_string()]
+        );
+        // For the gateway, which is an asset of its own, each for its use.
+        assert_eq!(
+            *bench.vault.named.lock().unwrap(),
+            vec![
+                (SecretUse::SshPrivateKey, "a-gw".to_string()),
+                (SecretUse::SshPassphrase, "a-gw".to_string()),
+            ]
+        );
+        let session = Session {
+            resolution: direct(),
+            secrets: bench.vault.clone(),
+        };
+        assert!(session.password().await.unwrap().is_some());
+        assert_eq!(
+            bench.vault.named.lock().unwrap().last(),
+            Some(&(SecretUse::SqlPassword, "a-sql".to_string()))
         );
     }
 

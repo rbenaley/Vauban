@@ -82,6 +82,8 @@ pub mod tls_pin;
 /// MCP access-rule callable set (mint + web preview — one copy).
 pub mod mcp_policy;
 
+/// Whose secret a credential of an asset is, and what it is for.
+pub mod asset_secret;
 /// The label an MCP secret carries inside its ciphertext: web writes it,
 /// proxy-mcp checks it, the supervisor migration adds it to old rows.
 pub mod mcp_secret;

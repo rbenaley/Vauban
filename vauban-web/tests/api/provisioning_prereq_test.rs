@@ -183,21 +183,24 @@ async fn the_mock_vault_seals_opens_and_fails() {
     let app = TestApp::spawn_provisioning().await;
     let vault = app.app_state.vault_client.clone().expect("mock vault");
     let first = vault
-        .encrypt("credentials", "pass|word")
+        .encrypt("credentials_ssh", "pass|word")
         .await
         .expect("seal");
     let second = vault
-        .encrypt("credentials", "pass|word")
+        .encrypt("credentials_ssh", "pass|word")
         .await
         .expect("seal");
     assert_ne!(first, second);
     assert!(shared::vault_envelope::is_vault_envelope(&first));
     assert!(!first.contains("pass"));
-    let clear = vault.decrypt("credentials", &first).await.expect("open");
+    let clear = vault
+        .decrypt("credentials_ssh", &first)
+        .await
+        .expect("open");
     assert_eq!(clear.as_str(), "pass|word");
 
     let outage = mocks::VaultOutage::start();
-    assert!(vault.encrypt("credentials", "x").await.is_err());
+    assert!(vault.encrypt("credentials_ssh", "x").await.is_err());
     drop(outage);
-    assert!(vault.encrypt("credentials", "x").await.is_ok());
+    assert!(vault.encrypt("credentials_ssh", "x").await.is_ok());
 }

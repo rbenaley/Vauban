@@ -987,9 +987,9 @@ async fn handle_web_message(
                 debug!(session_id = %session_id, "Using pre-established TCP connection from supervisor");
             }
 
-            let password = match vault::materialise_rdp_password(vault_client.as_ref(), password)
-                .await
-            {
+            let stored = vault_client.as_ref();
+            let opened = vault::materialise_rdp_password(stored, &asset_id, password).await;
+            let password = match opened {
                 Ok(password) => password,
                 Err(error) => {
                     warn!(

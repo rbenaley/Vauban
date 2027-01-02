@@ -134,24 +134,37 @@ Reverting the migration drops the provenance: after a new `migrate`, no
 `proxy_sessions`, so Vauban has to be stopped (the package stops it).
 Take a backup of the database **and** of the vault master key first.
 
-An appliance with MCP servers has one more step. With Vauban still
-stopped, after `migrate`:
+Every appliance has one more step. With Vauban still stopped, after
+`migrate`, as `root` (the command reads the vault master key):
 
 ```sh
-vauban-supervisor migrate-mcp-secrets --dry-run
-vauban-supervisor migrate-mcp-secrets
+vauban-supervisor migrate-asset-secrets --dry-run
+vauban-supervisor migrate-asset-secrets
 ```
 
-It labels each stored MCP secret for its asset. The MCP proxy refuses a
-secret without a label, so an asset the command leaves out opens no visit
-until it is fixed. The command names each of them and exits non-zero:
+It encrypts each stored secret again, for the one proxy that uses it and
+with the name of its asset ([ADR 016](../adr/016-vault-domain-per-protocol.md)).
+Vauban does not start before (*refusing to start: … asset(s): asset secrets
+are not sealed per protocol yet*). Read the list of the dry run: each line is
+a secret that will belong to the asset it names.
 
-- *a ciphertext without a label*: check the upstream it names, then run
-  the command again with `--accept-shared <asset uuid>`, or enter the
-  secret again on the asset page.
+The command exits non-zero when it leaves a secret, and names its asset. Vauban
+starts all the same, and that asset opens no session until it is fixed:
+
+- *the same ciphertext is stored on another asset*: a secret was copied. Find
+  out whose it is, then run the command again with
+  `--accept-shared <asset uuid>` (repeatable), or enter the secret again on the
+  page of the asset.
+- *a ciphertext without a label*, on an MCP asset: check the upstream it names,
+  then the same.
 - *not the 64-byte seed of an identity key*: only an appliance that ran a
   development build with Forward identity has one. Start Vauban, save the
   asset, and give its new public key to the server.
+- *no key opens it*: the ciphertext is damaged, or the key version is not the
+  one it was written with. Enter the secret again.
+
+The command can be run again at any time: what is sealed stays as it is.
+Going back to the former release needs the backup of the database.
 
 Details: [MCP Architecture 1.1, §14](../technical/Vauban_MCP_Architecture_EN(1.1).md#14-upgrade-and-deployment).
 

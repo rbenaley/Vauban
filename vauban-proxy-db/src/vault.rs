@@ -6,8 +6,10 @@
 //! asks vauban-vault for the clear value, at the moment it is needed
 //! and for the one connection that needs it.
 //!
-//! One domain, `credentials`, and one verb, decryption: it is all the
-//! vault grants this process. A value that is not a vault envelope is
+//! Two domains, `credentials_db` and `credentials_gateway`, and one verb,
+//! decryption: it is all the vault grants this process (ADR 016). The
+//! vault does not know whose secret it opens: the text names its asset
+//! and its use, and both are compared here with what was asked for. A value that is not a vault envelope is
 //! never taken for a clear credential and used as it is: it is
 //! refused.
 //!
@@ -21,14 +23,22 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use secrecy::SecretString;
+use shared::asset_secret::{DOMAIN_GATEWAY, DOMAIN_SQL, SecretUse, unlabel};
 use shared::correlated_ipc::CorrelatedIpcCore;
 use shared::messages::{Message, SensitiveString};
 use shared::vault_envelope::is_vault_envelope;
 use tokio::sync::oneshot;
 use tracing::{debug, warn};
 
-/// The only key domain this process may ask the vault about.
-pub const DOMAIN: &str = "credentials";
+/// The domain the secrets of a use are sealed in.
+const fn domain_of(used_for: SecretUse) -> &'static str {
+    match used_for {
+        SecretUse::SqlPassword | SecretUse::RdpPassword => DOMAIN_SQL,
+        SecretUse::SshPassword | SecretUse::SshPrivateKey | SecretUse::SshPassphrase => {
+            DOMAIN_GATEWAY
+        }
+    }
+}
 
 /// How long an answer of vauban-vault is waited for.
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
@@ -43,6 +53,10 @@ pub enum VaultError {
     Refused,
     #[error("vauban-vault did not answer")]
     Unavailable,
+    /// Opened, and not the secret that was asked for: it names another
+    /// asset, another use, or nothing.
+    #[error("the stored credential is not the one of this asset")]
+    NotOfAsset,
 }
 
 impl VaultError {
@@ -52,6 +66,7 @@ impl VaultError {
             VaultError::NotAnEnvelope => "vault_not_an_envelope",
             VaultError::Refused => "vault_refused",
             VaultError::Unavailable => "vault_unavailable",
+            VaultError::NotOfAsset => "vault_not_of_asset",
         }
     }
 }
@@ -114,12 +129,17 @@ impl VaultClient {
             .await
     }
 
-    /// Decrypt one stored credential.
+    /// Decrypt one stored credential of `asset_uuid`, for this use.
     ///
     /// `ciphertext` must be a vault envelope. Anything else is refused
     /// here, without a word to the vault: a clear value found where an
     /// envelope belongs is never used as a credential.
-    pub async fn decrypt(&self, ciphertext: &str) -> Result<SecretString, VaultError> {
+    pub async fn decrypt(
+        &self,
+        used_for: SecretUse,
+        asset_uuid: &str,
+        ciphertext: &str,
+    ) -> Result<SecretString, VaultError> {
         if !is_vault_envelope(ciphertext) {
             return Err(VaultError::NotAnEnvelope);
         }
@@ -131,14 +151,25 @@ impl VaultClient {
                 request_id,
                 &Message::VaultDecrypt {
                     request_id,
-                    domain: DOMAIN.to_string(),
+                    domain: domain_of(used_for).to_string(),
                     ciphertext: ciphertext.to_string(),
                 },
                 Some(self.timeout),
             )
             .await;
         match answer {
-            Ok(Ok(clear)) => Ok(SecretString::from(clear.into_inner())),
+            Ok(Ok(clear)) => match unlabel(clear.as_str(), used_for, asset_uuid) {
+                Ok(secret) => Ok(SecretString::from(secret.to_string())),
+                Err(error) => {
+                    warn!(
+                        asset_uuid,
+                        used_for = used_for.as_str(),
+                        ?error,
+                        "secret refused"
+                    );
+                    Err(VaultError::NotOfAsset)
+                }
+            },
             Ok(Err(())) => Err(VaultError::Refused),
             Err(e) => {
                 warn!(error = %e, "VaultDecrypt got no answer");
@@ -155,6 +186,63 @@ mod tests {
     use secrecy::ExposeSecret;
     use shared::ipc::IpcChannel;
     use std::sync::Arc;
+
+    const ASSET: &str = "00000000-0000-4000-8000-00000000000a";
+    const OTHER: &str = "00000000-0000-4000-8000-00000000000b";
+
+    fn labelled(asset: &str, used_for: SecretUse, secret: &str) -> String {
+        shared::asset_secret::label(used_for, asset, secret)
+            .expect("label")
+            .to_string()
+    }
+
+    /// The vault opens what it is given: the secret of another asset,
+    /// the role's password in place of the gateway's, a text from before
+    /// the labels. None of them is used.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn attack_a_ciphertext_moved_between_assets_is_rejected() {
+        let (client, vault) = pair();
+        let (sql, ssh) = (SecretUse::SqlPassword, SecretUse::SshPassword);
+        for (asked, domain, opened, accepted) in [
+            (sql, "credentials_db", labelled(ASSET, sql, "pw"), true),
+            (ssh, "credentials_gateway", labelled(ASSET, ssh, "pw"), true),
+            (sql, "credentials_db", labelled(OTHER, sql, "pw"), false),
+            (
+                ssh,
+                "credentials_gateway",
+                labelled(OTHER, ssh, "pw"),
+                false,
+            ),
+            (
+                ssh,
+                "credentials_gateway",
+                labelled(ASSET, sql, "pw"),
+                false,
+            ),
+            (sql, "credentials_db", "pw".to_string(), false),
+        ] {
+            let ask = {
+                let client = Arc::clone(&client);
+                tokio::spawn(async move { client.decrypt(asked, ASSET, "v1:QUJD").await })
+            };
+            let (request_id, named, _) = next(Arc::clone(&vault)).await;
+            assert_eq!(named, domain);
+            vault
+                .send(&Message::VaultDecryptResponse {
+                    request_id,
+                    plaintext: Some(SensitiveString::new(opened.clone())),
+                    error: None,
+                })
+                .unwrap();
+            let got = ask.await.unwrap().map(|s| s.expose_secret().to_string());
+            let want = if accepted {
+                Ok("pw".to_string())
+            } else {
+                Err(VaultError::NotOfAsset)
+            };
+            assert_eq!(got, want, "{opened}");
+        }
+    }
 
     fn pair() -> (Arc<VaultClient>, Arc<IpcChannel>) {
         let (proxy_side, vault_side) = IpcChannel::pair().expect("ipc pair");
@@ -205,15 +293,23 @@ mod tests {
         let (client, vault) = pair();
         let ask = {
             let client = Arc::clone(&client);
-            tokio::spawn(async move { client.decrypt("v1:QUJD").await })
+            tokio::spawn(async move {
+                client
+                    .decrypt(SecretUse::SqlPassword, ASSET, "v1:QUJD")
+                    .await
+            })
         };
         let (id, domain, ciphertext) = next(Arc::clone(&vault)).await;
-        assert_eq!(domain, "credentials");
+        assert_eq!(domain, "credentials_db");
         assert_eq!(ciphertext, "v1:QUJD");
         vault
             .send(&Message::VaultDecryptResponse {
                 request_id: id,
-                plaintext: Some(SensitiveString::new("s3cret-role-password".into())),
+                plaintext: Some(SensitiveString::new(labelled(
+                    ASSET,
+                    SecretUse::SqlPassword,
+                    "s3cret-role-password",
+                ))),
                 error: None,
             })
             .unwrap();
@@ -231,7 +327,10 @@ mod tests {
         let (client, vault) = pair();
         for clear in ["hunter2", "", "v1:", "password=v1:abc"] {
             assert_eq!(
-                client.decrypt(clear).await.map(|_| ()),
+                client
+                    .decrypt(SecretUse::SqlPassword, ASSET, clear)
+                    .await
+                    .map(|_| ()),
                 Err(VaultError::NotAnEnvelope),
                 "{clear:?}"
             );
@@ -240,7 +339,12 @@ mod tests {
         // request made now.
         let ask = {
             let client = Arc::clone(&client);
-            tokio::spawn(async move { client.decrypt("v1:after").await.map(|_| ()) })
+            tokio::spawn(async move {
+                client
+                    .decrypt(SecretUse::SqlPassword, ASSET, "v1:after")
+                    .await
+                    .map(|_| ())
+            })
         };
         let (id, _, ciphertext) = next(Arc::clone(&vault)).await;
         assert_eq!(ciphertext, "v1:after");
@@ -270,7 +374,12 @@ mod tests {
         ] {
             let ask = {
                 let client = Arc::clone(&client);
-                tokio::spawn(async move { client.decrypt("v1:QUJD").await.map(|_| ()) })
+                tokio::spawn(async move {
+                    client
+                        .decrypt(SecretUse::SqlPassword, ASSET, "v1:QUJD")
+                        .await
+                        .map(|_| ())
+                })
             };
             let (id, _, _) = next(Arc::clone(&vault)).await;
             vault
@@ -284,7 +393,12 @@ mod tests {
         }
         let ask = {
             let client = Arc::clone(&client);
-            tokio::spawn(async move { client.decrypt("v1:QUJD").await.map(|_| ()) })
+            tokio::spawn(async move {
+                client
+                    .decrypt(SecretUse::SqlPassword, ASSET, "v1:QUJD")
+                    .await
+                    .map(|_| ())
+            })
         };
         let _ = next(Arc::clone(&vault)).await;
         assert_eq!(ask.await.unwrap(), Err(VaultError::Unavailable));
@@ -307,11 +421,19 @@ mod tests {
         ] {
             assert!(!shipped.contains(forbidden), "`{forbidden}`");
         }
-        assert_eq!(DOMAIN, "credentials");
+        assert_eq!(domain_of(SecretUse::SqlPassword), "credentials_db");
+        for used_for in [
+            SecretUse::SshPassword,
+            SecretUse::SshPrivateKey,
+            SecretUse::SshPassphrase,
+        ] {
+            assert_eq!(domain_of(used_for), "credentials_gateway");
+        }
         for error in [
             VaultError::NotAnEnvelope,
             VaultError::Refused,
             VaultError::Unavailable,
+            VaultError::NotOfAsset,
         ] {
             assert!(error.code().starts_with("vault_"));
         }

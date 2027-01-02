@@ -1269,12 +1269,19 @@ fn is_ciphertext(value: &str) -> bool {
 ///   reads back.
 /// - At every depth, a string that is vault ciphertext is removed,
 ///   whatever its key. This rule does not depend on naming.
+///
+/// How the secrets are sealed (`credential_format`) is the business of the
+/// bastion and stays out too.
 pub fn public_connection_config(config: &serde_json::Value) -> serde_json::Value {
     use serde_json::Value;
     match config {
         Value::Object(map) => Value::Object(
             map.iter()
-                .filter(|(key, value)| !is_secret_key(key) && !is_ciphertext_value(value))
+                .filter(|(key, value)| {
+                    !is_secret_key(key)
+                        && key.as_str() != shared::asset_secret::FORMAT_KEY
+                        && !is_ciphertext_value(value)
+                })
                 .map(|(key, value)| (key.clone(), without_ciphertext(value)))
                 .collect(),
         ),

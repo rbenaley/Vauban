@@ -57,7 +57,7 @@ async fn stored(conn: &mut AsyncPgConnection, id: &str) -> (Value, String) {
 /// field is in clear.
 fn opened(config: &Value, field: &str) -> Option<String> {
     let sealed = config.get(field)?.as_str().expect("text");
-    Some(mocks::open_envelope(sealed).unwrap_or_else(|| panic!("{field} is not sealed")))
+    Some(mocks::open_secret(sealed).unwrap_or_else(|| panic!("{field} is not sealed")))
 }
 
 fn assert_shows_no_secret(answer: &Value, config: &Value) {

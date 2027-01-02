@@ -88,21 +88,21 @@ if has '_ => true' "${stripped_authz}"; then
     errors=1
 fi
 
-# ---- 1b. proxy_mcp decrypts `credentials`, and nothing more ----
-# Same grant as the other proxies. The vault cannot tell whose secret it
-# opens, so proxy_mcp checks the label inside the text itself; what the
-# vault still guarantees is that this peer never encrypts (it could then
-# label a secret), never reads another domain, and never uses an MFA verb.
+# ---- 1b. each proxy decrypts the secrets of its protocol, nothing more ----
+# ADR 016. The vault cannot tell whose secret it opens, so a proxy checks the
+# label inside the text itself; what the vault guarantees is that this peer
+# never encrypts (it could then label a secret), never reads the domain of
+# another protocol, and never uses an MFA verb.
 #
 # Read arm by arm, not line by line: rustfmt wraps a long arm over several
 # lines (the peer on one, the verb or the domain on another). The match of
 # `is_authorized` is cut at its top-level commas (and after a block body),
-# each arm read as one line; an arm naming proxy_mcp must be the decrypt of
-# the credentials domain. An arm whose peer is a wildcard or a binding
-# (`(_, ...)`, `(peer, ...)`) grants every peer, proxy_mcp too: refused
+# each arm read as one line; an arm naming a proxy must be the decrypt of
+# its own domains. An arm whose peer is a wildcard or a binding
+# (`(_, ...)`, `(peer, ...)`) grants every peer, the proxies too: refused
 # unless it denies (`=> false`).
 authz_prod="$(sed '/^#\[cfg(test)\]/,$d' <<<"${stripped_authz}")"
-mcp_grants="$(perl -e '
+proxy_grants="$(perl -e '
     my $s = do { local $/; <STDIN> };
     my $i = index($s, "fn is_authorized");
     if ($i < 0) { print "is_authorized not found\n"; exit 0 }
@@ -136,16 +136,25 @@ mcp_grants="$(perl -e '
         my ($body) = $flat =~ /=>\s*(.*?)\s*$/;
         next if $wildcard && defined $body && $body eq "false";
         if ($wildcard) { print "$flat\n"; next }
-        next unless $flat =~ /VaultPeer::ProxyMcp\b/;
+        my %own = (
+            ProxySsh => "DOMAIN_SSH",
+            ProxyRdp => "DOMAIN_RDP",
+            ProxyMcp => "DOMAIN_MCP",
+            ProxyDb => "DOMAIN_SQL || domain == DOMAIN_GATEWAY",
+        );
+        my @proxies = $flat =~ /VaultPeer::(Proxy\w+)/g;
+        next unless @proxies;
         my @verbs = $flat =~ /Message::(\w+)/g;
+        my $domain = @proxies == 1 ? $own{$proxies[0]} : undef;
         print "$flat\n" unless "@verbs" eq "VaultDecrypt"
+            && defined $domain
             && defined $body
-            && $body =~ /^(?:\{ )?domain == DOMAIN_CREDENTIALS(?: \})?$/;
+            && $body =~ /^(?:\{ )?domain == \Q$domain\E(?: \})?$/;
     }
 ' <<<"${authz_prod}")"
-if [[ -n "${mcp_grants}" ]]; then
-    echo "[lint] forbidden: ${AUTHZ} grants proxy_mcp more than Decrypt{credentials}"
-    while IFS= read -r arm; do echo "       arm: ${arm}"; done <<<"${mcp_grants}"
+if [[ -n "${proxy_grants}" ]]; then
+    echo "[lint] forbidden: ${AUTHZ} grants a proxy more than the secrets of its protocol"
+    while IFS= read -r arm; do echo "       arm: ${arm}"; done <<<"${proxy_grants}"
     errors=1
 fi
 
@@ -174,12 +183,13 @@ if [[ "${authz_calls}" -lt 2 ]]; then
     errors=1
 fi
 
-# ---- 2b. the service never reads the former format of MCP secrets ----
-# `legacy_mcp_seal` is for the offline migration. A service that derived
-# those keys again would bring back a second, unlabelled way in.
+# ---- 2b. the service never reads the former domains of asset secrets ----
+# `legacy_mcp_seal` and the `credentials` domain every protocol shared are for
+# the offline migration. A service that derived those keys again would bring
+# back an unlabelled way in, open to any proxy.
 main_prod="$(sed '/^#\[cfg(test)\]/,$d' <<<"${stripped_main}")"
-if hasE 'legacy_mcp_seal|"mcp_credentials"|"mcp_identity"' "${main_prod}"; then
-    echo "[lint] forbidden: ${MAIN} uses the former format of MCP secrets"
+if hasE 'legacy_mcp_seal|"mcp_credentials"|"mcp_identity"|"credentials"|FORMER_DOMAIN' "${main_prod}"; then
+    echo "[lint] forbidden: ${MAIN} uses a former domain of asset secrets"
     echo "       Only the offline migration (vauban-supervisor) may read it."
     errors=1
 fi

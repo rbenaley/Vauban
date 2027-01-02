@@ -1,16 +1,17 @@
-//! Label the secrets of MCP assets for their asset (`migrate-mcp-secrets`).
+//! Label the secrets of MCP assets for their asset: the MCP half of
+//! `migrate-asset-secrets` (see `asset_secret_migration`).
 //!
 //! An MCP asset's upstream bearer (`password`) and identity signing seed
-//! (`identity_signing_key`) are ciphertext of the vault's `credentials`
+//! (`identity_signing_key`) are ciphertext of the vault's `credentials_mcp`
 //! domain whose text starts with a label: the asset, and what the secret
-//! is for (`shared::mcp_secret`). The MCP proxy refuses any other. Two
-//! older forms may be stored: a ciphertext of `credentials` without a
-//! label, and one of the former `mcp_credentials` / `mcp_identity` domains,
-//! sealed for the asset (`vauban_vault::legacy_mcp_seal`). This offline
-//! operator step (run once at upgrade, like `migrate-secrets`, with the
-//! vault master key) rewrites both. Plaintext only exists inside this
-//! process, which already holds the master key, and is wiped after each
-//! field.
+//! is for (`shared::mcp_secret`). The MCP proxy refuses any other. Three
+//! older forms may be stored: a ciphertext of the `credentials` domain every
+//! protocol shared, with its label or without, and one of the former
+//! `mcp_credentials` / `mcp_identity` domains, sealed for the asset
+//! (`vauban_vault::legacy_mcp_seal`). This offline operator step (run once at
+//! upgrade with the vault master key) rewrites them. Plaintext only exists
+//! inside this process, which already holds the master key, and is wiped
+//! after each field.
 //!
 //! Why offline and not a vault verb web calls: an online "add the label"
 //! verb would let a compromised web label an SSH password for its MCP
@@ -69,9 +70,11 @@ const ANY_SECRET_FIELDS: [&str; 4] = [
     "identity_signing_key",
 ];
 
-/// The keyrings of the migration: it reads and writes `shared`, and only
-/// reads the two former ones.
+/// The keyrings of the migration: it writes `own`, and only reads the others.
 pub struct MigrationKeys {
+    /// The domain of MCP secrets.
+    pub own: Keyring,
+    /// The domain every protocol shared.
     pub shared: Keyring,
     former_bearer: Keyring,
     former_identity: Keyring,
@@ -80,7 +83,8 @@ pub struct MigrationKeys {
 impl MigrationKeys {
     pub fn new(master: &[u8; 32], version: u32) -> Self {
         Self {
-            shared: Keyring::new(master, "credentials", version),
+            own: Keyring::new(master, shared::asset_secret::DOMAIN_MCP, version),
+            shared: Keyring::new(master, shared::asset_secret::FORMER_DOMAIN, version),
             former_bearer: Keyring::new(master, former::DOMAIN_BEARER, version),
             former_identity: Keyring::new(master, former::DOMAIN_IDENTITY, version),
         }
@@ -127,10 +131,10 @@ pub const NOT_A_SEED: &str = "not the 64-byte seed of an identity key (one made 
      build signs with Ed25519 alone and is no longer used): save the asset again to make a new \
      pair, then give its public key to the server";
 /// Why `--accept-shared` names an asset in vain (one line per UUID).
-pub const ACCEPT_SHARED_NOT_MCP: &str = "no MCP asset has this UUID: nothing is accepted for it";
+pub const ACCEPT_SHARED_NOBODY: &str = "no asset has this UUID: nothing is accepted for it";
 /// Why the step fails when `--accept-shared` named an asset in vain.
 pub const ACCEPT_SHARED_UNKNOWN: &str =
-    "--accept-shared names an asset that is not an MCP asset: check the UUIDs and run again";
+    "--accept-shared names an asset that does not exist: check the UUIDs and run again";
 
 /// Fragments that mark a `connection_config` key as a secret whatever its
 /// exact name (as web's redaction does).
@@ -198,7 +202,7 @@ pub fn reseal_field(
     let sealed = std::str::from_utf8(&opened)
         .ok()
         .and_then(|secret| label(kind, asset_uuid, secret))
-        .and_then(|text| keys.shared.encrypt(text.as_bytes()).ok());
+        .and_then(|text| keys.own.encrypt(text.as_bytes()).ok());
     match sealed {
         Some(ct) => (Some(ct), outcome),
         None => (None, FieldOutcome::Refused(UNREADABLE)),
@@ -223,8 +227,13 @@ fn own_secret(
         let typed = Zeroizing::new(value.as_bytes().to_vec());
         return Ok((typed, FieldOutcome::SealedPlaintext));
     }
-    let Ok(opened) = keys.shared.decrypt(value).map(Zeroizing::new) else {
-        return formerly_sealed(keys, kind, value, asset_uuid);
+    // In its own domain, or still in the one every protocol shared.
+    let (opened, moved) = match keys.own.decrypt(value).map(Zeroizing::new) {
+        Ok(opened) => (opened, false),
+        Err(_) => match keys.shared.decrypt(value).map(Zeroizing::new) {
+            Ok(opened) => (opened, true),
+            Err(_) => return formerly_sealed(keys, kind, value, asset_uuid),
+        },
     };
     // A text that is not UTF-8 holds no label.
     let labelled = std::str::from_utf8(&opened).map_or(Err(LabelError::Unlabelled), |t| {
@@ -235,6 +244,10 @@ fn own_secret(
         Ok(secret) if kind == McpSecretKind::IdentityKey && !is_seed(secret.as_bytes()) => {
             refused(NOT_A_SEED)
         }
+        Ok(secret) if moved => Ok((
+            Zeroizing::new(secret.as_bytes().to_vec()),
+            FieldOutcome::Resealed,
+        )),
         Ok(_) => Err(FieldOutcome::AlreadySealed),
         Err(LabelError::OtherAsset) => refused(SEALED_FOR_ANOTHER_ASSET),
         Err(LabelError::WrongKind) => refused(COPIED_SECRET),
@@ -248,7 +261,7 @@ fn own_secret(
 /// Whether the ciphertext `value` is one of those stored elsewhere. The
 /// vault reads `v01:` as `v1:`, so the zeros in front of a key version do not
 /// count; its base64 has one spelling only.
-fn is_copied(value: &str, elsewhere: &HashSet<String>) -> bool {
+pub(crate) fn is_copied(value: &str, elsewhere: &HashSet<String>) -> bool {
     let plain = |v: &str| {
         let version = v.strip_prefix('v')?;
         Some(version.trim_start_matches('0').to_string())
@@ -257,7 +270,7 @@ fn is_copied(value: &str, elsewhere: &HashSet<String>) -> bool {
     elsewhere.iter().any(|other| plain(other) == wanted)
 }
 
-/// [`own_secret`] for a ciphertext the `credentials` domain does not open:
+/// [`own_secret`] for a ciphertext neither domain opens:
 /// the former format says, with the key, whose secret it is.
 fn formerly_sealed(
     keys: &MigrationKeys,
@@ -372,26 +385,17 @@ pub struct MigrationReport {
     pub assets_changed_meanwhile: usize,
     /// The MCP assets named with `--accept-shared`, sorted.
     pub accepted_shared: Vec<uuid::Uuid>,
-    /// The UUIDs named with `--accept-shared` that are no MCP asset,
+    /// The UUIDs named with `--accept-shared` that are no asset,
     /// sorted: nothing is accepted for them and the step fails.
     pub accept_shared_unknown: Vec<uuid::Uuid>,
 }
 
-/// Label the secrets of every MCP asset. Prints one line per field touched
-/// or refused (the operator's trail). `dry_run` writes nothing; `accepted`
-/// are the assets whose unlabelled ciphertext the operator vouched for.
-pub fn migrate_mcp_secrets(
-    conn: &mut PgConnection,
-    keys: &MigrationKeys,
-    dry_run: bool,
-    accepted: &HashSet<uuid::Uuid>,
-) -> anyhow::Result<MigrationReport> {
-    migrate_named(conn, keys, dry_run, "", accepted)
-}
-
-/// [`migrate_mcp_secrets`] over the assets whose name starts with
-/// `name_prefix` (every asset still counts for copied ciphertexts).
-fn migrate_named(
+/// Label the secrets of the MCP assets whose name starts with `name_prefix`
+/// (every asset still counts for copied ciphertexts). Prints one line per
+/// field touched or refused (the operator's trail). `dry_run` writes nothing;
+/// `accepted` are the assets whose unlabelled ciphertext the operator vouched
+/// for.
+pub fn migrate_named(
     conn: &mut PgConnection,
     keys: &MigrationKeys,
     dry_run: bool,
@@ -408,14 +412,13 @@ fn migrate_named(
         .filter(|r| r.asset_type == "mcp")
         .map(|r| r.uuid)
         .collect();
-    let (mut known, mut unknown): (Vec<uuid::Uuid>, Vec<uuid::Uuid>) = accepted
-        .iter()
-        .copied()
-        .partition(|u| mcp_assets.contains(u));
+    let in_rows = |u: &uuid::Uuid| rows.iter().any(|r| r.uuid == *u);
+    let mut known: Vec<uuid::Uuid> = accepted.intersection(&mcp_assets).copied().collect();
+    let mut unknown: Vec<uuid::Uuid> = accepted.iter().filter(|u| !in_rows(u)).copied().collect();
     known.sort();
     unknown.sort();
     for u in &unknown {
-        eprintln!("  ERROR: --accept-shared {u}: {ACCEPT_SHARED_NOT_MCP}");
+        eprintln!("  ERROR: --accept-shared {u}: {ACCEPT_SHARED_NOBODY}");
     }
     report.accepted_shared = known;
     report.accept_shared_unknown = unknown;
@@ -463,21 +466,15 @@ fn migrate_named(
                 }
             }
         }
-        let Some(new) = new.filter(|_| !dry_run) else {
+        let sealed = new.is_some();
+        let mut next = new.unwrap_or_else(|| row.connection_config.clone());
+        crate::asset_secret_migration::with_format(&mut next);
+        if dry_run || next == row.connection_config {
             continue;
-        };
-        let written = diesel::update(
-            assets::table
-                .filter(assets::id.eq(row.id))
-                .filter(assets::connection_config.eq(&row.connection_config)),
-        )
-        .set((
-            assets::connection_config.eq(&new),
-            assets::updated_at.eq(diesel::dsl::now),
-        ))
-        .execute(conn)?;
-        if written == 1 {
-            report.assets_written += 1;
+        }
+        let write = crate::asset_secret_migration::write_if_unchanged;
+        if write(conn, row.id, &row.connection_config, &next)? {
+            report.assets_written += usize::from(sealed);
         } else {
             report.assets_changed_meanwhile += 1;
             eprintln!(
@@ -490,47 +487,8 @@ fn migrate_named(
     Ok(report)
 }
 
-/// The whole operator step: load the keys, re-seal, print the summary.
-/// Fails when a secret was left or a row changed meanwhile, so a script
-/// running the upgrade stops there.
-pub fn run(
-    conn: &mut PgConnection,
-    master_key_path: &str,
-    key_version: u32,
-    dry_run: bool,
-    name_prefix: &str,
-    accepted: &HashSet<uuid::Uuid>,
-) -> anyhow::Result<MigrationReport> {
-    use anyhow::Context as _;
-    println!("\nVAUBAN - Re-seal MCP secrets for their asset");
-    println!("============================================\n");
-    if dry_run {
-        println!("[DRY RUN] No changes will be made.\n");
-    }
-    let master = vauban_vault::keyring::MasterKey::from_file(master_key_path)
-        .with_context(|| format!("Failed to load master key from '{master_key_path}'"))?;
-    let keys = MigrationKeys::new(master.as_bytes(), key_version);
-    drop(master);
-    let report = migrate_named(conn, &keys, dry_run, name_prefix, accepted)?;
-    println!("\n--- Summary ---");
-    println!("Assets written:            {}", report.assets_written);
-    println!("Secrets sealed:            {}", report.fields_resealed);
-    println!(
-        "Secrets already sealed:    {}",
-        report.fields_already_sealed
-    );
-    println!("Secrets left (see above):  {}", report.fields_refused);
-    println!(
-        "Assets changed meanwhile:  {}",
-        report.assets_changed_meanwhile
-    );
-    println!("{}", summary_line(&report, dry_run));
-    check_report(&report)?;
-    Ok(report)
-}
-
 /// Fails when a secret was left or a row changed meanwhile: every caller
-/// of the MCP step (`migrate-mcp-secrets`, `migrate-secrets`) stops there.
+/// of the step (`migrate-asset-secrets`, `migrate-secrets`) stops there.
 pub fn check_report(report: &MigrationReport) -> anyhow::Result<()> {
     if !report.accept_shared_unknown.is_empty() {
         anyhow::bail!(ACCEPT_SHARED_UNKNOWN);
@@ -570,6 +528,7 @@ pub const NOT_ALL_RESEALED: &str =
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::asset_secret_migration::run;
 
     const MASTER: [u8; 32] = [7u8; 32];
     const ASSET_A: &str = "0f6c2a8e-1b2d-4c3e-9f4a-5b6c7d8e9f01";
@@ -607,13 +566,13 @@ mod tests {
         kind: McpSecretKind,
         asset: &str,
     ) -> Result<String, LabelError> {
-        let text = String::from_utf8(k.shared.decrypt(stored).unwrap()).unwrap();
+        let text = String::from_utf8(k.own.decrypt(stored).unwrap()).unwrap();
         unlabel(&text, kind, asset).map(str::to_string)
     }
 
     fn stored(k: &MigrationKeys, kind: McpSecretKind, asset: &str, secret: &str) -> String {
         let text = label(kind, asset, secret).unwrap();
-        k.shared.encrypt(text.as_bytes()).unwrap()
+        k.own.encrypt(text.as_bytes()).unwrap()
     }
 
     /// What the former release sealed for this asset is labelled without
@@ -740,7 +699,7 @@ mod tests {
         let k = keys();
         let of_b = stored(&k, McpSecretKind::Bearer, ASSET_B, "bearer-b");
         let seed = stored(&k, McpSecretKind::IdentityKey, ASSET_A, SEED_A);
-        let later = k.shared.encrypt(b"vauban-mcp-secret:v2:bearer:x").unwrap();
+        let later = k.own.encrypt(b"vauban-mcp-secret:v2:bearer:x").unwrap();
         for (value, why) in [
             (&of_b, SEALED_FOR_ANOTHER_ASSET),
             (&seed, COPIED_SECRET),
@@ -813,12 +772,12 @@ mod tests {
              new pair, then give its public key to the server"
         );
         assert_eq!(
-            ACCEPT_SHARED_NOT_MCP,
-            "no MCP asset has this UUID: nothing is accepted for it"
+            ACCEPT_SHARED_NOBODY,
+            "no asset has this UUID: nothing is accepted for it"
         );
         assert_eq!(
             ACCEPT_SHARED_UNKNOWN,
-            "--accept-shared names an asset that is not an MCP asset: check the UUIDs and run again"
+            "--accept-shared names an asset that does not exist: check the UUIDs and run again"
         );
         let report = MigrationReport {
             assets_written: 1,
@@ -900,32 +859,35 @@ mod tests {
     #[test]
     fn accept_shared_takes_asset_uuids() {
         use clap::Parser as _;
-        let cli = crate::Cli::try_parse_from([
-            "vauban-supervisor",
-            "migrate-mcp-secrets",
-            "--dry-run",
-            "--accept-shared",
-            ASSET_A,
-            "--accept-shared",
-            ASSET_B,
-        ])
-        .unwrap();
-        match cli.command {
-            Some(crate::AdminSubcommand::MigrateMcpSecrets {
-                dry_run,
-                accept_shared,
-            }) => {
-                assert!(dry_run);
-                let want: Vec<uuid::Uuid> =
-                    vec![ASSET_A.parse().unwrap(), ASSET_B.parse().unwrap()];
-                assert_eq!(accept_shared, want);
+        // The former name of the command still runs it.
+        for command in ["migrate-asset-secrets", "migrate-mcp-secrets"] {
+            let cli = crate::Cli::try_parse_from([
+                "vauban-supervisor",
+                command,
+                "--dry-run",
+                "--accept-shared",
+                ASSET_A,
+                "--accept-shared",
+                ASSET_B,
+            ])
+            .unwrap();
+            match cli.command {
+                Some(crate::AdminSubcommand::MigrateAssetSecrets {
+                    dry_run,
+                    accept_shared,
+                }) => {
+                    assert!(dry_run);
+                    let want: Vec<uuid::Uuid> =
+                        vec![ASSET_A.parse().unwrap(), ASSET_B.parse().unwrap()];
+                    assert_eq!(accept_shared, want);
+                }
+                _ => panic!("not migrate-asset-secrets"),
             }
-            _ => panic!("not migrate-mcp-secrets"),
         }
         assert!(
             crate::Cli::try_parse_from([
                 "vauban-supervisor",
-                "migrate-mcp-secrets",
+                "migrate-asset-secrets",
                 "--accept-shared",
                 "web-01",
             ])
@@ -962,8 +924,8 @@ mod tests {
         let body = &admin[admin.find("fn cmd_migrate_secrets").unwrap()..];
         let body = &body[..body.find("\nfn ").unwrap()];
         assert!(
-            body.contains("mcp_secret_migration::check_report(&mcp)?;"),
-            "migrate-secrets must fail like migrate-mcp-secrets"
+            body.contains("asset_secret_migration::run(") && body.contains(")?;"),
+            "migrate-secrets must fail like migrate-asset-secrets"
         );
     }
 
@@ -1331,11 +1293,17 @@ mod tests {
     }
 
     fn config_of(conn: &mut PgConnection, id: i32) -> serde_json::Value {
-        assets::table
+        let mut config: serde_json::Value = assets::table
             .filter(assets::id.eq(id))
             .select(assets::connection_config)
             .first(conn)
-            .expect("asset")
+            .expect("asset");
+        // Every row this step has seen is marked, whatever it did with the
+        // secrets; the tests of `asset_secret_migration` read the mark.
+        if let Some(obj) = config.as_object_mut() {
+            obj.remove(shared::asset_secret::FORMAT_KEY);
+        }
+        config
     }
 
     fn cleanup(conn: &mut PgConnection, prefix: &str) {
@@ -1361,7 +1329,7 @@ mod tests {
         let p = prefix("mcpdry");
         let cfg = serde_json::json!({"password": "plain-bearer", "mcp_transport": "direct"});
         let (id, _) = seed(&mut conn, &format!("{p}a"), "mcp", cfg.clone());
-        let report = migrate_mcp_secrets(&mut conn, &keys(), true, &HashSet::new()).unwrap();
+        let report = migrate_named(&mut conn, &keys(), true, "", &HashSet::new()).unwrap();
         let after = config_of(&mut conn, id);
         cleanup(&mut conn, &p);
         assert!(report.fields_resealed >= 1, "{report:?}");
@@ -1495,11 +1463,11 @@ mod tests {
     }
 
     /// E2E on the live database: `--accept-shared` naming a UUID no asset
-    /// has, or an SSH asset, accepts nothing for it, is not listed as
-    /// accepted, and fails the step; the MCP asset named with it is
+    /// has accepts nothing for it and fails the step; an SSH asset is the
+    /// business of the other half, not listed here; the MCP asset named with it is
     /// re-sealed all the same.
     #[test]
-    fn e2e_accept_shared_naming_an_unknown_or_non_mcp_asset_fails_the_step() {
+    fn e2e_accept_shared_naming_an_unknown_asset_fails_the_step() {
         let mut conn = db();
         let p = prefix("mcpacc");
         let k = keys();
@@ -1521,10 +1489,8 @@ mod tests {
         let a: uuid::Uuid = a_uuid.parse().unwrap();
         let accepted: HashSet<uuid::Uuid> = [ghost, ssh, a].into();
         let report = migrate_named(&mut conn, &k, false, &p, &accepted).unwrap();
-        let mut vain = vec![ghost, ssh];
-        vain.sort();
         assert_eq!(report.accepted_shared, vec![a]);
-        assert_eq!(report.accept_shared_unknown, vain);
+        assert_eq!(report.accept_shared_unknown, vec![ghost]);
         assert_eq!(report.fields_resealed, 1);
         assert_eq!(
             proxy_reads(
@@ -1545,19 +1511,8 @@ mod tests {
             ACCEPT_SHARED_UNKNOWN
         );
         // The operator step fails with the sentence.
-        let dir = tempfile::tempdir().unwrap();
-        let key_path = dir.path().join("master.key");
-        std::fs::write(&key_path, MASTER).unwrap();
         let only_ghost: HashSet<uuid::Uuid> = [ghost].into();
-        let err = run(
-            &mut conn,
-            key_path.to_str().unwrap(),
-            1,
-            true,
-            &p,
-            &only_ghost,
-        )
-        .unwrap_err();
+        let err = run(&mut conn, &MASTER, 1, true, &p, &only_ghost).unwrap_err();
         assert_eq!(err.to_string(), ACCEPT_SHARED_UNKNOWN);
         cleanup(&mut conn, &p);
     }
@@ -1584,16 +1539,11 @@ mod tests {
         cleanup(&mut conn, &p);
     }
 
-    /// The operator step end to end: keys from the master key file, the
-    /// summary, and a failure while a secret is left.
+    /// The operator step end to end: the summary, and a failure while a secret is left.
     #[test]
     fn e2e_the_operator_step_reseals_and_fails_while_a_secret_is_left() {
         let mut conn = db();
         let p = prefix("mcprun");
-        let dir = tempfile::tempdir().unwrap();
-        let key_path = dir.path().join("master.key");
-        std::fs::write(&key_path, MASTER).unwrap();
-        let key_path = key_path.to_str().unwrap();
         let k = keys();
         let (id, uuid) = seed(
             &mut conn,
@@ -1602,10 +1552,10 @@ mod tests {
             serde_json::json!({"password": k.shared.encrypt(b"bearer").unwrap()}),
         );
         let none = HashSet::new();
-        let unasked = run(&mut conn, key_path, 1, false, &p, &none).unwrap_err();
+        let unasked = run(&mut conn, &MASTER, 1, false, &p, &none).unwrap_err();
         assert_eq!(unasked.to_string(), NOT_ALL_RESEALED);
         let accepted: HashSet<uuid::Uuid> = [uuid.parse().unwrap()].into();
-        let report = run(&mut conn, key_path, 1, false, &p, &accepted).unwrap();
+        let (report, _) = run(&mut conn, &MASTER, 1, false, &p, &accepted).unwrap();
         assert_eq!((report.assets_written, report.fields_resealed), (1, 1));
         let pw = config_of(&mut conn, id)["password"]
             .as_str()
@@ -1615,7 +1565,7 @@ mod tests {
             proxy_reads(&k, &pw, McpSecretKind::Bearer, &uuid),
             Ok("bearer".to_string())
         );
-        let report = run(&mut conn, key_path, 1, true, &p, &none).unwrap();
+        let (report, _) = run(&mut conn, &MASTER, 1, true, &p, &none).unwrap();
         assert_eq!(report.fields_already_sealed, 1);
         seed(
             &mut conn,
@@ -1623,15 +1573,8 @@ mod tests {
             "mcp",
             serde_json::json!({"password": "v1:JUNK"}),
         );
-        let err = run(&mut conn, key_path, 1, false, &p, &none).unwrap_err();
+        let err = run(&mut conn, &MASTER, 1, false, &p, &none).unwrap_err();
         assert_eq!(err.to_string(), NOT_ALL_RESEALED);
-        let missing = run(&mut conn, "/nonexistent/master.key", 1, false, &p, &none).unwrap_err();
-        assert!(
-            missing
-                .to_string()
-                .starts_with("Failed to load master key from '/nonexistent/master.key'"),
-            "{missing}"
-        );
         cleanup(&mut conn, &p);
     }
 

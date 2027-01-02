@@ -692,7 +692,7 @@ async fn test_create_ssh_with_generated_key_succeeds() {
         .expect("generated private key must be persisted");
     assert!(
         !priv_key.contains("OPENSSH PRIVATE KEY")
-            && crate::common::provisioning_mocks::open_envelope(priv_key)
+            && crate::common::provisioning_mocks::open_secret(priv_key)
                 .is_some_and(|clear| clear.contains("OPENSSH PRIVATE KEY")),
         "the private key is stored sealed"
     );

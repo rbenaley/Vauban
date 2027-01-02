@@ -1774,21 +1774,40 @@ fn test_apply_mcp_tls_spki_validates_and_stores() {
     assert!(not_object.is_null());
 }
 
-/// An MCP asset's bearer and identity seed each get their label; nothing
-/// else does, a field an MCP asset does not use included.
+/// Every secret an asset uses has a domain and a label; a field of another
+/// protocol has none, and is not stored.
 #[test]
-fn only_the_two_mcp_secrets_are_labelled() {
-    use crate::models::asset::AssetType;
-    use crate::services::asset_credentials::mcp_secret_kind;
-    use shared::mcp_secret::McpSecretKind;
+fn every_secret_of_an_asset_is_labelled_in_its_domain() {
+    use crate::models::asset::{AssetType, CREDENTIAL_FIELDS};
+    use crate::services::asset_credentials::labelled;
+    let asset = "0f6c2a8e-1b2d-4c3e-9f4a-5b6c7d8e9f01";
     for t in AssetType::ALL {
-        for f in crate::models::asset::CREDENTIAL_FIELDS {
+        for f in CREDENTIAL_FIELDS {
             let want = match (*t, f) {
-                (AssetType::Mcp, "password") => Some(McpSecretKind::Bearer),
-                (AssetType::Mcp, "identity_signing_key") => Some(McpSecretKind::IdentityKey),
+                (AssetType::Mcp, "password") => Some(("credentials_mcp", "mcp-secret:v1:bearer")),
+                (AssetType::Mcp, "identity_signing_key") => {
+                    Some(("credentials_mcp", "mcp-secret:v1:identity_key"))
+                }
+                (AssetType::Ssh, "password") => {
+                    Some(("credentials_ssh", "asset-secret:v1:ssh_password"))
+                }
+                (AssetType::Ssh, "private_key") => {
+                    Some(("credentials_ssh", "asset-secret:v1:ssh_private_key"))
+                }
+                (AssetType::Ssh, "passphrase") => {
+                    Some(("credentials_ssh", "asset-secret:v1:ssh_passphrase"))
+                }
+                (AssetType::Rdp, "password") => {
+                    Some(("credentials_rdp", "asset-secret:v1:rdp_password"))
+                }
+                (AssetType::Mysql | AssetType::Postgres, "password") => {
+                    Some(("credentials_db", "asset-secret:v1:sql_password"))
+                }
                 _ => None,
             };
-            assert_eq!(mcp_secret_kind(*t, f), want, "{t:?} {f}");
+            let got = labelled(*t, f, asset, "s").map(|(domain, text)| (domain, text.to_string()));
+            let want = want.map(|(domain, head)| (domain, format!("vauban-{head}:{asset}:s")));
+            assert_eq!(got, want, "{t:?} {f}");
         }
     }
 }
@@ -1831,8 +1850,8 @@ fn recording_vault() -> (std::sync::Arc<crate::ipc::VaultCryptoClient>, EncryptL
     (client, seen)
 }
 
-/// Every secret goes to `credentials`: an SSH password as it is, an MCP
-/// asset's secrets behind the label of the asset and of what each is for.
+/// Every secret goes to the domain of its protocol behind the label of its
+/// asset and of what it is for, an SSH one to the domain of gateways too.
 /// A vault refusal fails the save, and its error never holds the secret.
 #[tokio::test]
 async fn an_mcp_secret_is_labelled_before_it_is_encrypted() {
@@ -1846,6 +1865,7 @@ async fn an_mcp_secret_is_labelled_before_it_is_encrypted() {
         .await
         .unwrap();
     assert_eq!(ssh["password"], "v1:SEALED");
+    assert_eq!(ssh["gateway_password"], "v1:SEALED");
     assert_eq!(ssh["username"], "root");
 
     let mut mcp = serde_json::json!({"password": "bearer", "identity_signing_key": "seed"});
@@ -1872,19 +1892,80 @@ async fn an_mcp_secret_is_labelled_before_it_is_encrypted() {
     got.sort();
     let label = |kind: &str, secret: &str| {
         (
-            "credentials".to_string(),
+            "credentials_mcp".to_string(),
             format!("vauban-mcp-secret:v1:{kind}:0f6c2a8e-1b2d-4c3e-9f4a-5b6c7d8e9f01:{secret}"),
         )
     };
+    let password =
+        "vauban-asset-secret:v1:ssh_password:0f6c2a8e-1b2d-4c3e-9f4a-5b6c7d8e9f01:pw".to_string();
     assert_eq!(
         got,
         vec![
-            ("credentials".to_string(), "pw".to_string()),
+            ("credentials_gateway".to_string(), password.clone()),
             label("bearer", "bearer"),
             label("bearer", "sk-refuse"),
             label("identity_key", "seed"),
+            ("credentials_ssh".to_string(), password),
         ]
     );
+}
+
+/// A document is marked as sealed per protocol when every secret it holds is:
+/// not while it keeps a ciphertext of before, which only the offline migration
+/// reads and which keeps the supervisor from starting without it.
+#[tokio::test]
+async fn a_kept_secret_of_before_leaves_the_asset_to_migrate() {
+    use crate::models::asset::AssetType;
+    use crate::services::asset_credentials::seal;
+    let (vault, _) = recording_vault();
+    let asset = ::uuid::Uuid::nil();
+    let old = "v1:T0xEIFNFQ1JFVA==";
+    for (stored, asked, marked) in [
+        (
+            serde_json::json!({}),
+            serde_json::json!({"password": "new"}),
+            true,
+        ),
+        (
+            serde_json::json!({"password": old}),
+            serde_json::json!({"password": old}),
+            false,
+        ),
+        (
+            serde_json::json!({"password": old}),
+            serde_json::json!({"password": "new"}),
+            true,
+        ),
+        (
+            serde_json::json!({"password": old, "credential_format": 2}),
+            serde_json::json!({"password": old, "credential_format": 2}),
+            true,
+        ),
+        // In clear: encrypted now.
+        (
+            serde_json::json!({"password": "clear"}),
+            serde_json::json!({"password": "clear"}),
+            true,
+        ),
+        (
+            serde_json::json!({"password": old, "credential_format": 2}),
+            serde_json::json!({"credential_format": 2}),
+            false,
+        ),
+    ] {
+        let mut config = asked.clone();
+        seal(Some(&vault), &mut config, &stored, (AssetType::Rdp, &asset))
+            .await
+            .unwrap();
+        assert_eq!(
+            config.get("credential_format").is_some(),
+            marked,
+            "{stored} -> {asked}"
+        );
+        // How the secrets are sealed is not shown.
+        let public = crate::models::asset::public_connection_config(&config);
+        assert!(public.get("credential_format").is_none());
+    }
 }
 
 // ============================================================================

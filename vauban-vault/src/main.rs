@@ -140,23 +140,7 @@ fn run_service() -> Result<()> {
     );
 
     // ── Build keyrings ──
-    let mut keyrings = HashMap::new();
-    keyrings.insert(
-        "mfa".to_string(),
-        Keyring::new(master_key.as_bytes(), "mfa", key_version),
-    );
-    keyrings.insert(
-        "credentials".to_string(),
-        Keyring::new(master_key.as_bytes(), "credentials", key_version),
-    );
-    keyrings.insert(
-        "audit".to_string(),
-        Keyring::new(master_key.as_bytes(), "audit", key_version),
-    );
-    keyrings.insert(
-        "secrets".to_string(),
-        Keyring::new(master_key.as_bytes(), "secrets", key_version),
-    );
+    let keyrings = build_keyrings(master_key.as_bytes(), key_version);
     // master_key is dropped here -- MasterKey::drop() zeroizes the memory
     drop(master_key);
 
@@ -504,6 +488,17 @@ fn handle_supervisor_message(
     }
 }
 
+/// Every domain the running vault knows. One per protocol for the credentials
+/// of assets (ADR 016): the domain they shared before is not here, so nobody
+/// can have one of its ciphertexts opened any more.
+fn build_keyrings(master: &[u8; 32], version: u32) -> HashMap<String, Keyring> {
+    ["mfa", "audit", "secrets"]
+        .into_iter()
+        .chain(authz::CREDENTIAL_DOMAINS)
+        .map(|domain| (domain.to_string(), Keyring::new(master, domain, version)))
+        .collect()
+}
+
 fn handle_peer_message(
     channel: &IpcChannel,
     state: &mut ServiceState,
@@ -684,14 +679,7 @@ mod tests {
             0x0f, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1a, 0x1b, 0x1c,
             0x1d, 0x1e, 0x1f, 0x20,
         ];
-        let mut keyrings = HashMap::new();
-        keyrings.insert("mfa".to_string(), Keyring::new(&mk, "mfa", 1));
-        keyrings.insert(
-            "credentials".to_string(),
-            Keyring::new(&mk, "credentials", 1),
-        );
-        keyrings.insert("secrets".to_string(), Keyring::new(&mk, "secrets", 1));
-        keyrings
+        build_keyrings(&mk, 1)
     }
 
     fn test_state() -> ServiceState {
@@ -783,7 +771,7 @@ mod tests {
 
         let msg = Message::VaultEncrypt {
             request_id: 1,
-            domain: "credentials".to_string(),
+            domain: "credentials_ssh".to_string(),
             plaintext: SensitiveString::new("my-password".to_string()),
         };
         handle_vault_request(&service, &mut state, msg).unwrap();
@@ -810,7 +798,7 @@ mod tests {
         // First encrypt
         let enc_msg = Message::VaultEncrypt {
             request_id: 1,
-            domain: "credentials".to_string(),
+            domain: "credentials_ssh".to_string(),
             plaintext: SensitiveString::new("secret-data".to_string()),
         };
         handle_vault_request(&service, &mut state, enc_msg).unwrap();
@@ -826,7 +814,7 @@ mod tests {
         // Then decrypt
         let dec_msg = Message::VaultDecrypt {
             request_id: 2,
-            domain: "credentials".to_string(),
+            domain: "credentials_ssh".to_string(),
             ciphertext,
         };
         handle_vault_request(&service, &mut state, dec_msg).unwrap();
@@ -1154,7 +1142,7 @@ mod tests {
 
         let enc = Message::VaultEncrypt {
             request_id: 1,
-            domain: "credentials".to_string(),
+            domain: "credentials_ssh".to_string(),
             plaintext: SensitiveString::new("pw".to_string()),
         };
         handle_peer_message(&service, &mut state, enc, "web").unwrap();
@@ -1168,7 +1156,7 @@ mod tests {
 
         let dec = Message::VaultDecrypt {
             request_id: 2,
-            domain: "credentials".to_string(),
+            domain: "credentials_ssh".to_string(),
             ciphertext: ct,
         };
         handle_peer_message(&service, &mut state, dec, "proxy_ssh").unwrap();
@@ -1192,7 +1180,7 @@ mod tests {
 
         let enc = Message::VaultEncrypt {
             request_id: 1,
-            domain: "credentials".to_string(),
+            domain: "credentials_mcp".to_string(),
             plaintext: SensitiveString::new("upstream-bearer".to_string()),
         };
         handle_peer_message(&service, &mut state, enc, "web").unwrap();
@@ -1206,7 +1194,7 @@ mod tests {
 
         let dec = Message::VaultDecrypt {
             request_id: 2,
-            domain: "credentials".to_string(),
+            domain: "credentials_mcp".to_string(),
             ciphertext: ct.clone(),
         };
         handle_peer_message(&service, &mut state, dec, "proxy_mcp").unwrap();
@@ -1222,7 +1210,7 @@ mod tests {
 
         let enc_mcp = Message::VaultEncrypt {
             request_id: 3,
-            domain: "credentials".to_string(),
+            domain: "credentials_mcp".to_string(),
             plaintext: SensitiveString::new("x".to_string()),
         };
         handle_peer_message(&service, &mut state, enc_mcp, "proxy_mcp").unwrap();
@@ -1235,6 +1223,42 @@ mod tests {
             other => panic!("got {other:?}"),
         }
         assert_eq!(state.requests_denied, 1);
+    }
+
+    /// SECURITY E2E: on the real handler, a proxy is given no secret of another
+    /// protocol, by asking for its domain or by passing its ciphertext off as
+    /// one of its own; and a ciphertext of before opens for nobody.
+    #[test]
+    fn attack_a_proxy_that_opens_the_secret_of_another_protocol_is_rejected() {
+        let (client, service) = IpcChannel::pair().unwrap();
+        let mut state = test_state();
+        let ssh = state.keyrings["credentials_ssh"].encrypt(b"root").unwrap();
+        let before = Keyring::new(&[1; 32], "credentials", 1)
+            .encrypt(b"root")
+            .unwrap();
+        let attempts = [
+            ("proxy_ssh", "credentials_ssh", &ssh, true),
+            ("proxy_rdp", "credentials_ssh", &ssh, false),
+            ("proxy_db", "credentials_ssh", &ssh, false),
+            ("proxy_mcp", "credentials_ssh", &ssh, false),
+            ("proxy_rdp", "credentials_rdp", &ssh, false),
+            ("proxy_db", "credentials_gateway", &ssh, false),
+            ("proxy_ssh", "credentials_ssh", &before, false),
+            ("proxy_ssh", "credentials", &before, false),
+            ("web", "credentials_ssh", &ssh, false),
+        ];
+        for (asked, (peer, domain, ciphertext, opened)) in (1..).zip(attempts) {
+            let ask = Message::VaultDecrypt {
+                request_id: asked,
+                domain: domain.to_string(),
+                ciphertext: ciphertext.clone(),
+            };
+            handle_peer_message(&service, &mut state, ask, peer).unwrap();
+            let Message::VaultDecryptResponse { plaintext, .. } = client.recv().unwrap() else {
+                panic!("an answer");
+            };
+            assert_eq!(plaintext.is_some(), opened, "{peer} {domain}");
+        }
     }
 
     /// SECURITY E2E: the doors MCP secrets had of their own are shut. Their
@@ -1357,7 +1381,7 @@ mod tests {
 
         let dec = Message::VaultDecrypt {
             request_id: 1,
-            domain: "credentials".to_string(),
+            domain: "credentials_ssh".to_string(),
             ciphertext: "v1:AAAA".to_string(),
         };
         handle_peer_message(&service, &mut state, dec, "proxy_iacs").unwrap();
@@ -1381,7 +1405,7 @@ mod tests {
 
         let enc = Message::VaultEncrypt {
             request_id: 1,
-            domain: "credentials".to_string(),
+            domain: "credentials_ssh".to_string(),
             plaintext: SensitiveString::new("x".to_string()),
         };
         handle_supervisor_message(&service, &mut state, enc).unwrap();

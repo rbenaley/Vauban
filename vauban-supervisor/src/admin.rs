@@ -28,10 +28,10 @@ pub fn run_admin_command(cmd: AdminSubcommand) -> Result<()> {
         AdminSubcommand::ResetPassword { username } => cmd_reset_password(&username),
         AdminSubcommand::Reset2fa { username } => cmd_reset_2fa(&username),
         AdminSubcommand::MigrateSecrets { dry_run } => cmd_migrate_secrets(dry_run),
-        AdminSubcommand::MigrateMcpSecrets {
+        AdminSubcommand::MigrateAssetSecrets {
             dry_run,
             accept_shared,
-        } => cmd_migrate_mcp_secrets(dry_run, &accept_shared),
+        } => cmd_migrate_asset_secrets(dry_run, &accept_shared),
         AdminSubcommand::SeedData => cmd_seed_data(),
         AdminSubcommand::Migrate {
             check,
@@ -504,7 +504,6 @@ fn cmd_reset_2fa(username: &str) -> Result<()> {
 }
 
 fn cmd_migrate_secrets(dry_run: bool) -> Result<()> {
-    use crate::mcp_secret_migration;
     println!("\nVAUBAN - Migrate Secrets");
     println!("========================\n");
 
@@ -527,10 +526,6 @@ fn cmd_migrate_secrets(dry_run: bool) -> Result<()> {
     println!("Master key loaded (version {key_version}).");
 
     let mfa_keyring = Keyring::new(master_key.as_bytes(), "mfa", key_version);
-    let cred_keyring = Keyring::new(master_key.as_bytes(), "credentials", key_version);
-    let mcp_keys =
-        crate::mcp_secret_migration::MigrationKeys::new(master_key.as_bytes(), key_version);
-    drop(master_key);
 
     let mut conn = load_db_connection()?;
     println!("Connected to database.\n");
@@ -548,23 +543,18 @@ fn cmd_migrate_secrets(dry_run: bool) -> Result<()> {
 
     // Migrate MFA secrets
     let mfa_count = migrate_mfa_secrets(&mut conn, &mfa_keyring, dry_run)?;
-    let cred_count = migrate_credential_secrets(&mut conn, &cred_keyring, dry_run, "")?;
-    // MCP secrets are encrypted with the label of their asset.
-    println!("\nScanning MCP asset secrets...");
-    // No asset is vouched for here: an unlabelled ciphertext waits for
-    // `migrate-mcp-secrets --accept-shared`.
+    println!("MFA secrets migrated: {mfa_count}\n");
+    // No asset is vouched for here: a ciphertext found on two assets waits for
+    // `migrate-asset-secrets --accept-shared`. A secret left fails the step.
     let unvouched = std::collections::HashSet::new();
-    let mcp = mcp_secret_migration::migrate_mcp_secrets(&mut conn, &mcp_keys, dry_run, &unvouched)?;
-
-    println!("\n--- Summary ---");
-    println!("MFA secrets migrated:        {mfa_count}");
-    println!("Asset credentials migrated:  {cred_count}");
-    println!("MCP secrets sealed:          {}", mcp.fields_resealed);
-    println!("MCP secrets left:            {}", mcp.fields_refused);
-    let changed = mcp.assets_changed_meanwhile;
-    println!("MCP rows changed meanwhile:  {changed}");
-    // A secret left fails the step, as `migrate-mcp-secrets` does.
-    mcp_secret_migration::check_report(&mcp)?;
+    crate::asset_secret_migration::run(
+        &mut conn,
+        master_key.as_bytes(),
+        key_version,
+        dry_run,
+        "",
+        &unvouched,
+    )?;
     if dry_run {
         println!("\n[DRY RUN] No changes were made.");
     } else {
@@ -574,18 +564,25 @@ fn cmd_migrate_secrets(dry_run: bool) -> Result<()> {
     Ok(())
 }
 
-/// `migrate-mcp-secrets`: label MCP asset secrets for their asset (see
-/// `mcp_secret_migration`). Offline, with the vault master key.
-fn cmd_migrate_mcp_secrets(dry_run: bool, accept_shared: &[uuid::Uuid]) -> Result<()> {
-    use crate::mcp_secret_migration;
+/// `migrate-asset-secrets`: seal the secrets of every asset for its protocol
+/// and for the asset (see `asset_secret_migration`). Offline, with the vault
+/// master key.
+fn cmd_migrate_asset_secrets(dry_run: bool, accept_shared: &[uuid::Uuid]) -> Result<()> {
+    println!("\nVAUBAN - Seal the secrets of assets");
+    println!("===================================\n");
+    if dry_run {
+        println!("[DRY RUN] No changes will be made.\n");
+    }
     // The assets the operator named with `--accept-shared`.
     let ids = accept_shared.iter().copied().collect();
-    let master_key_path = std::env::var("VAUBAN_VAULT_MASTER_KEY_PATH")
+    let path = std::env::var("VAUBAN_VAULT_MASTER_KEY_PATH")
         .unwrap_or_else(|_| "/var/vauban/vault/master.key".to_string());
+    let master = vauban_vault::keyring::MasterKey::from_file(&path)
+        .with_context(|| format!("Failed to load master key from '{path}'"))?;
     let key_version = load_key_version("/var/vauban/vault/key_version")?;
     let mut conn = load_db_connection()?;
-    let run = mcp_secret_migration::run;
-    let done = run(&mut conn, &master_key_path, key_version, dry_run, "", &ids);
+    let run = crate::asset_secret_migration::run;
+    let done = run(&mut conn, master.as_bytes(), key_version, dry_run, "", &ids);
     done.map(drop)
 }
 
@@ -857,109 +854,6 @@ fn migrate_mfa_secrets(
 }
 
 #[derive(Queryable, Selectable)]
-#[diesel(table_name = assets)]
-struct AssetCredRow {
-    id: i32,
-    name: String,
-    asset_type: String,
-    connection_config: serde_json::Value,
-}
-
-/// Replace the `connection_config` of an asset by `new`, only if it is
-/// still `read`. Returns the number of rows written: `0` when the
-/// document changed since it was read.
-fn write_config_if_unchanged(
-    conn: &mut PgConnection,
-    asset_id: i32,
-    read: &serde_json::Value,
-    new: &serde_json::Value,
-) -> diesel::QueryResult<usize> {
-    diesel::update(
-        assets::table
-            .filter(assets::id.eq(asset_id))
-            .filter(assets::connection_config.eq(read)),
-    )
-    .set(assets::connection_config.eq(new))
-    .execute(conn)
-}
-
-/// Seal plaintext credentials of the assets whose name starts with
-/// `name_prefix` (every asset: `""`) in the shared `credentials` domain.
-fn migrate_credential_secrets(
-    conn: &mut PgConnection,
-    keyring: &vauban_vault::keyring::Keyring,
-    dry_run: bool,
-    name_prefix: &str,
-) -> Result<usize> {
-    println!("\nScanning asset credentials...");
-
-    let credential_fields = ["password", "private_key", "passphrase"];
-
-    let rows: Vec<AssetCredRow> = assets::table
-        .select(AssetCredRow::as_select())
-        .load(conn)
-        .context("Failed to query assets")?;
-
-    let mut migrated = 0;
-    // MCP secrets need their label: `migrate_mcp_secrets` writes it.
-    let unlabelled = |r: &&AssetCredRow| r.asset_type != "mcp" && r.name.starts_with(name_prefix);
-    for row in rows.iter().filter(unlabelled) {
-        let mut config = row.connection_config.clone();
-        let mut changed = false;
-
-        if let Some(obj) = config.as_object_mut() {
-            for field in &credential_fields {
-                if let Some(serde_json::Value::String(val)) = obj.get(*field)
-                    && !val.is_empty()
-                    && !is_encrypted(val)
-                {
-                    match keyring.encrypt(val.as_bytes()) {
-                        Ok(encrypted) => {
-                            obj.insert(field.to_string(), serde_json::Value::String(encrypted));
-                            changed = true;
-                        }
-                        Err(e) => eprintln!(
-                            "  WARNING: Failed to encrypt '{field}' for '{}': {e}",
-                            row.name
-                        ),
-                    }
-                }
-            }
-        }
-
-        if changed {
-            if dry_run {
-                println!(
-                    "  [DRY RUN] Would encrypt credentials for '{}' (id={})",
-                    row.name, row.id
-                );
-            } else {
-                // Written only over the document that was read: this
-                // command runs while vauban-web may be serving, and a pin
-                // or a mismatch flag stored since the scan above must not
-                // be replaced by a copy that predates it.
-                let written =
-                    write_config_if_unchanged(conn, row.id, &row.connection_config, &config)
-                        .context(format!("Failed to update '{}' credentials", row.name))?;
-                if written == 0 {
-                    eprintln!(
-                        "  WARNING: '{}' (id={}) changed during the migration; \
-                         not written. Run the command again.",
-                        row.name, row.id
-                    );
-                    continue;
-                }
-                println!("  Encrypted credentials for '{}' (id={})", row.name, row.id);
-            }
-            migrated += 1;
-        }
-    }
-
-    println!("Credentials: {} scanned, {} migrated", rows.len(), migrated);
-    Ok(migrated)
-}
-
-#[derive(Queryable, Selectable)]
 #[diesel(table_name = users)]
 struct MfaStatus {
     #[allow(dead_code)]
@@ -1191,7 +1085,7 @@ mod tests {
             username: "test".to_string(),
         };
         let _migrate = AdminSubcommand::MigrateSecrets { dry_run: true };
-        let _migrate_mcp = AdminSubcommand::MigrateMcpSecrets {
+        let _migrate_mcp = AdminSubcommand::MigrateAssetSecrets {
             dry_run: true,
             accept_shared: vec![],
         };
@@ -1439,6 +1333,7 @@ mod tests {
     /// document the scan read.
     #[test]
     fn attack_migration_does_not_overwrite_a_document_changed_since_the_scan() {
+        use crate::asset_secret_migration::write_if_unchanged as write;
         let mut conn = test_db_connection();
         let ts = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -1475,68 +1370,18 @@ mod tests {
             .execute(&mut conn)
             .expect("pin");
 
-        let written = write_config_if_unchanged(&mut conn, id, &read, &migrated).expect("write");
-        assert_eq!(written, 0, "the document is not the one that was read");
+        let written = write(&mut conn, id, &read, &migrated).expect("write");
+        assert!(!written, "the document is not the one that was read");
         assert_eq!(stored(&mut conn), pinned, "the pin is kept");
 
         // The next run reads the current document and writes over it.
         let migrated =
             serde_json::json!({"password": "v1:encrypted", "ssh_host_key": "ssh-ed25519 PIN"});
-        let written = write_config_if_unchanged(&mut conn, id, &pinned, &migrated).expect("write");
-        assert_eq!(written, 1);
+        let written = write(&mut conn, id, &pinned, &migrated).expect("write");
+        assert!(written);
         assert_eq!(stored(&mut conn), migrated);
 
         diesel::delete(assets::table.filter(assets::id.eq(id)))
-            .execute(&mut conn)
-            .expect("cleanup");
-    }
-
-    /// The credentials migration encrypts an SSH asset's plaintext password
-    /// and leaves an MCP asset's alone: `migrate-mcp-secrets` encrypts it
-    /// with its label, without which the MCP proxy refuses it.
-    #[test]
-    fn the_credentials_migration_leaves_mcp_secrets_to_their_own_step() {
-        use diesel::prelude::*;
-        let mut conn = test_db_connection();
-        let ts = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_micros();
-        let prefix = format!("credmcp{ts}-");
-        for kind in ["ssh", "mcp"] {
-            let name = format!("{prefix}{kind}");
-            insert_test_asset(
-                &mut conn,
-                &name,
-                &format!("{kind}{ts}.example"),
-                "root",
-                serde_json::json!({"password": "plain"}),
-                false,
-            );
-            diesel::update(assets::table.filter(assets::name.eq(&name)))
-                .set(assets::asset_type.eq(kind))
-                .execute(&mut conn)
-                .expect("asset type");
-        }
-        let keyring = vauban_vault::keyring::Keyring::new(&[7u8; 32], "credentials", 1);
-
-        assert_eq!(
-            migrate_credential_secrets(&mut conn, &keyring, false, &prefix).expect("migrate"),
-            1
-        );
-        let password = |conn: &mut PgConnection, kind: &str| -> String {
-            let config: serde_json::Value = assets::table
-                .filter(assets::name.eq(format!("{prefix}{kind}")))
-                .select(assets::connection_config)
-                .first(conn)
-                .expect("asset");
-            config["password"].as_str().unwrap().to_string()
-        };
-        let ssh = password(&mut conn, "ssh");
-        assert_eq!(keyring.decrypt(&ssh).expect("credentials domain"), b"plain");
-        assert_eq!(password(&mut conn, "mcp"), "plain", "left to its own step");
-
-        diesel::delete(assets::table.filter(assets::name.like(format!("{prefix}%"))))
             .execute(&mut conn)
             .expect("cleanup");
     }

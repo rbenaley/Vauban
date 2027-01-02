@@ -395,8 +395,26 @@ The `--dry-run` flag is recommended before any production migration.
 
 **What it migrates**:
 - `users.mfa_secret` - TOTP secrets
-- `assets.connection_config` - Credential fields: `password`, `private_key`
-  (SSH key material for `auth_type = ssh_key`), `passphrase`
+- `assets.connection_config` - the secrets of every asset, as
+  `migrate-asset-secrets` does
+
+### Migrate Asset Secrets
+
+Encrypt the secrets of assets again, each in the vault domain of its protocol
+and with the name of its asset.
+Run it once after the upgrade to 1.0.0-rc.1, the service stopped: the
+supervisor does not start before.
+
+```bash
+vauban-supervisor migrate-asset-secrets --dry-run
+vauban-supervisor migrate-asset-secrets
+
+# A ciphertext found on two assets is refused until its owner is named
+vauban-supervisor migrate-asset-secrets --accept-shared <asset uuid>
+```
+
+See [Database migrations](docs/runbooks/db_migrations.md#upgrading-to-100-rc1)
+for what each refusal asks for. The environment variables are the ones above.
 
 > **Note**: Encrypt-on-read is also built into the application itself. When a user logs in
 > with a plaintext MFA secret, it is automatically encrypted and updated in the database.

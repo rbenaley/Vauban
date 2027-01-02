@@ -74,7 +74,10 @@ fn vault_authz_lint_script_covers_core_invariants() {
         "fn deny_vault_request",
         "authz::is_authorized",
         "handle_vault_request",
-        "VaultPeer::ProxyMcp",
+        "ProxySsh => \"DOMAIN_SSH\"",
+        "ProxyRdp => \"DOMAIN_RDP\"",
+        "ProxyMcp => \"DOMAIN_MCP\"",
+        "ProxyDb => \"DOMAIN_SQL || domain == DOMAIN_GATEWAY\"",
     ] {
         assert!(
             body.contains(needle),
@@ -107,7 +110,7 @@ fn source(file: &str) -> String {
 
 /// The proxy_mcp arm of the real matrix.
 const MCP_ARM: &str =
-    "(VaultPeer::ProxyMcp, Message::VaultDecrypt { domain, .. }) => domain == DOMAIN_CREDENTIALS,";
+    "(VaultPeer::ProxyMcp, Message::VaultDecrypt { domain, .. }) => domain == DOMAIN_MCP,";
 
 /// The script's output with the proxy_mcp arm replaced by `arms`.
 fn lint_with_arms(arms: &str) -> std::process::Output {
@@ -127,7 +130,7 @@ fn refused(arms: &str) {
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(!out.status.success(), "passed with:\n{arms}\n{stdout}");
     assert!(
-        stdout.contains("grants proxy_mcp more than Decrypt{credentials}"),
+        stdout.contains("grants a proxy more than the secrets of its protocol"),
         "{stdout}"
     );
 }
@@ -138,15 +141,15 @@ fn refused(arms: &str) {
 fn check_1b_refuses_any_wider_grant_to_proxy_mcp_however_it_is_wrapped() {
     passes(MCP_ARM);
     passes(
-        "(\n            VaultPeer::ProxyMcp,\n            Message::VaultDecrypt { domain, .. },\n        ) => {\n            domain == DOMAIN_CREDENTIALS\n        }",
+        "(\n            VaultPeer::ProxyMcp,\n            Message::VaultDecrypt { domain, .. },\n        ) => {\n            domain == DOMAIN_MCP\n        }",
     );
     for grant in [
         "(VaultPeer::ProxyMcp, Message::VaultDecrypt { .. }) => true,",
-        "(VaultPeer::ProxyMcp, Message::VaultEncrypt { domain, .. }) => domain == DOMAIN_CREDENTIALS,",
+        "(VaultPeer::ProxyMcp, Message::VaultEncrypt { domain, .. }) => domain == DOMAIN_MCP,",
         "(VaultPeer::ProxyMcp, Message::VaultMfaGetSecret { .. }) => true,",
-        "(\n            VaultPeer::ProxyMcp,\n            Message::VaultDecrypt { domain, .. },\n        ) => domain == DOMAIN_CREDENTIALS || domain == DOMAIN_SECRETS,",
-        "(VaultPeer::ProxyMcp, Message::VaultDecrypt { domain, .. }) => {\n            domain == DOMAIN_CREDENTIALS\n                || domain == \"mfa\"\n        }",
-        "(\n            VaultPeer::ProxyMcp,\n            Message::VaultDecrypt { domain, .. } | Message::VaultEncrypt { domain, .. },\n        ) => domain == DOMAIN_CREDENTIALS,",
+        "(\n            VaultPeer::ProxyMcp,\n            Message::VaultDecrypt { domain, .. },\n        ) => domain == DOMAIN_MCP || domain == DOMAIN_SECRETS,",
+        "(VaultPeer::ProxyMcp, Message::VaultDecrypt { domain, .. }) => {\n            domain == DOMAIN_MCP\n                || domain == \"mfa\"\n        }",
+        "(\n            VaultPeer::ProxyMcp,\n            Message::VaultDecrypt { domain, .. } | Message::VaultEncrypt { domain, .. },\n        ) => domain == DOMAIN_MCP,",
         // Shared with another peer's arm.
         "(\n            VaultPeer::Web | VaultPeer::ProxyMcp,\n            Message::VaultDecrypt { domain, .. },\n        ) => domain == DOMAIN_SECRETS,",
     ] {
@@ -155,7 +158,29 @@ fn check_1b_refuses_any_wider_grant_to_proxy_mcp_however_it_is_wrapped() {
     // A block-bodied arm of another peer right before is not read as part
     // of the proxy_mcp arm.
     passes(&format!(
-        "(VaultPeer::ProxyRdp, Message::VaultEncrypt {{ domain, .. }}) => {{\n            domain == DOMAIN_MFA\n        }}\n        {MCP_ARM}"
+        "(VaultPeer::Audit, Message::VaultEncrypt {{ domain, .. }}) => {{\n            domain == DOMAIN_MFA\n        }}\n        {MCP_ARM}"
+    ));
+}
+
+/// The same for every proxy: the domain of another protocol, one of its own
+/// behind another peer, or one that is not its own alone, is refused.
+#[test]
+fn attack_a_proxy_granted_the_domain_of_another_protocol_is_rejected() {
+    for (peer, other) in [
+        ("ProxySsh", "DOMAIN_GATEWAY"),
+        ("ProxySsh", "DOMAIN_SQL"),
+        ("ProxyRdp", "DOMAIN_SSH"),
+        ("ProxyDb", "DOMAIN_SSH"),
+        ("ProxyDb", "DOMAIN_SQL"),
+        ("ProxyDb", "DOMAIN_SQL || domain == DOMAIN_SSH"),
+        ("ProxyIacs", "DOMAIN_SSH"),
+    ] {
+        refused(&format!(
+            "(VaultPeer::{peer}, Message::VaultDecrypt {{ domain, .. }}) => domain == {other},\n        {MCP_ARM}"
+        ));
+    }
+    refused(&format!(
+        "(VaultPeer::ProxySsh | VaultPeer::ProxyRdp, Message::VaultDecrypt {{ domain, .. }}) => domain == DOMAIN_SSH,\n        {MCP_ARM}"
     ));
 }
 
@@ -164,7 +189,7 @@ fn check_1b_refuses_any_wider_grant_to_proxy_mcp_however_it_is_wrapped() {
 #[test]
 fn check_1b_reads_a_string_literal_holding_a_double_slash_as_code() {
     refused(
-        "(VaultPeer::ProxyMcp, Message::VaultDecrypt { domain, .. }) => {\n            domain == \"https://\" || domain == DOMAIN_CREDENTIALS\n        }",
+        "(VaultPeer::ProxyMcp, Message::VaultDecrypt { domain, .. }) => {\n            domain == \"https://\" || domain == DOMAIN_MCP\n        }",
     );
     refused(&format!(
         "(VaultPeer::Web, Message::VaultMfaGetSecret {{ .. }}) => \"a//b\".is_empty(),\n        (VaultPeer::ProxyMcp, Message::VaultMfaVerify {{ .. }}) => true,\n        {MCP_ARM}"
@@ -182,7 +207,7 @@ fn check_1b_reads_a_string_literal_holding_a_double_slash_as_code() {
 fn check_1b_refuses_a_wildcard_peer_grant() {
     for grant in [
         "(_, Message::VaultDecrypt { .. }) => true,",
-        "(_, Message::VaultDecrypt { domain, .. }) => domain == DOMAIN_CREDENTIALS,",
+        "(_, Message::VaultDecrypt { domain, .. }) => domain == DOMAIN_MCP,",
         "(\n            _,\n            Message::VaultDecrypt { domain, .. },\n        ) => {\n            domain == DOMAIN_AUDIT\n        }",
         "(peer, Message::VaultMfaVerify { .. }) if peer != VaultPeer::Web => true,",
         "(_, Message::VaultEncrypt { domain, .. }) => domain == \"credentials\",",
@@ -206,12 +231,14 @@ fn check_2b_refuses_a_service_that_reads_the_former_mcp_format() {
         "use vauban_vault::legacy_mcp_seal;",
         "const OLD: &str = \"mcp_credentials\";",
         "const OLD: &str = \"mcp_identity\";",
+        "const OLD: &str = \"credentials\";",
+        "use shared::asset_secret::FORMER_DOMAIN;",
     ] {
         let out = lint_with("VAULT_MAIN_FILE", &format!("{line}\n{real}"));
         let stdout = String::from_utf8_lossy(&out.stdout);
         assert!(!out.status.success(), "passed with {line}");
         assert!(
-            stdout.contains("uses the former format of MCP secrets"),
+            stdout.contains("uses a former domain of asset secrets"),
             "{stdout}"
         );
         assert!(

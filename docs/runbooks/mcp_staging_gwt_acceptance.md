@@ -325,7 +325,7 @@ do step 1 first. Steps 1 and 4 to 8 stay manual.
    saved before signing keys existed, then open a visit. Pass: the
    visit opens; the row now holds a `v1:`
    ciphertext labelled for this asset (`vauban-supervisor
-   migrate-mcp-secrets --dry-run` counts it under "Secrets already
+   migrate-asset-secrets --dry-run` counts it under "Secrets already
    sealed") and the edit page shows the new public key (give it to the
    server). The key is audited first, then written: the audit log has
    an `AssetUpdated` line with `"action":"mcp_identity_key_sealed"`, the
@@ -334,7 +334,7 @@ do step 1 first. Steps 1 and 4 to 8 stay manual.
    refuses the visit and nothing is stored. A key saved by the previous version is
    not missing: it has no label or is sealed in the former domains, and
    the open is refused (`mcp_secret_refused`, section X) until
-   `migrate-mcp-secrets` labels it.
+   `migrate-asset-secrets` labels it.
 5. Repeat step 4 with vauban-vault stopped. Pass: the open is refused
    (no key can be sealed); nothing reaches the server and the row is
    unchanged. Restart vauban-vault.
@@ -614,7 +614,7 @@ as the operator, never from web.
    asset's `password`, then open a visit. Pass: the open is refused
    with "Credential refused: the secret is not sealed for this MCP asset
    (saved before the upgrade, or taken from another asset): run
-   `vauban-supervisor migrate-mcp-secrets`, or enter the secret again";
+   `vauban-supervisor migrate-asset-secrets`, or enter the secret again";
    the WORM log has one critical `McpPrivilegeEscalationAttempt` with
    `event` `mcp_secret_refused`, `reason_code`
    `mcp_secret_not_sealed_for_asset`, `secret_kind` `bearer`, `reason`
@@ -625,7 +625,7 @@ as the operator, never from web.
    web log.) **Discover tools** on the asset is refused the same way: the
    page says "Tool discovery failed. The cause is in the vauban-web log.",
    that log has the sentence, and the WORM line has `"discovery": true`.
-2. Run `vauban-supervisor migrate-mcp-secrets --dry-run`, then without
+2. Run `vauban-supervisor migrate-asset-secrets --dry-run`, then without
    the flag. Pass: both print a line "WARNING: '<asset>' (<uuid>,
    upstream https://<host>:<port>/mcp): password not re-sealed: the
    same ciphertext is stored for another secret or asset: enter this
@@ -636,8 +636,8 @@ as the operator, never from web.
    commands also exit non-zero when an asset changed while they ran
    (`"assets_changed_meanwhile"` above 0: run them again), and when an
    `--accept-shared` UUID names no MCP asset (`  ERROR: --accept-shared
-   <uuid>: no MCP asset has this UUID: nothing is accepted for it`, then
-   "--accept-shared names an asset that is not an MCP asset: check the
+   <uuid>: no asset has this UUID: nothing is accepted for it`, then
+   "--accept-shared names an asset that does not exist: check the
    UUIDs and run again"; the UUID is listed under
    `accept_shared_unknown`).
    `vauban-supervisor migrate-secrets` exits non-zero too while that
@@ -649,13 +649,13 @@ as the operator, never from web.
    the MCP asset's `password` again, then change the SSH asset's
    password from its edit page, so the old ciphertext is left only in
    the MCP row (as on an asset saved before the upgrade). Run
-   `vauban-supervisor migrate-mcp-secrets --dry-run`. Pass: "WARNING:
+   `vauban-supervisor migrate-asset-secrets --dry-run`. Pass: "WARNING:
    '<asset>' (<uuid>, upstream https://<host>:<port>/mcp): password not
    re-sealed: a ciphertext without a label, maybe another asset's
    secret: check the upstream, then run again with --accept-shared
    <asset uuid>, or enter this secret again", exit non-zero. Check that
    the upstream shown is the MCP server, then run `vauban-supervisor
-   migrate-mcp-secrets --accept-shared <uuid>`. Pass: "'<asset>'
+   migrate-asset-secrets --accept-shared <uuid>`. Pass: "'<asset>'
    (<uuid>): password sealed for the asset", exit zero, the JSON summary
    lists the UUID under `accepted_shared`. (The old SSH password is now
    the MCP bearer: in a real upgrade only accept an asset whose secret
@@ -666,7 +666,7 @@ as the operator, never from web.
    web refuses it before the proxy ("MCP upstream bearer must be
    vault-encrypted (re-save the asset under supervisor)"); the server
    receives nothing. Run
-   `vauban-supervisor migrate-mcp-secrets`. Pass: "'<asset>' (<uuid>):
+   `vauban-supervisor migrate-asset-secrets`. Pass: "'<asset>' (<uuid>):
    password sealed for the asset", exit zero; the row holds a `v1:`
    ciphertext; the next visit opens and the server gets the bearer. Run
    it again. Pass: "Secrets sealed:            0", nothing written
@@ -676,9 +676,9 @@ as the operator, never from web.
    `mcp_identity`; restore such a backup), open a visit before the
    migration. Pass: refused with "Credential refused: the vault cannot
    open the secret (forged, damaged, or saved before the upgrade;
-   refused): run `vauban-supervisor migrate-mcp-secrets`, or enter the
+   refused): run `vauban-supervisor migrate-asset-secrets`, or enter the
    secret again", `reason` `vault_refused_seal`. Run
-   `vauban-supervisor migrate-mcp-secrets` without `--accept-shared`.
+   `vauban-supervisor migrate-asset-secrets` without `--accept-shared`.
    Pass: "'<asset>' (<uuid>): password sealed for the asset", exit zero;
    the next visit opens and the server gets the same bearer as before; a
    signed identity still verifies with the same public key.
@@ -699,7 +699,7 @@ as the operator, never from web.
    asset's `password` ciphertext, store it and open a visit. Pass: refused
    with "Credential refused: the vault cannot open the secret (forged,
    damaged, or saved before the upgrade; refused): run `vauban-supervisor
-   migrate-mcp-secrets`, or enter the secret again"; the WORM log has
+   migrate-asset-secrets`, or enter the secret again"; the WORM log has
    one critical `McpPrivilegeEscalationAttempt`, `event`
    `mcp_secret_refused`, `secret_kind` `bearer`, `reason`
    `vault_refused_seal`, no ciphertext and no vault sentence; the lab's

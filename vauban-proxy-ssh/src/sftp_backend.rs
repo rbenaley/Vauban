@@ -19,6 +19,7 @@ use std::os::fd::OwnedFd;
 use std::sync::Arc;
 
 use shared::access_guard::{AccessGuard, PROTOCOL_SFTP};
+use shared::asset_secret::SecretUse;
 use shared::messages::{Message, SftpMandateResolution};
 use tokio::sync::{mpsc, oneshot};
 use tracing::warn;
@@ -30,7 +31,7 @@ use vauban_proxy_ssh::sftp::journal::Sink;
 use vauban_proxy_ssh::sftp::server::{Backend, NotAuthenticated, TargetHandle};
 
 use crate::session_manager::{RecordingLeaseClient, RecordingLeaseReq};
-use crate::vault::{DOMAIN_CREDENTIALS, VaultDecryptClient};
+use crate::vault::VaultDecryptClient;
 
 /// The backend of the running proxy.
 pub struct SupervisorBackend {
@@ -54,14 +55,15 @@ impl SupervisorBackend {
             .vault
             .as_ref()
             .ok_or_else(|| "vault client not available".to_string())?;
+        let asset = resolution.asset_uuid.as_str();
         if resolution.auth_type == "ssh_key" {
             let key = resolution
                 .private_key_ciphertext
                 .as_deref()
                 .ok_or_else(|| "missing private key ciphertext".to_string())?;
-            let key_pem = vault.decrypt(DOMAIN_CREDENTIALS, key).await?;
+            let key_pem = vault.open(SecretUse::SshPrivateKey, asset, key).await?;
             let passphrase = match resolution.passphrase_ciphertext.as_deref() {
-                Some(ct) => Some(vault.decrypt(DOMAIN_CREDENTIALS, ct).await?),
+                Some(ct) => Some(vault.open(SecretUse::SshPassphrase, asset, ct).await?),
                 None => None,
             };
             Ok(SshCredential::PrivateKey {
@@ -74,7 +76,7 @@ impl SupervisorBackend {
                 .as_deref()
                 .ok_or_else(|| "missing password ciphertext".to_string())?;
             Ok(SshCredential::Password(
-                vault.decrypt(DOMAIN_CREDENTIALS, password).await?,
+                vault.open(SecretUse::SshPassword, asset, password).await?,
             ))
         }
     }

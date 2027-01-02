@@ -55,6 +55,14 @@ impl Drop for VaultOutage {
     }
 }
 
+/// The secret of an asset in `envelope`, without the label that says whose it
+/// is and what it is for. `None` when it has none.
+pub fn open_secret(envelope: &str) -> Option<String> {
+    let text = open_envelope(envelope)?;
+    let labelled = text.strip_prefix(shared::asset_secret::LABEL_MAGIC)?;
+    labelled.splitn(4, ':').nth(3).map(str::to_string)
+}
+
 /// The envelope the mock vault would open, or `None` if it did not
 /// make it.
 pub fn open_envelope(envelope: &str) -> Option<String> {

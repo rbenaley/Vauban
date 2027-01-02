@@ -22,6 +22,7 @@
 
 mod acme;
 mod admin;
+mod asset_secret_migration;
 mod config;
 mod connects;
 mod file_broker;
@@ -90,15 +91,18 @@ enum AdminSubcommand {
         #[arg(long)]
         dry_run: bool,
     },
-    /// Encrypt again the secrets of MCP assets (upstream bearer, identity
-    /// signing seed) with the label of their asset. Run once after the
-    /// upgrade: until then the MCP proxy refuses those assets.
-    MigrateMcpSecrets {
-        /// Show what would be labelled without making changes.
+    /// Encrypt again the secrets of every asset, each for its protocol and
+    /// with the name of its asset. Run once after the upgrade, the service
+    /// stopped: it does not start before. `migrate-mcp-secrets` is the
+    /// former name.
+    #[command(alias = "migrate-mcp-secrets")]
+    MigrateAssetSecrets {
+        /// Show what would be sealed without making changes.
         #[arg(long)]
         dry_run: bool,
-        /// An MCP asset (UUID) whose unlabelled ciphertext is its own
-        /// secret, checked by the operator: labelled for it. Without it
+        /// An asset (UUID) whose ciphertext the step cannot tell is its own
+        /// (found on two assets, or an old one of an MCP asset), checked by
+        /// the operator: sealed for it. Without it
         /// such a secret is left and the step fails. Repeatable.
         #[arg(long = "accept-shared", value_name = "ASSET_UUID")]
         accept_shared: Vec<uuid::Uuid>,
@@ -1069,7 +1073,7 @@ fn check_schema_up_to_date(config: &SupervisorConfig) -> Result<()> {
 
     if pending.is_empty() {
         info!("Database schema is up to date");
-        return Ok(());
+        return check_asset_secrets_sealed(&mut conn);
     }
 
     error!(
@@ -1082,6 +1086,21 @@ fn check_schema_up_to_date(config: &SupervisorConfig) -> Result<()> {
         "refusing to start: {} pending database migration(s); \
          run `vauban-supervisor migrate`",
         pending.len()
+    )
+}
+
+/// Refuse to start while an asset holds secrets sealed the former way: no
+/// proxy can open them, and every session would fail with an obscure error.
+fn check_asset_secrets_sealed(conn: &mut diesel::pg::PgConnection) -> Result<()> {
+    let left =
+        asset_secret_migration::count_not_migrated(conn).context("asset secret check failed")?;
+    if left == 0 {
+        return Ok(());
+    }
+    error!("{left} asset(s): {}", asset_secret_migration::NOT_MIGRATED);
+    anyhow::bail!(
+        "refusing to start: {left} asset(s): {}",
+        asset_secret_migration::NOT_MIGRATED
     )
 }
 
