@@ -208,6 +208,14 @@ async fn seal_key(
         asset_uuid,
     )
     .await?;
+    // A seed made now is in the domain of today. Another secret of the asset
+    // that is not keeps the document unmarked.
+    if config
+        .get("password")
+        .is_none_or(|p| p.as_str().is_none_or(str::is_empty))
+    {
+        shared::asset_secret::mark(&mut sealed);
+    }
     let details = seal_audit_details(asset_id, config, &sealed);
     let announced = crate::services::audit::announce(state, seal_event(&details), || {
         seal_event(&seal_not_applied_details(&details, NOT_APPLIED_AUDIT))

@@ -10,13 +10,18 @@
 //! what is stored. MCP assets are done first, by `mcp_secret_migration`, whose
 //! rules are stricter.
 //!
-//! Nothing in an old ciphertext says whose it is. One that is stored once is
-//! taken for the secret of the asset that holds it. One that is found on two
-//! assets was copied, by an administrator or by someone who wants the secret
-//! of one sent to the other: it is refused on both until the operator names
-//! the asset it belongs to (`--accept-shared <asset uuid>`). Once an asset was
-//! migrated, an old ciphertext found on it came later: it is refused the same
-//! way, so that running the step again does not accept what it just refused.
+//! Nothing in an old ciphertext says whose it is. The first time, one that is
+//! stored once is taken for the secret of the asset that holds it. One that is
+//! found on two assets was copied, by someone who wants the secret of one sent
+//! to the other: it is refused on both until the operator names the asset it
+//! belongs to (`--accept-shared <asset uuid>`), and the copies are then
+//! removed, so that no later run can take them for anything.
+//!
+//! The step runs in one transaction that no other writer enters: it is done or
+//! it is not. So as soon as one secret is in its new domain, the first time is
+//! over, and an old ciphertext found anywhere came later: from a backup, or
+//! from someone who kept one. It is refused the same way, whatever its asset
+//! says of itself: the mark is in the document, which they can write.
 //!
 //! A refused secret is left as it was, its proxy keeps refusing it, and the
 //! asset counts as migrated: the bastion starts, and an administrator enters
@@ -34,8 +39,8 @@ use std::collections::HashSet;
 use diesel::pg::PgConnection;
 use diesel::prelude::*;
 use shared::asset_secret::{
-    DOMAIN_GATEWAY, DOMAIN_RDP, DOMAIN_SQL, DOMAIN_SSH, FORMAT, FORMAT_KEY, FORMER_DOMAIN,
-    SSH_FIELDS, SecretUse, label, unlabel,
+    DOMAIN_GATEWAY, DOMAIN_RDP, DOMAIN_SQL, DOMAIN_SSH, FORMER_DOMAIN, SECRET_FIELDS, SSH_FIELDS,
+    SecretUse, has_a_secret, label, mark as with_format, unlabel,
 };
 use shared::mcp_secret::LabelError;
 use shared::vault_envelope::is_vault_envelope;
@@ -48,9 +53,15 @@ use crate::mcp_secret_migration::{self as mcp, FieldOutcome, MigrationKeys, is_c
 /// Why an old ciphertext found on two assets is not sealed.
 pub const COPIED_SECRET: &str = "the same ciphertext is stored on another asset: check whose \
      secret it is, then run again with --accept-shared <asset uuid>, or enter this secret again";
-/// Why an old ciphertext found on an asset already migrated is not sealed.
-pub const CAME_LATER: &str = "an old ciphertext on an asset already migrated, maybe another \
-     asset's secret: run again with --accept-shared <asset uuid>, or enter this secret again";
+/// Why an old ciphertext found once the migration was done is not sealed.
+pub const CAME_LATER: &str = "an old ciphertext that was not there when the secrets were \
+     migrated, maybe another asset's: enter this secret again, or, when it is known to be its \
+     own, run again with --accept-shared <asset uuid>";
+/// Why `--accept-shared` is not followed for two assets.
+pub const TWO_OWNERS: &str =
+    "another asset named holds the same secret: name the one it belongs to";
+/// Why a value that is written almost like a ciphertext is not sealed.
+pub const ODD_SPELLING: &str = "it is written almost like a ciphertext: enter this secret again";
 /// Why a labelled secret of another asset or use is not touched.
 pub const NOT_OF_THIS_ASSET: &str =
     "it names another asset or another use: enter this secret again";
@@ -64,17 +75,6 @@ pub const NOT_ALL_SEALED: &str =
 /// What the supervisor says when it refuses to start.
 pub const NOT_MIGRATED: &str = "asset secrets are not sealed per protocol yet: stop the service, \
      run `vauban-supervisor migrate-asset-secrets --dry-run`, then without --dry-run";
-
-/// Every field of `connection_config` that may hold a secret of its asset.
-const SECRET_FIELDS: [&str; 7] = [
-    "password",
-    "private_key",
-    "passphrase",
-    "identity_signing_key",
-    "gateway_password",
-    "gateway_private_key",
-    "gateway_passphrase",
-];
 
 /// The keys of the migration: it reads the domain every protocol shared and
 /// writes the one of each.
@@ -116,6 +116,22 @@ impl AssetKeys {
     }
 }
 
+/// Whether a value that is no envelope is written like one all the same
+/// (`v+1:…`, a space before): some readers took it for the ciphertext it
+/// imitates, which would hide that it is on another asset too.
+fn looks_sealed(value: &str) -> bool {
+    let value = value.trim();
+    is_vault_envelope(value)
+        || value.strip_prefix(['v', 'V']).is_some_and(|rest| {
+            rest.split_once(':').is_some_and(|(version, _)| {
+                version.bytes().any(|b| b.is_ascii_digit())
+                    && version.bytes().all(|b| {
+                        b.is_ascii_digit() || b.is_ascii_whitespace() || b"+-".contains(&b)
+                    })
+            })
+        })
+}
+
 /// The secret of one field, and how it was stored. `Err`: the field stays.
 fn own_secret(
     former: &Keyring,
@@ -126,6 +142,9 @@ fn own_secret(
     refusal_of_an_old_one: Option<&'static str>,
 ) -> Result<(Zeroizing<String>, FieldOutcome), &'static str> {
     if !is_vault_envelope(value) {
+        if looks_sealed(value) {
+            return Err(ODD_SPELLING);
+        }
         // Typed for this asset, before secrets were encrypted.
         return Ok((
             Zeroizing::new(value.to_string()),
@@ -183,20 +202,20 @@ fn is_its_copy(
 }
 
 /// The new document of one asset and what happened to each of its secrets.
-/// `elsewhere` are the secret strings of the other assets.
+/// `elsewhere` are the secret strings of the other assets; `done`, the
+/// migration was already run.
 pub fn seal_config(
     keys: &AssetKeys,
     (asset_type, asset_uuid): (&str, &str),
     config: &serde_json::Value,
     elsewhere: &HashSet<String>,
-    accept_shared: bool,
+    (accept_shared, done): (bool, bool),
 ) -> (serde_json::Value, Vec<(&'static str, FieldOutcome)>) {
     let mut next = config.clone();
     let mut outcomes = Vec::new();
     let Some(obj) = next.as_object_mut() else {
         return (next, outcomes);
     };
-    let migrated = is_migrated(config);
     for (field, used_for, ring, copy) in keys.fields(asset_type) {
         let value = match config.get(field) {
             None | Some(serde_json::Value::Null) => continue,
@@ -218,7 +237,7 @@ pub fn seal_config(
             None
         } else if is_copied(value, elsewhere) || is_copied(value, &twice) {
             Some(COPIED_SECRET)
-        } else if migrated {
+        } else if done {
             Some(CAME_LATER)
         } else {
             None
@@ -254,28 +273,25 @@ pub fn seal_config(
     (next, outcomes)
 }
 
-/// Whether the secrets of this document follow ADR 016, or were refused by
-/// this step.
-pub fn is_migrated(config: &serde_json::Value) -> bool {
-    config.get(FORMAT_KEY).and_then(|v| v.as_i64()) == Some(FORMAT)
-}
-
-/// Whether the document holds a secret, readable or not.
-fn has_a_secret(config: &serde_json::Value) -> bool {
-    SECRET_FIELDS.iter().any(|field| {
-        config
-            .get(*field)
-            .is_some_and(|v| !v.is_null() && v.as_str() != Some(""))
-    })
-}
-
-/// Mark a document that holds secrets as migrated.
-pub fn with_format(config: &mut serde_json::Value) {
-    if has_a_secret(config)
-        && let Some(obj) = config.as_object_mut()
-    {
-        obj.insert(FORMAT_KEY.to_string(), serde_json::json!(FORMAT));
-    }
+/// Whether a secret of this asset already is in its new domain.
+fn holds_a_new_one(
+    keys: &AssetKeys,
+    asset_type: &str,
+    uuid: &str,
+    config: &serde_json::Value,
+) -> bool {
+    keys.fields(asset_type)
+        .iter()
+        .any(|(field, used_for, ring, _)| {
+            let stored = config.get(*field).and_then(|v| v.as_str());
+            stored
+                .and_then(|ct| ring.decrypt(ct).ok())
+                .is_some_and(|opened| {
+                    let opened = Zeroizing::new(opened);
+                    std::str::from_utf8(&opened)
+                        .is_ok_and(|text| unlabel(text, *used_for, uuid).is_ok())
+                })
+        })
 }
 
 /// Counts of one run over the SSH, RDP and SQL assets.
@@ -286,9 +302,55 @@ pub struct AssetReport {
     pub already_sealed: usize,
     pub refused: usize,
     pub changed_meanwhile: usize,
+    /// Copies of a secret whose owner was named, taken away.
+    pub copies_removed: usize,
 }
 
-type Row = (i32, uuid::Uuid, String, String, serde_json::Value);
+type Row = (
+    i32,
+    uuid::Uuid,
+    String,
+    String,
+    (String, i32),
+    serde_json::Value,
+);
+
+/// The assets named by the operator, without those that hold the same old
+/// ciphertext as another one named: a secret has one owner.
+fn one_owner_each(
+    conn: &mut PgConnection,
+    accepted: &HashSet<uuid::Uuid>,
+) -> anyhow::Result<HashSet<uuid::Uuid>> {
+    let named: Vec<(uuid::Uuid, serde_json::Value)> = assets::table
+        .filter(assets::uuid.eq_any(accepted))
+        .select((assets::uuid, assets::connection_config))
+        .load(conn)?;
+    let secrets = |config: &serde_json::Value| -> HashSet<String> {
+        SECRET_FIELDS
+            .iter()
+            .filter_map(|f| config.get(*f).and_then(|v| v.as_str()))
+            .filter(|v| is_vault_envelope(v))
+            .map(str::to_string)
+            .collect()
+    };
+    let mut kept = HashSet::new();
+    for (uuid, config) in &named {
+        let twice = named
+            .iter()
+            .filter(|(other, _)| other != uuid)
+            .any(|(_, other)| {
+                secrets(config)
+                    .iter()
+                    .any(|v| is_copied(v, &secrets(other)))
+            });
+        if twice {
+            eprintln!("  ERROR: --accept-shared {uuid}: {TWO_OWNERS}");
+        } else {
+            kept.insert(*uuid);
+        }
+    }
+    Ok(kept)
+}
 
 /// Seal the secrets of every asset that is not an MCP one. `accepted` are the
 /// assets the operator vouched for.
@@ -299,6 +361,7 @@ pub fn migrate_assets(
     name_prefix: &str,
     accepted: &HashSet<uuid::Uuid>,
 ) -> anyhow::Result<AssetReport> {
+    let accepted = &one_owner_each(conn, accepted)?;
     let rows: Vec<Row> = assets::table
         .filter(assets::is_deleted.eq(false))
         .select((
@@ -306,14 +369,20 @@ pub fn migrate_assets(
             assets::uuid,
             assets::name,
             assets::asset_type,
+            (assets::hostname, assets::port),
             assets::connection_config,
         ))
         .order(assets::id)
         .load(conn)?;
-    let mut report = AssetReport::default();
-    for (id, uuid, name, asset_type, config) in rows
+    let done = rows
         .iter()
-        .filter(|r| r.3 != "mcp" && r.2.starts_with(name_prefix) && has_a_secret(&r.4))
+        .filter(|r| r.2.starts_with(name_prefix))
+        .any(|r| holds_a_new_one(keys, &r.3, &r.1.to_string(), &r.5));
+    let mut report = AssetReport::default();
+    let mut taken: Vec<(i32, String)> = Vec::new();
+    for (id, uuid, name, asset_type, (host, port), config) in rows
+        .iter()
+        .filter(|r| r.3 != "mcp" && r.2.starts_with(name_prefix) && has_a_secret(&r.5))
     {
         let elsewhere: HashSet<String> = rows
             .iter()
@@ -321,7 +390,7 @@ pub fn migrate_assets(
             .flat_map(|other| {
                 SECRET_FIELDS
                     .iter()
-                    .filter_map(|f| other.4.get(*f).and_then(|v| v.as_str()))
+                    .filter_map(|f| other.5.get(*f).and_then(|v| v.as_str()))
             })
             .map(str::to_string)
             .collect();
@@ -330,21 +399,30 @@ pub fn migrate_assets(
             (asset_type, &uuid.to_string()),
             config,
             &elsewhere,
-            accepted.contains(uuid),
+            (accepted.contains(uuid), done),
         );
+        // Where the secret will go, and what it was: the operator reads this
+        // list to find one that is not where it belongs.
+        let who = format!("'{name}' ({uuid}, {asset_type}, {host}:{port})");
         for (field, outcome) in &outcomes {
-            match outcome {
-                FieldOutcome::AlreadySealed => report.already_sealed += 1,
-                FieldOutcome::SealedPlaintext | FieldOutcome::Resealed => {
-                    report.sealed += 1;
-                    let dry = if dry_run { " [DRY RUN]" } else { "" };
-                    println!("  '{name}' ({uuid}, {asset_type}): {field} sealed{dry}");
+            let sealed = match outcome {
+                FieldOutcome::AlreadySealed => {
+                    report.already_sealed += 1;
+                    continue;
                 }
                 FieldOutcome::Refused(why) => {
                     report.refused += 1;
-                    eprintln!("  WARNING: '{name}' ({uuid}, {asset_type}): {field} left: {why}");
+                    eprintln!("  WARNING: {who}: {field} left: {why}");
+                    continue;
                 }
-            }
+                FieldOutcome::SealedPlaintext => "was in clear",
+                FieldOutcome::Resealed => "was a ciphertext of before",
+            };
+            report.sealed += 1;
+            let dry = if dry_run { " [DRY RUN]" } else { "" };
+            println!("  {who}: {field} sealed, {sealed}{dry}");
+            let value = config.get(*field).and_then(|v| v.as_str());
+            taken.extend(value.map(|v| (*id, v.to_string())));
         }
         if dry_run || next == *config {
             continue;
@@ -359,7 +437,45 @@ pub fn migrate_assets(
             );
         }
     }
+    if !dry_run {
+        report.copies_removed = remove_copies(conn, &taken)?;
+    }
     Ok(report)
+}
+
+/// Take away the other copies of ciphertexts that have found their owner. The
+/// owner was named for them, so they are somebody else's secret wherever they
+/// are. Left there, they would be alone at the next run.
+fn remove_copies(conn: &mut PgConnection, taken: &[(i32, String)]) -> anyhow::Result<usize> {
+    let rows: Vec<(i32, String, serde_json::Value)> = assets::table
+        .filter(assets::is_deleted.eq(false))
+        .select((assets::id, assets::name, assets::connection_config))
+        .load(conn)?;
+    let mut removed = 0;
+    for (id, name, config) in &rows {
+        let of_others: HashSet<String> = taken
+            .iter()
+            .filter(|(owner, _)| owner != id)
+            .map(|(_, ciphertext)| ciphertext.clone())
+            .collect();
+        let mut next = config.clone();
+        let Some(obj) = next.as_object_mut() else {
+            continue;
+        };
+        for field in SECRET_FIELDS {
+            let value = obj.get(field).and_then(|v| v.as_str());
+            if value.is_some_and(|v| is_vault_envelope(v) && is_copied(v, &of_others)) {
+                obj.remove(field);
+                removed += 1;
+                println!("  '{name}': {field} removed, it was the secret of another asset");
+            }
+        }
+        if next != *config {
+            with_format(&mut next);
+            write_if_unchanged(conn, *id, config, &next)?;
+        }
+    }
+    Ok(removed)
 }
 
 /// Replace the document of an asset, only if it is still `read`.
@@ -398,10 +514,15 @@ pub fn run(
 ) -> anyhow::Result<(mcp::MigrationReport, AssetReport)> {
     let keys = AssetKeys::new(master, key_version);
     let mcp_keys = MigrationKeys::new(master, key_version);
-    println!("MCP assets:");
-    let of_mcp = mcp::migrate_named(conn, &mcp_keys, dry_run, name_prefix, accepted)?;
-    println!("SSH, RDP and SQL assets:");
-    let others = migrate_assets(conn, &keys, dry_run, name_prefix, accepted)?;
+    // Done or not done, and nobody writes an asset meanwhile.
+    let (of_mcp, others) = conn.transaction(|conn| {
+        diesel::sql_query("LOCK TABLE assets IN SHARE ROW EXCLUSIVE MODE").execute(conn)?;
+        println!("MCP assets:");
+        let of_mcp = mcp::migrate_named(conn, &mcp_keys, dry_run, name_prefix, accepted)?;
+        println!("SSH, RDP and SQL assets:");
+        let others = migrate_assets(conn, &keys, dry_run, name_prefix, accepted)?;
+        anyhow::Ok((of_mcp, others))
+    })?;
     println!("\n--- Summary ---");
     let total = |mcp: usize, others: usize| mcp + others;
     println!(
@@ -444,23 +565,48 @@ pub fn summary_line(report: &AssetReport, dry_run: bool) -> String {
         "fields_already_sealed": report.already_sealed,
         "fields_refused": report.refused,
         "assets_changed_meanwhile": report.changed_meanwhile,
+        "copies_removed": report.copies_removed,
     })
     .to_string()
 }
 
-/// How many assets still hold secrets of before ADR 016. The supervisor does
-/// not start while there is one: no proxy could open them.
-pub fn count_not_migrated(conn: &mut PgConnection) -> QueryResult<usize> {
+/// What the start of the supervisor finds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Migrated {
+    /// Every secret follows ADR 016, or there is none.
+    Yes,
+    /// The migration was never run on this database: no proxy could open a
+    /// secret, so nothing starts.
+    Never,
+    /// It was, and some assets hold an unmarked secret since. Their proxy
+    /// refuses it: one row nobody migrated does not keep a bastion down.
+    Except(usize),
+}
+
+pub fn state_of(conn: &mut PgConnection) -> QueryResult<Migrated> {
     use diesel::dsl::sql;
     use diesel::sql_types::Bool;
+    let marked = sql::<Bool>("jsonb_exists(connection_config, 'credential_format')");
     let configs: Vec<serde_json::Value> = assets::table
         .filter(assets::is_deleted.eq(false))
-        .filter(sql::<Bool>(
-            "NOT jsonb_exists(connection_config, 'credential_format')",
-        ))
+        .filter(diesel::dsl::not(marked.clone()))
         .select(assets::connection_config)
         .load(conn)?;
-    Ok(configs.iter().filter(|c| has_a_secret(c)).count())
+    let left = configs.iter().filter(|c| has_a_secret(c)).count();
+    if left == 0 {
+        return Ok(Migrated::Yes);
+    }
+    let some: bool = diesel::select(diesel::dsl::exists(
+        assets::table
+            .filter(assets::is_deleted.eq(false))
+            .filter(marked),
+    ))
+    .get_result(conn)?;
+    Ok(if some {
+        Migrated::Except(left)
+    } else {
+        Migrated::Never
+    })
 }
 
 #[cfg(test)]

@@ -355,9 +355,13 @@ On the copy of the database, before the migration.
 
 1. Copy the password of an SSH asset onto an RDP one. Run the command.
 2. Run it again, then with `--accept-shared` and the UUID of the SSH asset.
+3. Take the password of the SSH asset from the database of before, write it in
+   the RDP asset, remove `credential_format` there, and start Vauban. Run the
+   command.
 
-**Pass:** 1 and 2 name both assets. After the last run the SSH asset opens and
-the RDP one is still refused, whatever the number of runs.
+**Pass:** 1 and 2 name both assets. After the last run of 2 the SSH asset opens,
+and the RDP one has no secret any more. In 3 Vauban starts with a warning, and
+the command refuses the secret.
 
 ## Related
 

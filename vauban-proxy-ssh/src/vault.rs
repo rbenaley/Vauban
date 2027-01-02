@@ -77,6 +77,10 @@ impl VaultDecryptClient {
         asset_uuid: &str,
         ciphertext: &str,
     ) -> Result<SecretString, String> {
+        // A value in clear is no secret of ours, and is not sent further.
+        if !shared::vault_envelope::is_vault_envelope(ciphertext) {
+            return Err("the stored secret is not a vault envelope: enter it again".to_string());
+        }
         let opened = self.decrypt(ciphertext).await?;
         match unlabel(opened.expose_secret(), used_for, asset_uuid) {
             Ok(secret) => Ok(SecretString::from(secret.to_string())),
@@ -176,6 +180,22 @@ mod tests {
             .to_string()
     }
 
+    /// SECURITY: a secret stored in clear is refused before the vault hears of
+    /// it, and the refusal does not repeat it.
+    #[tokio::test]
+    async fn attack_a_clear_ssh_secret_is_rejected_before_the_vault() {
+        let (client_ch, vault_ch) = IpcChannel::pair().unwrap();
+        let client = VaultDecryptClient::new(client_ch).unwrap();
+        for clear in ["hunter2", "", "vacances:2026", "v+1:QUJD", " v1:QUJD"] {
+            let said = client
+                .open(SecretUse::SshPassword, ASSET, clear)
+                .await
+                .expect_err("refused");
+            assert!(said.contains("not a vault envelope"), "{said}");
+        }
+        assert!(vault_ch.try_recv().is_err(), "nothing was asked");
+    }
+
     /// What the vault opens is used for its asset and its use only: the
     /// secret of another asset, the passphrase in place of the password, a
     /// secret from before the labels.
@@ -203,7 +223,7 @@ mod tests {
                     .unwrap();
                 vault_ch
             });
-            let got = client.open(SecretUse::SshPassword, ASSET, "v1:C").await;
+            let got = client.open(SecretUse::SshPassword, ASSET, "v1:CT").await;
             assert_eq!(got.is_ok(), accepted, "{opened}");
             match got {
                 Ok(secret) => assert_eq!(secret.expose_secret(), "pw"),

@@ -13,8 +13,12 @@
 //! `vauban-web`, or whoever writes in the database, can move a ciphertext from
 //! one asset to another. So the text that is encrypted names its asset and its
 //! use, and the proxy compares both with the session its token names before it
-//! uses the secret. Nobody but the vault and its proxy can read a label, and
-//! nobody can put one on a ciphertext.
+//! uses the secret.
+//!
+//! **What neither stops.** The label names the asset, not where it is. Whoever
+//! changes the address of an asset *and* the identity pinned for it has the
+//! secret sent there: the pin is what protects a secret that moves, and the pin
+//! is in the database too.
 //!
 //! Format, version 1 (frozen):
 //!
@@ -63,6 +67,43 @@ pub const LABEL_VERSION: &str = "v1";
 pub const FORMAT_KEY: &str = "credential_format";
 pub const FORMAT: i64 = 2;
 
+/// Every field of `connection_config` that may hold a secret of its asset.
+pub const SECRET_FIELDS: [&str; 7] = [
+    "password",
+    "private_key",
+    "passphrase",
+    "identity_signing_key",
+    "gateway_password",
+    "gateway_private_key",
+    "gateway_passphrase",
+];
+
+/// Whether the document holds a secret, readable or not.
+#[cfg(feature = "asset-config")]
+#[must_use]
+pub fn has_a_secret(config: &serde_json::Value) -> bool {
+    SECRET_FIELDS.iter().any(|field| {
+        config
+            .get(*field)
+            .is_some_and(|v| !v.is_null() && v.as_str() != Some(""))
+    })
+}
+
+/// Say of a document that its secrets follow ADR 016. One without a secret
+/// says nothing. One rule for the web and for the migration: an asset that one
+/// marks and the other does not would be migrated at every start.
+#[cfg(feature = "asset-config")]
+pub fn mark(config: &mut serde_json::Value) {
+    let holds = has_a_secret(config);
+    if let Some(obj) = config.as_object_mut() {
+        if holds {
+            obj.insert(FORMAT_KEY.to_string(), FORMAT.into());
+        } else {
+            obj.remove(FORMAT_KEY);
+        }
+    }
+}
+
 /// The fields of `connection_config` that hold an SSH credential, and the copy
 /// of each for the SQL proxy ([`DOMAIN_GATEWAY`]).
 pub const SSH_FIELDS: [(&str, &str, SecretUse); 3] = [
@@ -78,6 +119,10 @@ pub const SSH_FIELDS: [(&str, &str, SecretUse); 3] = [
 /// What a credential is for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SecretUse {
+    /// The password an administrator types to push a public key: used once and
+    /// never stored. A stored password is no such password, so whoever asks
+    /// the SSH proxy for a push cannot have it send a stored one.
+    SshPushPassword,
     SshPassword,
     SshPrivateKey,
     SshPassphrase,
@@ -86,7 +131,8 @@ pub enum SecretUse {
 }
 
 impl SecretUse {
-    pub const ALL: [SecretUse; 5] = [
+    pub const ALL: [SecretUse; 6] = [
+        SecretUse::SshPushPassword,
         SecretUse::SshPassword,
         SecretUse::SshPrivateKey,
         SecretUse::SshPassphrase,
@@ -97,6 +143,7 @@ impl SecretUse {
     /// The name the label gives the use.
     pub const fn as_str(self) -> &'static str {
         match self {
+            SecretUse::SshPushPassword => "ssh_push_password",
             SecretUse::SshPassword => "ssh_password",
             SecretUse::SshPrivateKey => "ssh_private_key",
             SecretUse::SshPassphrase => "ssh_passphrase",
@@ -172,6 +219,7 @@ mod tests {
         assert_eq!(
             names,
             [
+                "ssh_push_password",
                 "ssh_password",
                 "ssh_private_key",
                 "ssh_passphrase",
@@ -199,7 +247,10 @@ mod tests {
             unlabel(&text, SecretUse::SshPassword, B),
             Err(LabelError::OtherAsset)
         );
-        for other in SecretUse::ALL.into_iter().skip(1) {
+        for other in SecretUse::ALL {
+            if other == SecretUse::SshPassword {
+                continue;
+            }
             assert_eq!(unlabel(&text, other, A), Err(LabelError::WrongKind));
         }
         assert_eq!(
@@ -250,8 +301,8 @@ mod tests {
         #[test]
         fn prop_a_secret_is_read_for_its_asset_and_use_only(
             secret in "\\PC{1,80}",
-            used in 0usize..5,
-            read_as in 0usize..5,
+            used in 0usize..6,
+            read_as in 0usize..6,
             same_asset in any::<bool>(),
         ) {
             let text = label(SecretUse::ALL[used], A, &secret).unwrap();

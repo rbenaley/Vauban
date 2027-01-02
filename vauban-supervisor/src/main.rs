@@ -1092,16 +1092,21 @@ fn check_schema_up_to_date(config: &SupervisorConfig) -> Result<()> {
 /// Refuse to start while an asset holds secrets sealed the former way: no
 /// proxy can open them, and every session would fail with an obscure error.
 fn check_asset_secrets_sealed(conn: &mut diesel::pg::PgConnection) -> Result<()> {
-    let left =
-        asset_secret_migration::count_not_migrated(conn).context("asset secret check failed")?;
-    if left == 0 {
-        return Ok(());
+    use asset_secret_migration::{Migrated, NOT_MIGRATED, state_of};
+    match state_of(conn).context("asset secret check failed")? {
+        Migrated::Yes => Ok(()),
+        Migrated::Except(left) => {
+            warn!(
+                "{left} asset(s) hold a secret that is not sealed for its protocol: they open \
+                 no session until it is entered again"
+            );
+            Ok(())
+        }
+        Migrated::Never => {
+            error!("{NOT_MIGRATED}");
+            anyhow::bail!("refusing to start: {NOT_MIGRATED}")
+        }
     }
-    error!("{left} asset(s): {}", asset_secret_migration::NOT_MIGRATED);
-    anyhow::bail!(
-        "refusing to start: {left} asset(s): {}",
-        asset_secret_migration::NOT_MIGRATED
-    )
 }
 
 fn run_supervisor() -> Result<()> {

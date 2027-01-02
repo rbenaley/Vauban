@@ -181,14 +181,18 @@ impl Keyring {
 
         // Parse the version number between 'v' and ':'
         let version_str = &ciphertext[1..colon_pos];
-        let version: u32 = version_str.parse().map_err(|_| {
-            KeyError::InvalidFormat(format!("invalid version number: '{}'", version_str))
-        })?;
+        // Digits alone: `+1` would be another spelling of the same key, which
+        // nobody who compares two ciphertexts would expect. Nothing of the
+        // value is said: it may be a secret in clear.
+        let version: u32 = Some(version_str)
+            .filter(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()))
+            .and_then(|v| v.parse().ok())
+            .ok_or_else(|| KeyError::InvalidFormat("invalid key version".to_string()))?;
 
         // Decode the base64 payload after ':'
         let b64_payload = &ciphertext[colon_pos + 1..];
         let data = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, b64_payload)
-            .map_err(|e| KeyError::InvalidFormat(format!("invalid base64: {}", e)))?;
+            .map_err(|_| KeyError::InvalidFormat("invalid base64".to_string()))?;
 
         Ok((version, data))
     }
@@ -250,6 +254,22 @@ mod tests {
             0x0f, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1a, 0x1b, 0x1c,
             0x1d, 0x1e, 0x1f, 0x20,
         ])
+    }
+
+    /// SECURITY: one ciphertext has one spelling, zeros aside, and a refusal
+    /// does not quote what it was given.
+    #[test]
+    fn attack_a_version_that_is_not_digits_is_rejected_without_its_text() {
+        let kr = Keyring::new(test_master_key().as_bytes(), "mfa", 1);
+        let good = kr.encrypt(b"x").unwrap();
+        let payload = good.strip_prefix("v1:").unwrap();
+        assert!(kr.decrypt(&format!("v01:{payload}")).is_ok());
+        for version in ["+1", " 1", "1 ", "", "-1", "acances", "99999999999"] {
+            let said = kr.decrypt(&format!("v{version}:{payload}")).unwrap_err();
+            assert!(!said.to_string().contains("acances"), "{said}");
+        }
+        let said = kr.decrypt("v1:hunter2!").unwrap_err().to_string();
+        assert!(!said.contains('!') && !said.contains("33"), "{said}");
     }
 
     #[test]

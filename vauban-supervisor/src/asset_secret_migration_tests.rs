@@ -10,6 +10,10 @@ fn keys() -> AssetKeys {
     AssetKeys::new(&MASTER, 1)
 }
 
+fn is_migrated(config: &Value) -> bool {
+    config["credential_format"] == json!(2)
+}
+
 fn none() -> HashSet<String> {
     HashSet::new()
 }
@@ -30,7 +34,7 @@ fn each_protocol_gets_its_domain_and_ssh_a_copy_for_the_gateway() {
         "auth_type": "ssh_key", "private_key": old("KEY"), "passphrase": old("phrase"),
         "ssh_host_key": "pin", "username": "root",
     });
-    let (next, outcomes) = seal_config(&k, ("ssh", A), &ssh, &none(), false);
+    let (next, outcomes) = seal_config(&k, ("ssh", A), &ssh, &none(), (false, false));
     assert_eq!(
         outcomes,
         [
@@ -81,7 +85,7 @@ fn each_protocol_gets_its_domain_and_ssh_a_copy_for_the_gateway() {
                 (asset_type, A),
                 &json!({"password": stored}),
                 &none(),
-                false,
+                (false, false),
             );
             assert_eq!(
                 reads(ring, &next["password"], used_for, A).as_deref(),
@@ -89,7 +93,8 @@ fn each_protocol_gets_its_domain_and_ssh_a_copy_for_the_gateway() {
             );
             assert!(next.get("gateway_password").is_none(), "{asset_type}");
             // Again: nothing changes.
-            let (again, outcomes) = seal_config(&k, (asset_type, A), &next, &none(), false);
+            let (again, outcomes) =
+                seal_config(&k, (asset_type, A), &next, &none(), (false, false));
             assert_eq!(again, next);
             assert_eq!(outcomes, [("password", FieldOutcome::AlreadySealed)]);
         }
@@ -100,13 +105,19 @@ fn each_protocol_gets_its_domain_and_ssh_a_copy_for_the_gateway() {
 #[test]
 fn the_copy_of_the_gateway_is_repaired() {
     let k = keys();
-    let (good, _) = seal_config(&k, ("ssh", A), &json!({"password": "pw"}), &none(), false);
+    let (good, _) = seal_config(
+        &k,
+        ("ssh", A),
+        &json!({"password": "pw"}),
+        &none(),
+        (false, false),
+    );
     let (of_b, _) = seal_config(
         &k,
         ("ssh", B),
         &json!({"password": "other"}),
         &none(),
-        false,
+        (false, false),
     );
     for copy in [
         None,
@@ -118,7 +129,7 @@ fn the_copy_of_the_gateway_is_repaired() {
         if let Some(copy) = copy {
             damaged["gateway_password"] = copy;
         }
-        let (next, _) = seal_config(&k, ("ssh", A), &damaged, &none(), false);
+        let (next, _) = seal_config(&k, ("ssh", A), &damaged, &none(), (false, false));
         assert_eq!(
             next["password"], good["password"],
             "the secret itself stays"
@@ -137,39 +148,72 @@ fn the_copy_of_the_gateway_is_repaired() {
 }
 
 /// SECURITY: a ciphertext found on two assets is sealed for neither, however
-/// its key version is written, until the operator names one. On the next run
-/// the copy left on the other asset is alone: it is still refused.
+/// its key version is written, until the operator names one.
 #[test]
-fn attack_a_ciphertext_copied_to_another_asset_is_rejected_on_every_run() {
+fn attack_a_ciphertext_copied_to_another_asset_is_rejected() {
     let k = keys();
     let root = k.former.encrypt(b"root-password").unwrap();
-    let respelled = root.replacen("v1:", "v01:", 1);
-    let thief = json!({"password": respelled});
+    let payload = root.strip_prefix("v1:").unwrap();
     let elsewhere: HashSet<String> = [root.clone()].into();
-    let (left, outcomes) = seal_config(&k, ("rdp", B), &thief, &elsewhere, false);
-    assert_eq!(
-        outcomes,
-        [("password", FieldOutcome::Refused(COPIED_SECRET))]
-    );
-    assert_eq!(left["password"], thief["password"]);
-    assert!(is_migrated(&left), "the bastion can start");
-
+    for (spelling, why) in [
+        (root.clone(), COPIED_SECRET),
+        (format!("v01:{payload}"), COPIED_SECRET),
+        // Read by a vault of before as the same one.
+        (format!("v+1:{payload}"), ODD_SPELLING),
+        (format!("v+01:{payload}"), ODD_SPELLING),
+        (format!(" v1:{payload}"), ODD_SPELLING),
+        (format!("v1:{payload} "), UNREADABLE),
+        (format!("V1:{payload}"), ODD_SPELLING),
+    ] {
+        // Whichever of the two assets is written that way.
+        let thief = json!({"password": spelling});
+        let (left, outcomes) = seal_config(&k, ("rdp", B), &thief, &elsewhere, (false, false));
+        assert_eq!(
+            outcomes,
+            [("password", FieldOutcome::Refused(why))],
+            "{spelling:?}"
+        );
+        assert_eq!(left["password"], thief["password"]);
+        assert!(is_migrated(&left), "the bastion can start");
+        let there: HashSet<String> = [spelling.clone()].into();
+        let own = json!({"password": root});
+        let (_, outcomes) = seal_config(&k, ("ssh", A), &own, &there, (false, false));
+        assert_eq!(
+            outcomes,
+            [("password", FieldOutcome::Refused(COPIED_SECRET))],
+            "{spelling:?}"
+        );
+    }
     // The asset it belongs to is named, and sealed.
     let (own, outcomes) = seal_config(
         &k,
         ("ssh", A),
         &json!({"password": root}),
-        &[respelled].into(),
-        true,
+        &elsewhere,
+        (true, false),
     );
     assert_eq!(outcomes, [("password", FieldOutcome::Resealed)]);
     assert_eq!(
         reads(&k.ssh, &own["password"], SecretUse::SshPassword, A).as_deref(),
         Some("root-password")
     );
-    let (still, outcomes) = seal_config(&k, ("rdp", B), &left, &none(), false);
-    assert_eq!(outcomes, [("password", FieldOutcome::Refused(CAME_LATER))]);
-    assert_eq!(still, left);
+}
+
+/// SECURITY: somebody kept an old ciphertext, writes it on an asset of theirs
+/// once the migration was done, and takes the mark away: it is not taken for
+/// the secret of that asset.
+#[test]
+fn attack_an_old_ciphertext_with_its_mark_removed_is_rejected() {
+    let k = keys();
+    let kept = k.former.encrypt(b"root-password").unwrap();
+    for config in [
+        json!({"password": kept}),
+        json!({"password": kept, "credential_format": 2}),
+    ] {
+        let (next, outcomes) = seal_config(&k, ("rdp", B), &config, &none(), (false, true));
+        assert_eq!(outcomes, [("password", FieldOutcome::Refused(CAME_LATER))]);
+        assert_eq!(next["password"], config["password"]);
+    }
 }
 
 /// SECURITY: what names another asset, another use, or is an MCP secret is
@@ -187,7 +231,7 @@ fn attack_a_labelled_secret_of_another_asset_is_rejected() {
         k.former.encrypt(mcp.unwrap().as_bytes()),
     ] {
         let config = json!({"password": stored.unwrap()});
-        let (next, outcomes) = seal_config(&k, ("rdp", A), &config, &none(), true);
+        let (next, outcomes) = seal_config(&k, ("rdp", A), &config, &none(), (true, false));
         assert_eq!(
             outcomes,
             [("password", FieldOutcome::Refused(NOT_OF_THIS_ASSET))]
@@ -207,8 +251,13 @@ fn attack_a_labelled_secret_of_another_asset_is_rejected() {
         (json!("v1:QUJD"), UNREADABLE),
         (json!({"v1": "x"}), NOT_A_STRING),
     ] {
-        let (_, outcomes) =
-            seal_config(&k, ("rdp", A), &json!({"password": stored}), &none(), true);
+        let (_, outcomes) = seal_config(
+            &k,
+            ("rdp", A),
+            &json!({"password": stored}),
+            &none(),
+            (true, false),
+        );
         assert_eq!(outcomes, [("password", FieldOutcome::Refused(why))]);
     }
 }
@@ -243,10 +292,11 @@ fn migration_literals_are_frozen() {
         already_sealed: 3,
         refused: 4,
         changed_meanwhile: 5,
+        copies_removed: 6,
     };
     assert_eq!(
         summary_line(&report, true),
-        "{\"assets_changed_meanwhile\":5,\"assets_written\":1,\"dry_run\":true,\
+        "{\"assets_changed_meanwhile\":5,\"assets_written\":1,\"copies_removed\":6,\"dry_run\":true,\
          \"event\":\"asset_secret_migration\",\"fields_already_sealed\":3,\
          \"fields_refused\":4,\"fields_sealed\":2}"
     );
@@ -259,6 +309,10 @@ fn the_start_is_refused_while_an_asset_is_not_migrated() {
     let check = &main[main.find("fn check_schema_up_to_date").unwrap()..];
     let check = &check[..check.find("\n}\n").unwrap()];
     assert!(check.contains("return check_asset_secrets_sealed(&mut conn);"));
+    let start = &main[main.find("fn check_asset_secrets_sealed").unwrap()..];
+    let start = &start[..start.find("\n}\n").unwrap()];
+    let never = &start[start.find("Migrated::Never =>").unwrap()..];
+    assert!(never.contains("anyhow::bail!(\"refusing to start: {NOT_MIGRATED}\")"));
 }
 
 proptest! {
@@ -274,14 +328,14 @@ proptest! {
     ) {
         let k = keys();
         let asset_type = ["ssh", "rdp", "mysql", "iacs_modbus"][kind];
-        prop_assume!(!is_vault_envelope(&secret));
+        prop_assume!(!looks_sealed(&secret));
         let stored = if clear { secret.clone() } else { k.former.encrypt(secret.as_bytes()).unwrap() };
         let elsewhere = if copied { [stored.clone()].into() } else { none() };
         let config = json!({"password": stored, "username": "u"});
-        let (next, outcomes) = seal_config(&k, (asset_type, A), &config, &elsewhere, accepted);
+        let (next, outcomes) = seal_config(&k, (asset_type, A), &config, &elsewhere, (accepted, false));
         prop_assert_eq!(&next["username"], "u");
         prop_assert!(next["password"].is_string());
-        let (again, _) = seal_config(&k, (asset_type, A), &next, &elsewhere, accepted);
+        let (again, _) = seal_config(&k, (asset_type, A), &next, &elsewhere, (accepted, false));
         prop_assert_eq!(&again, &next);
         let sealed = outcomes.iter().any(|(_, o)| !matches!(o, FieldOutcome::Refused(_)));
         prop_assert_eq!(sealed, kind != 3 && (clear || !copied || accepted));
@@ -335,7 +389,6 @@ fn e2e_a_park_is_sealed_and_a_copied_secret_waits_for_its_owner() {
     let mut conn = db();
     let p = format!("park{}-", uuid::Uuid::new_v4().simple());
     let k = keys();
-    let mcp_ring = Keyring::new(&MASTER, shared::asset_secret::DOMAIN_MCP, 1);
     let old = |text: &str| k.former.encrypt(text.as_bytes()).unwrap();
     let stolen = old("root-password");
     let (ssh, ssh_uuid) = seed(
@@ -344,7 +397,7 @@ fn e2e_a_park_is_sealed_and_a_copied_secret_waits_for_its_owner() {
         "ssh",
         json!({"password": stolen}),
     );
-    let (mcp, _) = seed(
+    let (mcp, mcp_uuid) = seed(
         &mut conn,
         &format!("{p}mcp"),
         "mcp",
@@ -356,14 +409,10 @@ fn e2e_a_park_is_sealed_and_a_copied_secret_waits_for_its_owner() {
         "rdp",
         json!({"password": old("rdp")}),
     );
-    let before = count_not_migrated(&mut conn).unwrap();
-    assert!(before >= 3);
-
     let nobody = HashSet::new();
     // A dry run writes nothing, not even the mark.
-    let dry = run(&mut conn, &MASTER, 1, true, &p, &nobody);
-    assert!(dry.is_err());
-    assert_eq!(count_not_migrated(&mut conn).unwrap(), before);
+    assert!(run(&mut conn, &MASTER, 1, true, &p, &nobody).is_err());
+    assert_eq!(config_of(&mut conn, ssh), json!({"password": stolen}));
 
     let first = run(&mut conn, &MASTER, 1, false, &p, &nobody);
     assert!(first.is_err(), "a secret was left");
@@ -379,16 +428,20 @@ fn e2e_a_park_is_sealed_and_a_copied_secret_waits_for_its_owner() {
         .as_deref(),
         Some("rdp")
     );
-    assert_eq!(count_not_migrated(&mut conn).unwrap(), before - 3);
-
-    // The operator names the owner: sealed for it, and the copy stays out.
-    let owner: HashSet<_> = [ssh_uuid].into();
-    for _ in 0..2 {
-        assert!(
-            run(&mut conn, &MASTER, 1, false, &p, &owner).is_err(),
-            "the copy is left"
-        );
+    for id in [ssh, mcp, rdp] {
+        assert!(is_migrated(&config_of(&mut conn, id)));
     }
+
+    // SECURITY: both named, neither is the owner.
+    let both: HashSet<_> = [ssh_uuid, mcp_uuid].into();
+    assert!(run(&mut conn, &MASTER, 1, false, &p, &both).is_err());
+    assert_eq!(config_of(&mut conn, ssh)["password"], stolen);
+    assert_eq!(config_of(&mut conn, mcp)["password"], stolen);
+
+    // The operator names the owner: sealed for it. The copy is taken away: no
+    // later run can be talked into sealing it for the MCP server.
+    let owner: HashSet<_> = [ssh_uuid].into();
+    let _ = run(&mut conn, &MASTER, 1, false, &p, &owner);
     let own = config_of(&mut conn, ssh);
     let asset = ssh_uuid.to_string();
     for (ring, field) in [(&k.ssh, "password"), (&k.gateway, "gateway_password")] {
@@ -397,19 +450,43 @@ fn e2e_a_park_is_sealed_and_a_copied_secret_waits_for_its_owner() {
             Some("root-password")
         );
     }
-    let copy = config_of(&mut conn, mcp)["password"].clone();
-    assert_eq!(copy, stolen, "never sealed for the MCP asset");
-    assert!(mcp_ring.decrypt(copy.as_str().unwrap()).is_err());
+    assert!(config_of(&mut conn, mcp).get("password").is_none());
+    let thief: HashSet<_> = [mcp_uuid].into();
+    run(&mut conn, &MASTER, 1, false, &p, &thief).expect("nothing is left to seal");
+    assert!(config_of(&mut conn, mcp).get("password").is_none());
 
     diesel::delete(assets::table.filter(assets::name.like(format!("{p}%"))))
         .execute(&mut conn)
         .unwrap();
 }
 
-/// Battle: several runs and saves of an administrator at once. Every asset
-/// ends with one readable secret: the migrated one, or the saved one.
+/// SECURITY: the bastion does not start before the migration was run, and one
+/// row written since does not keep it down.
 #[test]
-fn battle_concurrent_runs_and_saves_leave_one_readable_secret() {
+fn attack_one_unmarked_row_does_not_keep_the_bastion_down() {
+    let mut conn = db();
+    conn.test_transaction::<_, diesel::result::Error, _>(|conn| {
+        diesel::sql_query("UPDATE assets SET connection_config = '{}'").execute(conn)?;
+        assert_eq!(state_of(conn)?, Migrated::Yes, "no secret at all");
+        let p = format!("start{}-", uuid::Uuid::new_v4().simple());
+        seed(
+            conn,
+            &format!("{p}old"),
+            "ssh",
+            json!({"password": "v1:QUJD"}),
+        );
+        assert_eq!(state_of(conn)?, Migrated::Never);
+        let new = json!({"password": "v1:QUJD", "credential_format": 2});
+        seed(conn, &format!("{p}new"), "ssh", new);
+        assert_eq!(state_of(conn)?, Migrated::Except(1));
+        Ok(())
+    });
+}
+
+/// Battle: several runs at once, and pins accepted by an administrator
+/// meanwhile. Every asset ends with its secret readable and its pin.
+#[test]
+fn battle_concurrent_runs_and_saves_lose_nothing() {
     let mut conn = db();
     let p = format!("race{}-", uuid::Uuid::new_v4().simple());
     let k = keys();
@@ -436,27 +513,21 @@ fn battle_concurrent_runs_and_saves_leave_one_readable_secret() {
         }
         scope.spawn(|| {
             let mut conn = db();
-            let k = keys();
             barrier.wait();
-            for (id, uuid) in seeded.iter().step_by(2) {
-                let new = sealed(&k.rdp, SecretUse::RdpPassword, &uuid.to_string(), "new").unwrap();
-                diesel::update(assets::table.find(id))
-                    .set(
-                        assets::connection_config
-                            .eq(json!({"password": new, "credential_format": 2})),
-                    )
-                    .execute(&mut conn)
-                    .unwrap();
+            for (id, _) in &seeded {
+                diesel::sql_query(
+                    "UPDATE assets SET connection_config = connection_config \
+                     || '{\"rdp_server_cert_spki\":\"pin\"}' WHERE id = $1",
+                )
+                .bind::<diesel::sql_types::Integer, _>(id)
+                .execute(&mut conn)
+                .unwrap();
             }
         });
     });
     for (n, (id, uuid)) in seeded.iter().enumerate() {
         let config = config_of(&mut conn, *id);
-        let want = if n % 2 == 0 {
-            "new".to_string()
-        } else {
-            format!("old-{n}")
-        };
+        let want = format!("old-{n}");
         let got = reads(
             &k.rdp,
             &config["password"],
@@ -465,6 +536,7 @@ fn battle_concurrent_runs_and_saves_leave_one_readable_secret() {
         );
         assert_eq!(got, Some(want));
         assert!(is_migrated(&config));
+        assert_eq!(config["rdp_server_cert_spki"], "pin");
     }
     diesel::delete(assets::table.filter(assets::name.like(format!("{p}%"))))
         .execute(&mut conn)

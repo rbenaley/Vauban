@@ -153,8 +153,10 @@ starts all the same, and that asset opens no session until it is fixed:
 
 - *the same ciphertext is stored on another asset*: a secret was copied. Find
   out whose it is, then run the command again with
-  `--accept-shared <asset uuid>` (repeatable), or enter the secret again on the
-  page of the asset.
+  `--accept-shared <asset uuid>` (repeatable, one owner for each secret), which
+  removes the copies; or enter the secret again on the page of the asset.
+- *an old ciphertext that was not there when the secrets were migrated*: it
+  comes from a backup, or somebody put it there. Enter the secret again.
 - *a ciphertext without a label*, on an MCP asset: check the upstream it names,
   then the same.
 - *not the 64-byte seed of an identity key*: only an appliance that ran a
@@ -163,7 +165,8 @@ starts all the same, and that asset opens no session until it is fixed:
 - *no key opens it*: the ciphertext is damaged, or the key version is not the
   one it was written with. Enter the secret again.
 
-The command can be run again at any time: what is sealed stays as it is.
+The command is done or not done: it works in one transaction. It can be run
+again at any time, and what is sealed stays as it is.
 Going back to the former release needs the backup of the database.
 
 Details: [MCP Architecture 1.1, §14](../technical/Vauban_MCP_Architecture_EN(1.1).md#14-upgrade-and-deployment).

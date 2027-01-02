@@ -1920,6 +1920,14 @@ async fn a_kept_secret_of_before_leaves_the_asset_to_migrate() {
     let (vault, _) = recording_vault();
     let asset = ::uuid::Uuid::nil();
     let old = "v1:T0xEIFNFQ1JFVA==";
+    // An MCP server with an identity key and no bearer holds a secret too:
+    // left unmarked, it would be migrated again at every upgrade.
+    let mut server = serde_json::json!({"identity_signing_key": "seed"});
+    let none = serde_json::Value::Null;
+    seal(Some(&vault), &mut server, &none, (AssetType::Mcp, &asset))
+        .await
+        .unwrap();
+    assert_eq!(server["credential_format"], 2);
     for (stored, asked, marked) in [
         (
             serde_json::json!({}),

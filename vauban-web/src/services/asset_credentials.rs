@@ -22,7 +22,7 @@ use crate::error::{AppError, AppResult};
 use crate::ipc::VaultCryptoClient;
 use crate::models::asset::{AssetType, CREDENTIAL_FIELDS, TrustAnchorFlag};
 use shared::asset_secret::{
-    DOMAIN_GATEWAY, DOMAIN_MCP, DOMAIN_RDP, DOMAIN_SQL, DOMAIN_SSH, FORMAT, FORMAT_KEY, SSH_FIELDS,
+    DOMAIN_GATEWAY, DOMAIN_MCP, DOMAIN_RDP, DOMAIN_SQL, DOMAIN_SSH, FORMAT_KEY, SSH_FIELDS,
     SecretUse,
 };
 
@@ -428,12 +428,12 @@ pub async fn seal(
         None if has_new => return Err(AppError::Ipc(VAULT_UNAVAILABLE_MESSAGE.to_string())),
         None => return Ok(()),
     }
-    if let Some(obj) = config.as_object_mut() {
-        if keeps_an_old_one || !given_fields().any(|f| obj.contains_key(f)) {
+    if keeps_an_old_one {
+        if let Some(obj) = config.as_object_mut() {
             obj.remove(FORMAT_KEY);
-        } else {
-            obj.insert(FORMAT_KEY.to_string(), FORMAT.into());
         }
+    } else {
+        shared::asset_secret::mark(config);
     }
     Ok(())
 }

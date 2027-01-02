@@ -138,6 +138,9 @@ json-schema = ["dep:serde_json", "dep:regex"]
 mcp-mandate = ["dep:blake3", "dep:serde_json"]
 # What a session notes of its opening (vauban-web and vauban-access).
 opening-notes = ["dep:serde_json"]
+# The document that holds the secrets of an asset (vauban-web and the
+# migration of the supervisor).
+asset-config = ["dep:serde_json"]
 # SPKI fingerprint and pin compare for MCP upstream and the hop-2 tunnel.
 # The presented certificate is never a trust anchor.
 tls-pin = ["dep:sha2", "dep:base64", "dep:x509-cert"]

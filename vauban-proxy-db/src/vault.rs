@@ -34,9 +34,10 @@ use tracing::{debug, warn};
 const fn domain_of(used_for: SecretUse) -> &'static str {
     match used_for {
         SecretUse::SqlPassword | SecretUse::RdpPassword => DOMAIN_SQL,
-        SecretUse::SshPassword | SecretUse::SshPrivateKey | SecretUse::SshPassphrase => {
-            DOMAIN_GATEWAY
-        }
+        SecretUse::SshPushPassword
+        | SecretUse::SshPassword
+        | SecretUse::SshPrivateKey
+        | SecretUse::SshPassphrase => DOMAIN_GATEWAY,
     }
 }
 

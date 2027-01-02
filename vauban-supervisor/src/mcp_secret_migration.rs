@@ -258,16 +258,17 @@ fn own_secret(
     }
 }
 
-/// Whether the ciphertext `value` is one of those stored elsewhere. The
-/// vault reads `v01:` as `v1:`, so the zeros in front of a key version do not
-/// count; its base64 has one spelling only.
+/// Whether the ciphertext `value` is one of those stored elsewhere, however
+/// either is written. The vault reads `v01:` as `v1:`, one of before read
+/// `v+1:` too, and some proxies dropped the spaces around; its base64 has one
+/// spelling only.
 pub(crate) fn is_copied(value: &str, elsewhere: &HashSet<String>) -> bool {
-    let plain = |v: &str| {
-        let version = v.strip_prefix('v')?;
-        Some(version.trim_start_matches('0').to_string())
-    };
+    fn plain(v: &str) -> Option<(u32, &str)> {
+        let (version, payload) = v.trim().strip_prefix(['v', 'V'])?.split_once(':')?;
+        Some((version.trim().parse().ok()?, payload.trim()))
+    }
     let wanted = plain(value);
-    elsewhere.iter().any(|other| plain(other) == wanted)
+    wanted.is_some() && elsewhere.iter().any(|other| plain(other) == wanted)
 }
 
 /// [`own_secret`] for a ciphertext neither domain opens:
@@ -468,7 +469,7 @@ pub fn migrate_named(
         }
         let sealed = new.is_some();
         let mut next = new.unwrap_or_else(|| row.connection_config.clone());
-        crate::asset_secret_migration::with_format(&mut next);
+        shared::asset_secret::mark(&mut next);
         if dry_run || next == row.connection_config {
             continue;
         }

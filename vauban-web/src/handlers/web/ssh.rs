@@ -1392,17 +1392,14 @@ pub async fn push_ssh_public_key(
         }
     };
 
-    // Sealed as the SSH password of this asset: the proxy opens it for the
-    // asset of its token only, as it does for a stored one.
-    let Some((domain, typed)) = crate::services::asset_credentials::labelled(
-        AssetType::Ssh,
-        "password",
-        &asset_uuid.to_string(),
-        &form.password,
-    ) else {
+    // Sealed as a password typed for a push to this asset: the proxy sends no
+    // other one with a push, a stored one included.
+    use shared::asset_secret::{DOMAIN_SSH, SecretUse, label};
+    let asset_id = asset_uuid.to_string();
+    let Some(typed) = label(SecretUse::SshPushPassword, &asset_id, &form.password) else {
         return htmx_error_response("Failed to secure the password");
     };
-    let password_ciphertext = match vault.encrypt(domain, &typed).await {
+    let password_ciphertext = match vault.encrypt(DOMAIN_SSH, &typed).await {
         Ok(ct) => ct,
         Err(e) => {
             tracing::error!("Failed to encrypt one-shot password: {}", e);

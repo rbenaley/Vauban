@@ -958,17 +958,20 @@ async fn build_credential_via_vault(
 }
 
 /// Whether the token of a one-shot operation (key push, key test) is for its
-/// user, its asset and this request. The protocol is one of those
-/// vauban-access signs for these operations.
+/// user, its asset and this request.
+///
+/// The one protocol taken is the one vauban-access signs for who manages
+/// assets, at the address the asset has. A probe (`ssh-probe`) is signed for
+/// any address and for anybody: with it, a stored secret could be sent to a
+/// server of somebody else's choice.
 fn may_operate(caller: &shared::messages::SshOperationCaller, session_id: &str) -> bool {
-    ["ssh", "ssh-fetch", "ssh-probe"].contains(&caller.protocol.as_str())
-        && session_token_gate::verify_proxy(
-            &caller.session_token,
-            &caller.user_uuid,
-            &caller.asset_uuid,
-            &caller.protocol,
-            session_id,
-        )
+    session_token_gate::verify_proxy(
+        &caller.session_token,
+        &caller.user_uuid,
+        &caller.asset_uuid,
+        "ssh-fetch",
+        session_id,
+    )
 }
 
 #[allow(clippy::too_many_arguments)] // dispatch handler; arguments map 1:1 onto IPC dependencies and grouping would only add indirection
@@ -1390,7 +1393,7 @@ async fn handle_web_message(
                     })?;
                     let password = vault
                         .open(
-                            SecretUse::SshPassword,
+                            SecretUse::SshPushPassword,
                             &caller.asset_uuid,
                             &password_ciphertext,
                         )
@@ -1605,15 +1608,12 @@ mod tests {
             SshOperationCaller {
                 user_uuid: user.to_string(),
                 asset_uuid: asset.to_string(),
-                protocol: protocol.to_string(),
                 session_token: token.to_bytes().unwrap(),
             }
         };
-        for protocol in ["ssh", "ssh-fetch", "ssh-probe"] {
-            let good = caller(protocol, "push-pubkey-7");
-            assert!(may_operate(&good, "push-pubkey-7"), "{protocol}");
-            assert!(!may_operate(&good, "push-pubkey-7"), "used twice");
-        }
+        let good = caller("ssh-fetch", "push-pubkey-7");
+        assert!(may_operate(&good, "push-pubkey-7"));
+        assert!(!may_operate(&good, "push-pubkey-7"), "used twice");
         let fresh = || caller("ssh-fetch", "push-pubkey-7");
         for (forged, session_id) in [
             // The secret of another asset.
@@ -1640,6 +1640,10 @@ mod tests {
                 },
                 "push-pubkey-7",
             ),
+            // SECURITY: a probe is signed for any address, an opening for who
+            // has a rule: neither operates on the asset.
+            (caller("ssh-probe", "push-pubkey-7"), "push-pubkey-7"),
+            (caller("ssh", "push-pubkey-7"), "push-pubkey-7"),
             // Another protocol, even signed.
             (caller("sftp", "push-pubkey-7"), "push-pubkey-7"),
             (caller("rdp", "push-pubkey-7"), "push-pubkey-7"),

@@ -5577,17 +5577,19 @@ fn test_migrate_handles_mfa_secrets() {
 fn test_migrate_handles_credential_secrets() {
     let admin = include_str!("../../../vauban-supervisor/src/admin.rs");
     let step = include_str!("../../../vauban-supervisor/src/asset_secret_migration.rs");
+    let fields = include_str!("../../../shared/src/asset_secret.rs");
+    assert!(step.contains("SECRET_FIELDS") && step.contains("SSH_FIELDS"));
     assert!(
         admin.matches("asset_secret_migration::run").count() >= 2,
         "migrate-secrets and migrate-asset-secrets must run the same step"
     );
     for field in ["password", "private_key", "passphrase"] {
         assert!(
-            step.contains(&format!("\"{field}\"")),
+            fields.contains(&format!("\"{field}\"")),
             "{field} must be sealed"
         );
         assert!(
-            step.contains(&format!("\"gateway_{field}\"")),
+            fields.contains(&format!("\"gateway_{field}\"")),
             "the copy of {field} for the SQL proxy must be known"
         );
     }

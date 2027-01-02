@@ -548,7 +548,6 @@ impl ProxySshClient {
             return Ok(shared::messages::SshOperationCaller {
                 user_uuid: named.map_or_else(String::new, |i| i.user_uuid.to_string()),
                 asset_uuid: named.map_or_else(String::new, |i| i.asset_uuid.to_string()),
-                protocol: "ssh".to_string(),
                 session_token: Vec::new(),
             });
         };
@@ -568,7 +567,7 @@ impl ProxySshClient {
             session_id: session_id.to_string(),
             user_uuid: identity.user_uuid.to_string(),
             asset_uuid: identity.asset_uuid.to_string(),
-            protocol: protocol.clone(),
+            protocol,
             host: host.to_string(),
             port,
             target_service: shared::messages::Service::ProxySsh,
@@ -592,7 +591,6 @@ impl ProxySshClient {
         let caller = shared::messages::SshOperationCaller {
             user_uuid: identity.user_uuid.to_string(),
             asset_uuid: identity.asset_uuid.to_string(),
-            protocol,
             session_token: session_token.clone(),
         };
         match sv

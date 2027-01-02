@@ -930,8 +930,6 @@ pub struct DbTransportResolution {
 pub struct SshOperationCaller {
     pub user_uuid: String,
     pub asset_uuid: String,
-    /// `ssh`, `ssh-fetch` or `ssh-probe`.
-    pub protocol: String,
     pub session_token: Vec<u8>,
 }
 
@@ -940,7 +938,6 @@ impl std::fmt::Debug for SshOperationCaller {
         f.debug_struct("SshOperationCaller")
             .field("user_uuid", &self.user_uuid)
             .field("asset_uuid", &self.asset_uuid)
-            .field("protocol", &self.protocol)
             .field("session_token", &"[REDACTED]")
             .finish()
     }
