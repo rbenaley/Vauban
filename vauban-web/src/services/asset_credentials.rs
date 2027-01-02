@@ -539,7 +539,8 @@ impl Destination {
     /// What changes between the two in the route of a SQL asset and in what
     /// its server is recognized by, in words. A SQL certificate is checked
     /// against a name and an authority, which are settings of the asset: no
-    /// pinned identity says the server is still the same one.
+    /// pinned identity says the server is still the same one. Nor does one
+    /// say it of an MCP server whose pin is typed with the rest.
     pub fn route_changes(&self, after: &Self) -> Vec<&'static str> {
         let (old_mode, old_gateway, old_name) = &self.route;
         let (mode, gateway, name) = &after.route;
@@ -550,6 +551,17 @@ impl Destination {
             (old_name != name, "tls_server_name"),
             (self.anchors[0] != after.anchors[0], "tls_ca"),
             (self.anchors[1] != after.anchors[1], "tls_pin"),
+            // The pin of an MCP server is a setting of the same form.
+            (
+                self.mcp.as_ref().map(|m| &m.1) != after.mcp.as_ref().map(|m| &m.1),
+                "mcp_tls_pin",
+            ),
+            // Behind a gateway without TLS, the server itself shows nothing:
+            // its address on the gateway is all that names it.
+            (
+                mode.as_deref() == Some("ssh_loopback") && !self.same_address(after),
+                "address",
+            ),
         ] {
             if differs {
                 changed.push(what);
@@ -564,12 +576,12 @@ impl Destination {
     }
 }
 
-/// A user changed who the server of a SQL asset is, and did not say that the
+/// A user changed who the server of a SQL or an MCP asset is, and did not say that the
 /// stored credentials go with it.
 pub const ROUTE_NOT_CONFIRMED: &str = "This asset keeps a stored secret, and its route or the identity of its server changes: the secret would be sent to the server these settings name. Confirm that (confirm_route_change), or send the secret again.";
 
-/// The changes of route of an edit that keeps a stored secret of a SQL
-/// asset; empty when there is nothing to confirm. `Err`: a confirmation is
+/// The changes of route of an edit that keeps a stored secret of a SQL or an
+/// MCP asset; empty when there is nothing to confirm. `Err`: a confirmation is
 /// needed and was not given.
 pub fn confirmed_route_changes(
     existing: &crate::models::asset::Asset,
@@ -577,8 +589,8 @@ pub fn confirmed_route_changes(
     config: &Value,
     confirmed: bool,
 ) -> Result<Vec<&'static str>, &'static str> {
-    if !existing.asset_type.is_sql() || !keeps_a_stored_secret(&existing.connection_config, config)
-    {
+    let named_by_settings = existing.asset_type.is_sql() || existing.asset_type == AssetType::Mcp;
+    if !named_by_settings || !keeps_a_stored_secret(&existing.connection_config, config) {
         return Ok(Vec::new());
     }
     let changed = Destination::of(existing).route_changes(after);

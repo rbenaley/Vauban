@@ -293,7 +293,7 @@ pub async fn try_revoke(
         .revoke_sftp_mandate(mandate_uuid, actor_uuid, by.reason())
         .await;
     if let Some(ref proxy) = state.ssh_proxy {
-        let _ = proxy.revoke_sftp_mandate(mandate_uuid);
+        super::session_termination::not_told(mandate_uuid, proxy.revoke_sftp_mandate(mandate_uuid));
     }
     let revoked = match recorded {
         Ok(revoked) => revoked,

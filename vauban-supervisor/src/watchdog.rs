@@ -4,10 +4,11 @@
 //! it would take its whole group with it, again and again. And a stopped
 //! service has no process: a signal sent for it would reach somebody else.
 
-use crate::{ChildState, RestartDecision, should_force_restart, should_respawn};
+use crate::{ChildState, Restart, RestartDecision, should_force_restart, should_respawn};
 use nix::sys::signal::{Signal, kill};
 use nix::sys::wait::{WaitPidFlag, WaitStatus, waitpid};
 use nix::unistd::Pid;
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 use tracing::{error, warn};
 
@@ -51,6 +52,47 @@ pub(crate) fn left_within(pid: i32, within: Duration) -> bool {
     true
 }
 
+/// The restarts asked for, without those of services past their hourly limit:
+/// these are stopped, and named apart. The exit of one service can ask for the
+/// restart of another, whose own limit nobody else looks at.
+pub(crate) fn within_their_limit(
+    children: &mut HashMap<String, ChildState>,
+    asked: Vec<Restart>,
+    max_respawns_per_hour: u32,
+) -> (Vec<Restart>, Vec<String>) {
+    let mut over = Vec::new();
+    let mut kept = Vec::new();
+    for restart in asked {
+        let state = children.get_mut(&restart.key).filter(|_| restart.counted);
+        let Some(state) = state else {
+            kept.push(restart);
+            continue;
+        };
+        if should_respawn(state, max_respawns_per_hour) {
+            kept.push(restart);
+            continue;
+        }
+        error!(
+            "{} was restarted too many times this hour; it stays off, the other \
+             services go on",
+            restart.key
+        );
+        stop(state);
+        over.push(restart.key);
+    }
+    (kept, over)
+}
+
+/// End the process of a service that is not restarted.
+fn stop(state: &mut ChildState) {
+    if signal(state.pid, Signal::SIGTERM) {
+        std::thread::sleep(Duration::from_millis(100));
+        // Its exit is read by `reap_children`, which finds no service under it.
+        signal(state.pid, Signal::SIGKILL);
+    }
+    state.pid = 0;
+}
+
 /// `true` when the watchdog leaves this service as it is. One that answers
 /// no more is restarted, with its group, within the hourly limit; past it, it
 /// is stopped, and the others go on.
@@ -73,10 +115,6 @@ pub(crate) fn left_alone(
         "{service_key} answers no more and was restarted too many times this \
          hour; it stays off, the other services go on"
     );
-    signal(state.pid, Signal::SIGTERM);
-    std::thread::sleep(Duration::from_millis(100));
-    // Its exit is read by `reap_children`, which finds no service under it.
-    signal(state.pid, Signal::SIGKILL);
-    state.pid = 0;
+    stop(state);
     true
 }

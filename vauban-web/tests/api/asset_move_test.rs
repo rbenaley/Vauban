@@ -10,6 +10,7 @@
 //! (SQL, direct and through a gateway). Here: what a move leaves in the row,
 //! and how the asset is marked afterwards.
 
+use chrono::Utc;
 use diesel::{ExpressionMethods, QueryDsl};
 use diesel_async::{AsyncPgConnection, RunQueryDsl};
 use serde_json::{Value, json};
@@ -176,9 +177,16 @@ async fn attack_a_moved_asset_sends_no_secret_to_another_server() {
             }
             "mysql" | "postgres" => {
                 // Another failure says nothing of who the server is.
-                target_identity::after_route_test(state, &id, Some("my_engine_refused")).await;
+                target_identity::after_route_test(
+                    state,
+                    &id,
+                    Utc::now(),
+                    Some("my_engine_refused"),
+                )
+                .await;
                 assert!(!flag.is_raised(&config_of(&mut s.conn, &id).await));
-                target_identity::after_route_test(state, &id, Some("tls_pin_mismatch")).await;
+                target_identity::after_route_test(state, &id, Utc::now(), Some("tls_pin_mismatch"))
+                    .await;
             }
             _ => {
                 let asset = Uuid::parse_str(&id).expect("uuid");
@@ -217,10 +225,14 @@ async fn the_mark_goes_with_the_identity_it_was_about() {
     // The same pin again accepts nothing new.
     s.admin.put(&mcp, json!({ "mcp_tls_spki": PIN })).await;
     assert!(flag.is_raised(&config_of(&mut s.conn, &mcp).await));
-    let (status, _) = s
-        .admin
-        .put(&mcp, json!({ "mcp_tls_spki": OTHER_PIN }))
-        .await;
+    // SECURITY: another pin is another server: the stored secret goes there
+    // only when the user says so.
+    let other = json!({ "mcp_tls_spki": OTHER_PIN });
+    let (status, said) = s.admin.put(&mcp, other).await;
+    assert_eq!(status, 409, "{said}");
+    assert_eq!(flag.pin_in(&config_of(&mut s.conn, &mcp).await), Some(PIN));
+    let other = json!({ "mcp_tls_spki": OTHER_PIN, "confirm_route_change": true });
+    let (status, _) = s.admin.put(&mcp, other).await;
     assert_eq!(status, 200);
     assert!(!flag.is_raised(&config_of(&mut s.conn, &mcp).await));
     // A refusal observed against the former pin is late: no mark.
@@ -228,9 +240,9 @@ async fn the_mark_goes_with_the_identity_it_was_about() {
     assert!(!flag.is_raised(&config_of(&mut s.conn, &mcp).await));
 
     let flag = TrustAnchorFlag::SqlServerCertMismatch;
-    target_identity::after_route_test(state, &pg, Some("tls_name_mismatch")).await;
+    target_identity::after_route_test(state, &pg, Utc::now(), Some("tls_name_mismatch")).await;
     assert!(flag.is_raised(&config_of(&mut s.conn, &pg).await));
-    target_identity::after_route_test(state, &pg, None).await;
+    target_identity::after_route_test(state, &pg, Utc::now(), None).await;
     assert!(!flag.is_raised(&config_of(&mut s.conn, &pg).await));
     test_db::cleanup(&mut s.conn).await;
 }
@@ -296,6 +308,93 @@ async fn attack_a_sql_route_changed_without_a_confirmation_is_rejected() {
         )
         .await;
     assert_eq!(status, 200, "{answer}");
+    test_db::cleanup(&mut s.conn).await;
+}
+
+/// SECURITY: behind a gateway without TLS, the address on the gateway is all
+/// that names the SQL server. Whoever listens on another port of it would be
+/// sent the password of the role.
+#[tokio::test]
+#[serial]
+async fn attack_a_loopback_port_changed_without_confirmation_is_rejected() {
+    let mut s = scene().await;
+    let gateway = s.admin.created(ssh("loopback-gw")).await;
+    diesel::update(assets::table.filter(assets::uuid.eq(Uuid::parse_str(&gateway).expect("uuid"))))
+        .set(assets::connection_config.eq(json!({ "ssh_host_key": "ssh-ed25519 AAAA" })))
+        .execute(&mut s.conn)
+        .await
+        .expect("pin");
+    let asset = body(
+        "postgres",
+        json!({
+            "hostname": "127.0.0.1",
+            "db_route_mode": "ssh_loopback",
+            "db_gateway_asset_uuid": gateway,
+            "db_role": "app",
+            "credentials": { "password": PASSWORD },
+        }),
+    );
+    let id = s.admin.created(asset).await;
+    let (status, answer) = s.admin.put(&id, json!({ "port": 15432 })).await;
+    assert_eq!(status, 409, "{answer}");
+    let confirmed = json!({ "port": 15432, "confirm_route_change": true });
+    let (status, answer) = s.admin.put(&id, confirmed).await;
+    assert_eq!(status, 200, "{answer}");
+    let lines = mocks::audit_events(AuditEventType::AssetUpdated, &s.admin.owner, 1).await;
+    let kept = lines
+        .iter()
+        .find(|line| line["asset"] == json!(id) && line["secret_kept_over"].is_array())
+        .expect("the log says the secret was kept");
+    assert_eq!(kept["secret_kept_over"], json!(["address"]));
+    // A name alone moves nothing.
+    let name = json!({ "name": format!("loopback-{id}") });
+    assert_eq!(s.admin.put(&id, name).await.0, 200);
+    test_db::cleanup(&mut s.conn).await;
+}
+
+/// SECURITY: a refusal that arrives after the new identity was accepted is
+/// about the former one. Nor does a test that began before lift a mark.
+#[tokio::test]
+#[serial]
+async fn attack_a_late_refusal_never_marks_the_new_pin() {
+    use vauban_web::schema::users;
+    let mut s = scene().await;
+    let state = &s.app.app_state;
+    let all = each_protocol(&mut s).await;
+    let of = |wanted: &str| {
+        let found = all.iter().find(|(kind, _)| *kind == wanted);
+        found.expect("asset").1.clone()
+    };
+    let ssh = of("ssh");
+    let user: i32 = users::table
+        .select(users::id)
+        .first(&mut s.conn)
+        .await
+        .expect("a user");
+    let (asset_id, _, _, _) = row(&mut s.conn, &ssh).await;
+    let (_, session) =
+        create_test_session_with_uuid(&mut s.conn, user, asset_id, "sftp", "active").await;
+    // The new key is accepted while the connection is refused.
+    let accepted = vauban_web::models::asset::ConfigPatch::new()
+        .set("ssh_host_key", "ssh-ed25519 BBBB")
+        .stamped_by(None);
+    let asset = Uuid::parse_str(&ssh).expect("uuid");
+    vauban_web::models::asset::patch_connection_config(&mut s.conn, asset, &accepted)
+        .await
+        .expect("accepted");
+    let flag = TrustAnchorFlag::SshHostKeyMismatch;
+    target_identity::mark_target_of(state, &session.to_string(), flag).await;
+    assert!(!flag.is_raised(&config_of(&mut s.conn, &ssh).await));
+
+    let (pg, flag) = (of("postgres"), TrustAnchorFlag::SqlServerCertMismatch);
+    let before = Utc::now() - chrono::Duration::minutes(5);
+    let code = Some("tls_pin_mismatch");
+    target_identity::after_route_test(state, &pg, before, code).await;
+    assert!(!flag.is_raised(&config_of(&mut s.conn, &pg).await));
+    target_identity::after_route_test(state, &pg, Utc::now(), code).await;
+    assert!(flag.is_raised(&config_of(&mut s.conn, &pg).await));
+    target_identity::after_route_test(state, &pg, before, None).await;
+    assert!(flag.is_raised(&config_of(&mut s.conn, &pg).await));
     test_db::cleanup(&mut s.conn).await;
 }
 

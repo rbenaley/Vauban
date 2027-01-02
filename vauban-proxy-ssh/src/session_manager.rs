@@ -8,9 +8,9 @@ use shared::messages::{Message, SshRecordingEvent};
 use std::collections::HashMap;
 use std::fs::File;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::time::Instant;
-use tokio::sync::{RwLock, mpsc, oneshot};
+use tokio::sync::{Notify, RwLock, mpsc, oneshot};
 use tracing::{debug, error, info, warn};
 
 /// Hook invoked once when a session can no longer write its recording.
@@ -49,14 +49,48 @@ pub enum SessionCommand {
     Data(Vec<u8>),
     /// Resize the terminal.
     Resize { cols: u16, rows: u16 },
-    /// Close the session.
-    Close,
 }
 
 /// Handle for communicating with a session task.
 pub struct SessionHandle {
-    /// Channel to send commands to the session task.
-    tx: mpsc::Sender<SessionCommand>,
+    /// Channel to send commands to the session task. Without a bound of its
+    /// own: [`SessionHandle::type_in`] counts what waits.
+    tx: mpsc::UnboundedSender<SessionCommand>,
+    /// Bytes typed that the target did not take yet.
+    waiting: Arc<AtomicUsize>,
+    /// Ends the session now, whatever waits before the word.
+    cut: Arc<Notify>,
+}
+
+/// The other end of a [`SessionHandle`].
+struct Inbox {
+    commands: mpsc::UnboundedReceiver<SessionCommand>,
+    waiting: Arc<AtomicUsize>,
+    cut: Arc<Notify>,
+}
+
+/// The most a user may type ahead of a target that does not read: a large
+/// paste. Past it the session ends; the proxy reads for all the others.
+const TYPED_AHEAD: usize = 8 * 1024 * 1024;
+
+impl SessionHandle {
+    /// Hand over what the user typed. Never waits for the target.
+    fn type_in(&self, data: Vec<u8>) -> SessionResult<()> {
+        let size = data.len();
+        if self.waiting.fetch_add(size, Ordering::SeqCst) + size > TYPED_AHEAD {
+            self.cut.notify_one();
+            return Err(SessionError::IoError(std::io::Error::other(
+                "the target does not read what is typed; session closed",
+            )));
+        }
+        self.tell(SessionCommand::Data(data))
+    }
+
+    fn tell(&self, command: SessionCommand) -> SessionResult<()> {
+        self.tx
+            .send(command)
+            .map_err(|_| SessionError::SessionClosed)
+    }
 }
 
 /// Thread-safe manager for multiple SSH sessions.
@@ -104,10 +138,19 @@ impl SessionManager {
         let ssh_session = SshSession::connect(config).await?;
 
         // Create command channel for this session
-        let (cmd_tx, cmd_rx) = mpsc::channel(32);
+        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
 
         // Create session handle
-        let handle = SessionHandle { tx: cmd_tx };
+        let inbox = Inbox {
+            commands: cmd_rx,
+            waiting: Arc::default(),
+            cut: Arc::default(),
+        };
+        let handle = SessionHandle {
+            tx: cmd_tx,
+            waiting: Arc::clone(&inbox.waiting),
+            cut: Arc::clone(&inbox.cut),
+        };
 
         // Add to sessions map
         {
@@ -123,7 +166,7 @@ impl SessionManager {
             session_task(
                 session_id_clone.clone(),
                 ssh_session,
-                cmd_rx,
+                inbox,
                 web_tx,
                 audit_tx,
                 recording,
@@ -141,12 +184,7 @@ impl SessionManager {
     pub async fn send_data(&self, session_id: &str, data: Vec<u8>) -> SessionResult<()> {
         let sessions = self.sessions.read().await;
         if let Some(handle) = sessions.get(session_id) {
-            handle
-                .tx
-                .send(SessionCommand::Data(data))
-                .await
-                .map_err(|_| SessionError::SessionClosed)?;
-            Ok(())
+            handle.type_in(data)
         } else {
             Err(SessionError::SessionNotFound(session_id.to_string()))
         }
@@ -156,12 +194,7 @@ impl SessionManager {
     pub async fn resize(&self, session_id: &str, cols: u16, rows: u16) -> SessionResult<()> {
         let sessions = self.sessions.read().await;
         if let Some(handle) = sessions.get(session_id) {
-            handle
-                .tx
-                .send(SessionCommand::Resize { cols, rows })
-                .await
-                .map_err(|_| SessionError::SessionClosed)?;
-            Ok(())
+            handle.tell(SessionCommand::Resize { cols, rows })
         } else {
             Err(SessionError::SessionNotFound(session_id.to_string()))
         }
@@ -171,8 +204,8 @@ impl SessionManager {
     pub async fn close_session(&self, session_id: &str) -> SessionResult<()> {
         let sessions = self.sessions.read().await;
         if let Some(handle) = sessions.get(session_id) {
-            // Send close command - the task will cleanup
-            let _ = handle.tx.send(SessionCommand::Close).await;
+            // Not behind what was typed: the target may never take it.
+            handle.cut.notify_one();
             Ok(())
         } else {
             Err(SessionError::SessionNotFound(session_id.to_string()))
@@ -253,13 +286,18 @@ fn observe_recording_error(
 async fn session_task(
     session_id: String,
     mut ssh_session: SshSession,
-    mut commands: mpsc::Receiver<SessionCommand>,
+    inbox: Inbox,
     web_tx: mpsc::Sender<Message>,
     audit_tx: Option<mpsc::Sender<Message>>,
     recording: Option<RecordingSetup>,
     recording_write_error: Option<RecordingWriteErrorHook>,
 ) {
     debug!(session_id = %session_id, "Session task started");
+    let Inbox {
+        mut commands,
+        waiting,
+        cut,
+    } = inbox;
 
     let (cols, rows) = ssh_session.terminal_size();
     let meta_json_relative_path = SshCastWriter::compute_meta_json_relative_path(&session_id);
@@ -384,6 +422,11 @@ async fn session_task(
 
     loop {
         tokio::select! {
+            _ = cut.notified() => {
+                info!(session_id = %session_id, "Close requested");
+                break;
+            }
+
             _ = sync_interval.tick(), if cast_writer.is_some() => {
                 let sync_error = cast_writer
                     .as_mut()
@@ -444,7 +487,15 @@ async fn session_task(
             cmd = commands.recv() => {
                 match cmd {
                     Some(SessionCommand::Data(data)) => {
-                        if let Err(e) = ssh_session.write(&data).await {
+                        let taken = tokio::select! {
+                            taken = ssh_session.write(&data) => taken,
+                            _ = cut.notified() => {
+                                info!(session_id = %session_id, "Close requested");
+                                break;
+                            }
+                        };
+                        waiting.fetch_sub(data.len(), Ordering::SeqCst);
+                        if let Err(e) = taken {
                             error!(session_id = %session_id, error = %e, "Failed to write to SSH");
                             break;
                         }
@@ -493,10 +544,6 @@ async fn session_task(
                             );
                             cast_writer = None;
                         }
-                    }
-                    Some(SessionCommand::Close) => {
-                        info!(session_id = %session_id, "Close requested");
-                        break;
                     }
                     None => {
                         debug!(session_id = %session_id, "Command channel closed");
@@ -557,7 +604,50 @@ mod tests {
     fn test_session_command_variants() {
         let _data = SessionCommand::Data(vec![1, 2, 3]);
         let _resize = SessionCommand::Resize { cols: 80, rows: 24 };
-        let _close = SessionCommand::Close;
+    }
+
+    fn handle() -> (SessionHandle, mpsc::UnboundedReceiver<SessionCommand>) {
+        let (tx, commands) = mpsc::unbounded_channel();
+        let handle = SessionHandle {
+            tx,
+            waiting: Arc::default(),
+            cut: Arc::default(),
+        };
+        (handle, commands)
+    }
+
+    /// SECURITY: a user pastes into a program that reads nothing. The loop
+    /// that serves every session hands the bytes over and goes on, a cut does
+    /// not wait behind them, and past the bound the session is over.
+    #[tokio::test]
+    async fn attack_a_paste_nobody_reads_does_not_hold_the_proxy() {
+        let manager = SessionManager::new();
+        let (stuck, _never_read) = handle();
+        let (other, mut commands) = handle();
+        let cut = Arc::clone(&stuck.cut);
+        {
+            let mut sessions = manager.sessions.write().await;
+            sessions.insert("stuck".to_string(), stuck);
+            sessions.insert("other".to_string(), other);
+        }
+        let soon = std::time::Duration::from_secs(5);
+        tokio::time::timeout(soon, async {
+            let paste = vec![b'x'; 64 * 1024];
+            for _ in 0..TYPED_AHEAD / paste.len() {
+                manager.send_data("stuck", paste.clone()).await.unwrap();
+            }
+            manager.send_data("other", b"ls".to_vec()).await.unwrap();
+            manager.close_session("stuck").await.unwrap();
+            cut.notified().await;
+            assert!(manager.send_data("stuck", paste).await.is_err());
+            // Over the bound: cut without being asked.
+            cut.notified().await;
+            // The map is free: a session can begin and end.
+            drop(manager.sessions.write().await);
+        })
+        .await
+        .expect("nothing waits for the target");
+        assert!(matches!(commands.recv().await, Some(SessionCommand::Data(d)) if d == b"ls"));
     }
 
     #[tokio::test]
@@ -677,9 +767,7 @@ mod tests {
 
         // Manually insert a fake session
         {
-            let handle = SessionHandle {
-                tx: mpsc::channel(1).0,
-            };
+            let (handle, _commands) = handle();
             let mut sessions = manager.sessions.write().await;
             sessions.insert("test-session".to_string(), handle);
         }

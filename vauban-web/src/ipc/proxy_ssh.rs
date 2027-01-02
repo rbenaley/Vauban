@@ -314,9 +314,7 @@ impl ProxySshClient {
             session_id: session_id.to_string(),
         };
 
-        self.core
-            .send_fire_and_forget(&msg)
-            .map_err(|e| e.into_app_ipc())
+        self.core.send_urgent(&msg).map_err(|e| e.into_app_ipc())
     }
 
     // ==================== SFTP listener ====================
@@ -345,9 +343,7 @@ impl ProxySshClient {
         let msg = Message::SftpMandateRevoke {
             mandate_uuid: mandate_uuid.to_string(),
         };
-        self.core
-            .send_fire_and_forget(&msg)
-            .map_err(|e| e.into_app_ipc())
+        self.core.send_urgent(&msg).map_err(|e| e.into_app_ipc())
     }
 
     /// Close one SFTP connection.
@@ -355,9 +351,7 @@ impl ProxySshClient {
         let msg = Message::SftpSessionClose {
             session_id: session_id.to_string(),
         };
-        self.core
-            .send_fire_and_forget(&msg)
-            .map_err(|e| e.into_app_ipc())
+        self.core.send_urgent(&msg).map_err(|e| e.into_app_ipc())
     }
 
     /// Fetch the SSH host key from a remote server.

@@ -217,7 +217,8 @@ pub fn close_swept_sftp_connections(state: &AppState, rows: &[(i32, uuid::Uuid, 
     let mut asked = 0;
     for (_, session_uuid, session_type) in rows {
         if session_type == shared::access_guard::PROTOCOL_SFTP {
-            let _ = proxy.close_sftp_session(&session_uuid.to_string());
+            let id = session_uuid.to_string();
+            crate::services::session_termination::not_told(&id, proxy.close_sftp_session(&id));
             asked += 1;
         }
     }
@@ -238,7 +239,8 @@ pub fn close_swept_sql_connections(state: &AppState, rows: &[(i32, uuid::Uuid, S
     let mut asked = 0;
     for (_, session_uuid, session_type) in rows {
         if shared::db_mandate::Engine::from_protocol(session_type).is_some() {
-            let _ = proxy.close_session(&session_uuid.to_string());
+            let id = session_uuid.to_string();
+            crate::services::session_termination::not_told(&id, proxy.close_session(&id));
             asked += 1;
         }
     }

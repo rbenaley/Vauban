@@ -153,7 +153,7 @@ impl ProxyDbClient {
     /// not is caught by the list the proxy reads at boot.
     pub fn revoke_mandate(&self, mandate_uuid: &str) -> AppResult<()> {
         self.core
-            .send_fire_and_forget(&Message::DbMandateRevoke {
+            .send_urgent(&Message::DbMandateRevoke {
                 mandate_uuid: mandate_uuid.to_string(),
             })
             .map_err(|e| e.into_app_ipc())
@@ -185,7 +185,7 @@ impl ProxyDbClient {
     /// open. Sent whatever the proxy said about its state.
     pub fn close_session(&self, session_id: &str) -> AppResult<()> {
         self.core
-            .send_fire_and_forget(&Message::DbSessionClose {
+            .send_urgent(&Message::DbSessionClose {
                 session_id: session_id.to_string(),
             })
             .map_err(|e| e.into_app_ipc())

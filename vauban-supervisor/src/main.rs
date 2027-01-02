@@ -2287,7 +2287,7 @@ fn watchdog_loop(
 ) -> Result<()> {
     let mut last_heartbeat = Instant::now();
     // Track services that need linked restart (will be processed after reaping)
-    let mut pending_linked_restarts: Vec<String> = Vec::new();
+    let mut pending_linked_restarts: Vec<Restart> = Vec::new();
     let mut service_pipes = pipe_store.derive_service_pipes();
     let mut heartbeat_deferred: Vec<Deferred> = Vec::new();
     let guards = ConnectGuards::from_config(config);
@@ -2314,13 +2314,21 @@ fn watchdog_loop(
 
         // Every service to restart with others, and those others, once: two
         // members of a group that left together are one restart.
-        let together = restarted_together(std::mem::take(&mut pending_linked_restarts));
+        let asked = std::mem::take(&mut pending_linked_restarts);
+        let (asked, over) = watchdog::within_their_limit(children, asked, max_respawns_per_hour);
+        let counted: Vec<String> = asked
+            .iter()
+            .filter(|r| r.counted)
+            .map(|r| r.key.clone())
+            .collect();
+        let mut together = restarted_together(asked.into_iter().map(|r| r.key).collect());
+        together.retain(|key| !over.iter().any(|stopped| stopped == key));
         if !together.is_empty() {
             respawn_linked_group(
                 children,
                 config,
                 pipe_store,
-                &together,
+                (&together, &counted),
                 listener_fd,
                 iacs_listener_fd,
                 iacs_host_key_fd,
@@ -2403,7 +2411,9 @@ fn watchdog_loop(
         }
 
         // Restarted with the next turn, together with those that left.
-        pending_linked_restarts.extend(services_to_restart);
+        for key in services_to_restart {
+            ask_restart(&mut pending_linked_restarts, &key, true);
+        }
 
         // Sleep briefly before next iteration, less when a connection
         // is ready to be handed over.
@@ -2563,7 +2573,7 @@ fn reap_children(
     config: &SupervisorConfig,
     service_pipes: &HashMap<Service, ServicePipes>,
     max_respawns_per_hour: u32,
-    pending_linked_restarts: &mut Vec<String>,
+    pending_linked_restarts: &mut Vec<Restart>,
     listener_fd: RawFd,
     iacs_listener_fd: Option<RawFd>,
     iacs_host_key_fd: Option<RawFd>,
@@ -2671,6 +2681,11 @@ const PONG_WITHIN_AGAIN: Duration = Duration::from_millis(200);
 /// Messages read from one service before the others have their turn.
 const READ_IN_A_ROW: usize = 64;
 
+/// The most requests kept from one service while it is waited for: what the
+/// supervisor then does for them, and holds in memory, has an end. Its Pong is
+/// behind the rest, so one that writes that much misses its heartbeat.
+const READ_AHEAD: usize = 512;
+
 /// A service that was sent a Ping.
 struct Pinged<'a> {
     key: &'a str,
@@ -2678,6 +2693,8 @@ struct Pinged<'a> {
     /// The highest sequence read: pongs may have accumulated in the pipe.
     best: Option<(u64, ServiceStats)>,
     until: Instant,
+    /// Requests kept from it, [`READ_AHEAD`] at most.
+    kept: usize,
 }
 
 impl Pinged<'_> {
@@ -2685,6 +2702,10 @@ impl Pinged<'_> {
     /// `false`: the pipe has nothing more to give.
     fn read(&mut self, deferred: &mut Vec<Deferred>) -> bool {
         for _ in 0..READ_IN_A_ROW {
+            if self.kept == READ_AHEAD {
+                warn!("{} asks without end; the rest waits", self.key);
+                return false;
+            }
             match self.state.channel.try_recv() {
                 Ok(Message::Control(ControlMessage::Pong { seq, stats })) => {
                     if self.best.as_ref().is_none_or(|(best, _)| seq > *best) {
@@ -2694,7 +2715,10 @@ impl Pinged<'_> {
                 // Broker requests (RecordingFile, TcpConnect, …) share this
                 // pipe; dropping one leaves the child waiting on a lease
                 // that is never answered.
-                Ok(other) => deferred.push((self.key.to_string(), self.state.pid, other)),
+                Ok(other) => {
+                    self.kept += 1;
+                    deferred.push((self.key.to_string(), self.state.pid, other));
+                }
                 Err(shared::ipc::IpcError::Io(ref e))
                     if e.kind() == std::io::ErrorKind::WouldBlock =>
                 {
@@ -2741,6 +2765,7 @@ fn heartbeat<'a>(
             state,
             best: None,
             until: now + within,
+            kept: 0,
         });
     }
 
@@ -2847,10 +2872,58 @@ enum RespawnDecision {
     RateLimited,
 }
 
+/// The other end of the pipe `service_key` left for, when its exit code names
+/// one it has a pipe with. The code is the word of a service that may be lying:
+/// it restarts nobody it does not talk to.
+fn other_end_of_lost_pipe(service_key: &str, exit_code: Option<i32>) -> Option<Service> {
+    let peer = exit_code.and_then(peer_of_lost_pipe)?;
+    let me = service_key_to_service(service_key)?;
+    let linked = TOPOLOGY
+        .iter()
+        .any(|c| (c.from, c.to) == (me, peer) || (c.from, c.to) == (peer, me));
+    (linked || peer == Service::Supervisor).then_some(peer)
+}
+
+/// Whether the restarts for an unreadable pipe count against `service`. One
+/// end wrote what the other could not read, or left and said so: which one is
+/// not known. The one that is exposed answers for it. Otherwise a compromised
+/// proxy would use up the restarts of the vault, of the access control or of
+/// the audit, and turn them off.
+fn answers_for_the_pipe(service: Service, other: Service) -> bool {
+    let exposed = |s| match s {
+        Service::Vault | Service::Access | Service::Audit | Service::Auth => 0,
+        Service::Web => 1,
+        _ => 2,
+    };
+    exposed(service) >= exposed(other)
+}
+
+/// A service to restart, and whether it counts as one of its own failures.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Restart {
+    key: String,
+    counted: bool,
+}
+
+/// Ask for a restart. Counted once it counts for one of the reasons given.
+fn ask_restart(pending: &mut Vec<Restart>, key: &str, counted: bool) {
+    match pending.iter_mut().find(|r| r.key == key) {
+        Some(asked) => asked.counted |= counted,
+        None => pending.push(Restart {
+            key: key.to_string(),
+            counted,
+        }),
+    }
+}
+
 /// `exit_code` is `Some(n)` for `waitpid` Exited, `None` for Signaled.
-fn respawn_decision(exit_code: Option<i32>, ever_ponged: bool, rate_ok: bool) -> RespawnDecision {
-    let respawn_me = exit_code == Some(EXIT_CODE_RESPAWN)
-        || exit_code.is_some_and(|code| peer_of_lost_pipe(code).is_some());
+fn respawn_decision(
+    exit_code: Option<i32>,
+    lost: Option<Service>,
+    ever_ponged: bool,
+    rate_ok: bool,
+) -> RespawnDecision {
+    let respawn_me = exit_code == Some(EXIT_CODE_RESPAWN) || lost.is_some();
     if !ever_ponged && !respawn_me {
         return RespawnDecision::RefuseBootFailure;
     }
@@ -2868,14 +2941,15 @@ fn apply_respawn_policy(
     config: &SupervisorConfig,
     service_pipes: &HashMap<Service, ServicePipes>,
     max_respawns_per_hour: u32,
-    pending_linked_restarts: &mut Vec<String>,
+    pending_linked_restarts: &mut Vec<Restart>,
     listener_fd: RawFd,
     iacs_listener_fd: Option<RawFd>,
     iacs_host_key_fd: Option<RawFd>,
 ) {
     let ever_ponged = state.ever_ponged;
     let rate_ok = should_respawn(state, max_respawns_per_hour);
-    match respawn_decision(exit_code, ever_ponged, rate_ok) {
+    let lost = other_end_of_lost_pipe(service_key, exit_code);
+    match respawn_decision(exit_code, lost, ever_ponged, rate_ok) {
         RespawnDecision::RefuseBootFailure => {
             error!(
                 "{} exited ({}) before the first heartbeat; \
@@ -2892,20 +2966,20 @@ fn apply_respawn_policy(
         RespawnDecision::Respawn => {
             // A pipe that one end could not read any more: both get a new
             // one, so both are restarted. What is left in it is no message.
-            let peer = exit_code
-                .and_then(peer_of_lost_pipe)
-                .filter(|peer| *peer != Service::Supervisor)
-                .map(service_to_key);
+            let me = service_key_to_service(service_key);
+            let lost = lost.filter(|peer| *peer != Service::Supervisor).zip(me);
+            let peer = lost.map(|(peer, _)| service_to_key(peer));
             if let Some(peer) = peer {
                 warn!(
                     "the pipe between {service_key} and {peer} is unreadable: both are restarted"
                 );
             }
             if peer.is_some() || !linked_group_keys(service_key).is_empty() {
-                for key in std::iter::once(service_key).chain(peer) {
-                    if !pending_linked_restarts.iter().any(|k| k == key) {
-                        pending_linked_restarts.push(key.to_string());
-                    }
+                let mine = lost.is_none_or(|(peer, me)| answers_for_the_pipe(me, peer));
+                ask_restart(pending_linked_restarts, service_key, mine);
+                if let Some((peer, me)) = lost {
+                    let counted = answers_for_the_pipe(peer, me);
+                    ask_restart(pending_linked_restarts, service_to_key(peer), counted);
                 }
             } else {
                 info!("Respawning {}", service_key);
@@ -3198,7 +3272,7 @@ fn respawn_linked_group(
     children: &mut HashMap<String, ChildState>,
     config: &SupervisorConfig,
     pipe_store: &mut PipeStore,
-    group: &[&str],
+    (group, counted): (&[&str], &[String]),
     listener_fd: RawFd,
     iacs_listener_fd: Option<RawFd>,
     iacs_host_key_fd: Option<RawFd>,
@@ -3236,7 +3310,12 @@ fn respawn_linked_group(
     for (from, to, kind) in pipe_store.edges().collect::<Vec<_>>() {
         let from_key = service_to_key(from);
         let to_key = service_to_key(to);
-        if group.contains(&from_key) && group.contains(&to_key) {
+        // A stopped service reads and writes nothing: what it left in a pipe
+        // is not for the next process of the other end.
+        let anew = |key: &&str| {
+            group.contains(key) || children.get(*key).is_some_and(watchdog::is_stopped)
+        };
+        if anew(&from_key) && anew(&to_key) {
             match pipe_store.replace(from, to, kind) {
                 Ok(()) => info!("Replaced pipe: {} -> {}", from_key, to_key),
                 Err(e) => error!("Failed to replace pipe {} -> {}: {}", from_key, to_key, e),
@@ -3344,8 +3423,12 @@ fn respawn_linked_group(
                     state.pid = pid;
                     state.channel = supervisor_channel;
                     state.missed_heartbeats = 0;
-                    state.respawn_count += 1;
-                    state.last_respawn = Instant::now();
+                    // One that is restarted for the failure of another keeps
+                    // its own restarts.
+                    if counted.iter().any(|key| key == service_key) {
+                        state.respawn_count += 1;
+                        state.last_respawn = Instant::now();
+                    }
                     state.last_pong = Instant::now();
                     state.last_stats = None;
                     state.is_draining = false;
@@ -5894,7 +5977,7 @@ mod tests {
     #[test]
     fn respawn_decision_boot_exit_1_is_refused() {
         assert_eq!(
-            respawn_decision(Some(1), false, true),
+            respawn_decision(Some(1), None, false, true),
             RespawnDecision::RefuseBootFailure
         );
     }
@@ -5902,7 +5985,7 @@ mod tests {
     #[test]
     fn respawn_decision_boot_signal_is_refused() {
         assert_eq!(
-            respawn_decision(None, false, true),
+            respawn_decision(None, None, false, true),
             RespawnDecision::RefuseBootFailure
         );
     }
@@ -5910,7 +5993,7 @@ mod tests {
     #[test]
     fn respawn_decision_exit_100_before_pong_respawns() {
         assert_eq!(
-            respawn_decision(Some(EXIT_CODE_RESPAWN), false, true),
+            respawn_decision(Some(EXIT_CODE_RESPAWN), None, false, true),
             RespawnDecision::Respawn
         );
     }
@@ -5918,7 +6001,7 @@ mod tests {
     #[test]
     fn proxy_exit_100_linked_closure_includes_web() {
         assert_eq!(
-            respawn_decision(Some(EXIT_CODE_RESPAWN), true, true),
+            respawn_decision(Some(EXIT_CODE_RESPAWN), None, true, true),
             RespawnDecision::Respawn
         );
         for key in ["proxy_rdp", "proxy_ssh"] {
@@ -5933,7 +6016,7 @@ mod tests {
     #[test]
     fn respawn_decision_runtime_exit_1_respawns() {
         assert_eq!(
-            respawn_decision(Some(1), true, true),
+            respawn_decision(Some(1), None, true, true),
             RespawnDecision::Respawn
         );
     }
@@ -5941,7 +6024,7 @@ mod tests {
     #[test]
     fn respawn_decision_runtime_rate_limited() {
         assert_eq!(
-            respawn_decision(Some(1), true, false),
+            respawn_decision(Some(1), None, true, false),
             RespawnDecision::RateLimited
         );
     }
@@ -5958,9 +6041,9 @@ mod tests {
             handles.push(thread::spawn(move || {
                 barrier.wait();
                 (
-                    respawn_decision(Some(1), false, true),
-                    respawn_decision(Some(EXIT_CODE_RESPAWN), false, true),
-                    respawn_decision(Some(1), true, true),
+                    respawn_decision(Some(1), None, false, true),
+                    respawn_decision(Some(EXIT_CODE_RESPAWN), None, false, true),
+                    respawn_decision(Some(1), None, true, true),
                 )
             }));
         }
@@ -5982,7 +6065,7 @@ mod tests {
             rate_ok in proptest::bool::ANY,
         ) {
             proptest::prop_assert_eq!(
-                respawn_decision(Some(code), false, rate_ok),
+                respawn_decision(Some(code), None, false, rate_ok),
                 RespawnDecision::RefuseBootFailure
             );
         }
@@ -5990,7 +6073,7 @@ mod tests {
         #[test]
         fn signal_before_pong_never_respawns(rate_ok in proptest::bool::ANY) {
             proptest::prop_assert_eq!(
-                respawn_decision(None, false, rate_ok),
+                respawn_decision(None, None, false, rate_ok),
                 RespawnDecision::RefuseBootFailure
             );
         }

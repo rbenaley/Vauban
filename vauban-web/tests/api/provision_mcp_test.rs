@@ -136,8 +136,8 @@ async fn wire_a_server_moved_by_a_key_is_audited_as_it_will_be() {
 }
 
 /// An admin key is no provisioning key: its server moves with the secret,
-/// which the pin protects. Another pin is another identity accepted: the
-/// line says which, before and after.
+/// which the pin protects. Another pin is another identity accepted, once the
+/// user said so: the line says which, before and after.
 #[tokio::test]
 #[serial]
 async fn an_admin_key_moves_a_server_with_its_secret_and_names_the_pin_it_accepts() {
@@ -152,7 +152,13 @@ async fn an_admin_key_moves_a_server_with_its_secret_and_names_the_pin_it_accept
         assert_eq!(status, 200, "{change}: {answer}");
         assert_eq!(config_of(&mut s.conn, &id).await, before, "{change}");
     }
-    let (status, answer) = s.admin.put(&id, json!({ "mcp_tls_spki": spki('C') })).await;
+    // Another pin is another server: said, or the secret stays where it was.
+    let other = json!({ "mcp_tls_spki": spki('C') });
+    let (status, answer) = s.admin.put(&id, other).await;
+    assert_eq!(status, 409, "{answer}");
+    assert_eq!(config_of(&mut s.conn, &id).await, before);
+    let said = json!({ "mcp_tls_spki": spki('C'), "confirm_route_change": true });
+    let (status, answer) = s.admin.put(&id, said).await;
     assert_eq!(status, 200, "{answer}");
     let lines = moves(&s.admin.owner, &id, 3).await;
     let told = &lines[2]["changes"]["mcp_upstream"];

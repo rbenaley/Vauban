@@ -349,9 +349,7 @@ impl ProxyRdpClient {
         let msg = Message::RdpSessionClose {
             session_id: session_id.to_string(),
         };
-        self.core
-            .send_fire_and_forget(&msg)
-            .map_err(|e| e.into_app_ipc())
+        self.core.send_urgent(&msg).map_err(|e| e.into_app_ipc())
     }
 
     /// VAU-001: fetch the target RDP server's TLS certificate SPKI (TOFU

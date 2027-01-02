@@ -311,6 +311,16 @@ Only with ACME configured.
 
 **Pass:** sessions open normally during the two minutes it takes to give up.
 
+### 7.6 A paste nobody reads
+
+1. In an SSH terminal, run `sleep 600` and paste several megabytes of text.
+2. Meanwhile, use another SSH terminal, and end the SFTP connection of a third
+   user from *Active sessions*.
+3. End the session of step 1 the same way.
+
+**Pass:** the other terminal answers at its usual speed, the transfer stops at
+once, and so does the first terminal. `vauban-proxy-ssh` is not restarted.
+
 ## 8. Secrets in the vault (*security*)
 
 Needs a copy of the database of before the upgrade, with an SSH, an RDP, a SQL

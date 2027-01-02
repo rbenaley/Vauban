@@ -512,7 +512,7 @@ fn an_unreadable_pipe_restarts_both_of_its_ends() {
     let mut pending = Vec::new();
     apply_respawn_policy(
         "access",
-        Some(exit_code_for_lost_pipe(Service::Vault)),
+        Some(exit_code_for_lost_pipe(Service::Auth)),
         &mut access,
         &config,
         &HashMap::new(),
@@ -522,7 +522,183 @@ fn an_unreadable_pipe_restarts_both_of_its_ends() {
         None,
         None,
     );
-    assert_eq!(pending, ["access", "vault"]);
+    let restart = |key: &str| Restart {
+        key: key.to_string(),
+        counted: true,
+    };
+    assert_eq!(pending, [restart("access"), restart("auth")]);
+}
+
+/// What `service` asks for when it leaves with `exit_code`.
+fn left_with(service: &str, exit_code: i32) -> Vec<(String, bool)> {
+    let (mut state, _side) = child(service, 0);
+    let config = SupervisorConfig::load_from_dir_with_env(
+        &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../config"),
+        crate::config::Environment::Development,
+    )
+    .unwrap();
+    let mut pending = Vec::new();
+    apply_respawn_policy(
+        service,
+        Some(exit_code),
+        &mut state,
+        &config,
+        &HashMap::new(),
+        3,
+        &mut pending,
+        -1,
+        None,
+        None,
+    );
+    pending.into_iter().map(|r| (r.key, r.counted)).collect()
+}
+
+/// SECURITY: the exit code is the word of the service that leaves. It takes
+/// along only a service it has a pipe with, and the restarts of the vault, the
+/// access control, the audit and the web are not used up by it.
+#[test]
+fn forged_exit_codes_restart_no_stranger_and_cost_the_core_nothing() {
+    use shared::pipe_store::exit_code_for_lost_pipe;
+    let mut named = 0;
+    for from in ["proxy_ssh", "proxy_rdp", "proxy_db", "proxy_mcp", "web"] {
+        for to in [
+            Service::Web,
+            Service::Auth,
+            Service::Access,
+            Service::Vault,
+            Service::Audit,
+            Service::Mailer,
+            Service::ProxyIacs,
+        ] {
+            let linked = TOPOLOGY.iter().any(|c| {
+                let me = service_key_to_service(from).unwrap();
+                (c.from, c.to) == (me, to) || (c.from, c.to) == (to, me)
+            });
+            let asked = left_with(from, exit_code_for_lost_pipe(to));
+            let peer = asked.iter().find(|(key, _)| key == service_to_key(to));
+            if from == service_to_key(to) {
+                continue;
+            }
+            assert_eq!(peer.is_some(), linked, "{from} names {to:?}");
+            named += usize::from(linked);
+            if let Some((_, counted)) = peer {
+                let core = !matches!(to, Service::ProxyIacs | Service::Mailer);
+                assert_eq!(*counted, !core, "{from} names {to:?}");
+                // The web is spared too when a proxy is the other end.
+                assert!(asked.contains(&(from.to_string(), core || from != "web")));
+            }
+        }
+    }
+    assert!(named >= 12, "{named}");
+    // The other way: a core service left for what a proxy wrote to it.
+    for (from, peer) in [
+        ("access", Service::ProxySsh),
+        ("vault", Service::ProxyRdp),
+        ("audit", Service::ProxyDb),
+        ("access", Service::Web),
+    ] {
+        let asked = left_with(from, exit_code_for_lost_pipe(peer));
+        assert!(asked.contains(&(from.to_string(), false)), "{asked:?}");
+        assert!(asked.contains(&(service_to_key(peer).to_string(), true)));
+    }
+}
+
+/// SECURITY: a proxy writes what nobody can read, again and again. It is the
+/// one that ends stopped; the access control always comes back.
+#[test]
+fn attack_bad_frames_never_exhaust_the_restarts_of_access() {
+    let (access, _a) = child("access", 0);
+    let (proxy, _p) = child("proxy_rdp", 0);
+    let mut children = HashMap::from([
+        ("access".to_string(), access),
+        ("proxy_rdp".to_string(), proxy),
+    ]);
+    let mut stopped = false;
+    for _ in 0..50 {
+        let mut asked = Vec::new();
+        ask_restart(&mut asked, "access", false);
+        ask_restart(&mut asked, "proxy_rdp", true);
+        let (kept, over) = watchdog::within_their_limit(&mut children, asked, 10);
+        assert!(kept.iter().any(|r| r.key == "access"), "always restarted");
+        stopped = over == ["proxy_rdp"];
+        for restart in kept.iter().filter(|r| r.counted) {
+            children.get_mut(&restart.key).unwrap().respawn_count += 1;
+        }
+    }
+    assert!(stopped, "the proxy stays off");
+    assert_eq!(children["access"].respawn_count, 0);
+    assert_eq!(children["proxy_rdp"].respawn_count, 10);
+}
+
+/// SECURITY: a service asks without end while it is waited for, reads none of
+/// the answers, and gives no Pong. What is kept of it is bounded, and the
+/// answers wait once, not once each.
+#[test]
+fn attack_a_flood_read_with_the_heartbeat_does_not_hold_the_loop() {
+    let mut b = bastion();
+    let (ours, mut theirs) = supervised_pair().unwrap();
+    theirs.limit_sends(Duration::from_millis(20)).unwrap();
+    b.children.get_mut("proxy_mcp").unwrap().channel = ours;
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let over = std::sync::Arc::clone(&stop);
+    let flood = std::thread::spawn(move || {
+        let forged = Message::TcpConnectRequest {
+            request_id: 1,
+            session_id: "s".repeat(64),
+            host: "127.0.0.1".into(),
+            port: 22,
+            target_service: Service::ProxyMcp,
+            session_token: vec![0; 64],
+        };
+        while !over.load(Ordering::SeqCst) {
+            let _ = theirs.send(&forged);
+        }
+        theirs
+    });
+    let mut deferred = Vec::new();
+    let began = Instant::now();
+    send_heartbeats(&mut b.children, &mut deferred);
+    let asked = deferred.len();
+    assert!(asked <= READ_AHEAD, "{asked}");
+    assert_eq!(b.children["proxy_mcp"].missed_heartbeats, 1);
+    // Fill what is left of its pipe, then answer everything.
+    let state = &b.children["proxy_mcp"];
+    while state
+        .channel
+        .send(&Message::Control(ControlMessage::Drain))
+        .is_ok()
+    {}
+    for (_, _, message) in deferred {
+        if let Message::TcpConnectRequest {
+            request_id,
+            session_id,
+            host,
+            port,
+            target_service,
+            session_token,
+        } = message
+        {
+            handle_tcp_connect_request(
+                TcpConnectPayload {
+                    request_id,
+                    session_id,
+                    host,
+                    port,
+                    target_service,
+                    session_token,
+                },
+                &b.children["proxy_mcp"].channel,
+                "proxy_mcp",
+                &b.children,
+                &crate::config::MailerConfig::default(),
+                &crate::config::LdapConfig::default(),
+                &b.guards,
+            );
+        }
+    }
+    assert!(began.elapsed() < Duration::from_secs(8), "{asked} answers");
+    stop.store(true, Ordering::SeqCst);
+    drop(flood.join());
 }
 
 /// Every protocol, through the real broker handler: a silent target is waited

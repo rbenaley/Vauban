@@ -449,13 +449,13 @@ async fn terminate_here(
     match updated_session.session_type {
         SessionType::Ssh => {
             if let Some(ref proxy) = state.ssh_proxy {
-                let _ = proxy.close_session(&session_uuid_str);
+                not_told(&session_uuid_str, proxy.close_session(&session_uuid_str));
                 proxy.unsubscribe_session(&session_uuid_str).await;
             }
         }
         SessionType::Rdp => {
             if let Some(ref proxy) = state.rdp_proxy {
-                let _ = proxy.close_session(&session_uuid_str);
+                not_told(&session_uuid_str, proxy.close_session(&session_uuid_str));
                 proxy.unsubscribe_session(&session_uuid_str).await;
             }
         }
@@ -465,14 +465,17 @@ async fn terminate_here(
         // already terminated here.
         SessionType::Sftp => {
             if let Some(ref proxy) = state.ssh_proxy {
-                let _ = proxy.close_sftp_session(&session_uuid_str);
+                not_told(
+                    &session_uuid_str,
+                    proxy.close_sftp_session(&session_uuid_str),
+                );
             }
         }
         // A SQL connection lives in vauban-proxy-db, inside a tunnel.
         // The close ends that connection and leaves the tunnel.
         SessionType::Mysql | SessionType::Postgres => {
             if let Some(ref proxy) = state.proxy_db {
-                let _ = proxy.close_session(&session_uuid_str);
+                not_told(&session_uuid_str, proxy.close_session(&session_uuid_str));
             }
         }
         // IACS tunnels live exclusively in `vauban-proxy-iacs`.
@@ -545,6 +548,14 @@ async fn terminate_here(
         row: updated_session,
         now: now_ended,
     })
+}
+
+/// Say that a proxy was not told to close a connection. The row already says it
+/// is over: [`resend_lost_terminates`] tells it again.
+pub(crate) fn not_told(id: &str, told: AppResult<()>) {
+    if let Err(e) = told {
+        tracing::error!(id, error = %e, "the proxy was not told to cut; told again within 30 s");
+    }
 }
 
 /// Write what an MCP visit's cut decides (reason, author, groups), inside
@@ -650,12 +661,18 @@ pub async fn end_visits_on_reconfigured_asset(
     super::rule_revoke::end_visits_on_asset(state, asset_id, reason, decided_by).await;
 }
 
+/// How long the cut of a connection is told again. A proxy that reads nothing
+/// for that long was restarted meanwhile, with everything it held.
+const TOLD_AGAIN_FOR_SECS: i64 = 180;
+
 /// Safety net for cuts that mark the DB row `terminated` before telling
 /// the proxy: if that IPC was lost, no recheck would look at the row
-/// again. Resend the proxy-side close for every MCP visit ended, whatever
-/// ended it (a cut that raced its open included), and for sessions ended
-/// because their asset was deleted or reconfigured, cut by the MCP access recheck, or
-/// closed by an access-rule change or a tool disapproval, within the
+/// again. Every session ended in the last minutes, whoever ended it, is
+/// told again to its proxy, and so is every mandate revoked: a user who
+/// keeps the pipe busy does not keep a connection that was cut. MCP
+/// visits, and sessions ended because their asset was deleted or
+/// reconfigured, cut by the MCP access recheck, or closed by an
+/// access-rule change or a tool disapproval, are told again within the
 /// longest window a ticket could still be alive. The proxies
 /// treat a repeat as a no-op. Returns how many resends were dispatched.
 pub async fn resend_lost_terminates(state: &AppState) -> usize {
@@ -665,8 +682,10 @@ pub async fn resend_lost_terminates(state: &AppState) -> usize {
     let Ok(mut conn) = state.db_pool.get().await else {
         return 0;
     };
-    let since =
-        chrono::Utc::now() - chrono::Duration::seconds(state.config.mcp.session_ttl_clamped());
+    let lately = chrono::Utc::now() - chrono::Duration::seconds(TOLD_AGAIN_FOR_SECS);
+    let since = lately.min(
+        chrono::Utc::now() - chrono::Duration::seconds(state.config.mcp.session_ttl_clamped()),
+    );
     let rows: Vec<(uuid::Uuid, SessionType, Option<String>)> = match proxy_sessions::table
         .inner_join(assets::table.on(assets::id.eq(proxy_sessions::asset_id)))
         .filter(proxy_sessions::status.eq("terminated"))
@@ -675,6 +694,7 @@ pub async fn resend_lost_terminates(state: &AppState) -> usize {
             assets::is_deleted
                 .eq(true)
                 .or(proxy_sessions::session_type.eq(SessionType::Mcp))
+                .or(proxy_sessions::disconnected_at.ge(lately).assume_not_null())
                 .or(proxy_sessions::termination_reason.eq(REASON_ASSET_RECONFIGURED))
                 .or(proxy_sessions::decision_actor.eq(ACTOR_MCP_RECHECK))
                 .or(proxy_sessions::termination_reason
@@ -733,7 +753,46 @@ pub async fn resend_lost_terminates(state: &AppState) -> usize {
             resent += 1;
         }
     }
-    resent
+    resent + resend_lost_revocations(state, &mut conn, lately).await
+}
+
+/// Tell the proxies again the mandates revoked since `lately`. A mandate a
+/// newer one replaced is not one: its connections live on.
+async fn resend_lost_revocations(
+    state: &AppState,
+    conn: &mut crate::db::DbConnection,
+    lately: chrono::DateTime<chrono::Utc>,
+) -> usize {
+    use crate::schema::{db_mandates as sql, sftp_mandates as sftp};
+    let replaced = shared::mandate::REVOKE_REASON_SUPERSEDED;
+    let of_sftp = sftp::table
+        .filter(sftp::revoked_at.ge(lately))
+        .filter(sftp::revoke_reason.is_distinct_from(replaced))
+        .select(sftp::uuid)
+        .load::<uuid::Uuid>(conn)
+        .await;
+    let of_sql = sql::table
+        .filter(sql::revoked_at.ge(lately))
+        .filter(sql::revoke_reason.is_distinct_from(replaced))
+        .select(sql::uuid)
+        .load::<uuid::Uuid>(conn)
+        .await;
+    let (of_sftp, of_sql) = match (of_sftp, of_sql) {
+        (Ok(a), Ok(b)) => (a, b),
+        (Err(e), _) | (_, Err(e)) => {
+            tracing::warn!(error = %e, "resend revocation: list failed");
+            return 0;
+        }
+    };
+    let told_ssh = state.ssh_proxy.as_ref().map_or(0, |proxy| {
+        let told = |m: &&uuid::Uuid| proxy.revoke_sftp_mandate(&m.to_string()).is_ok();
+        of_sftp.iter().filter(told).count()
+    });
+    let told_sql = state.proxy_db.as_ref().map_or(0, |proxy| {
+        let told = |m: &&uuid::Uuid| proxy.revoke_mandate(&m.to_string()).is_ok();
+        of_sql.iter().filter(told).count()
+    });
+    told_ssh + told_sql
 }
 
 /// Push the /sessions and /sessions/active page refreshes once after a

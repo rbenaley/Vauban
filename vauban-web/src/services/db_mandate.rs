@@ -368,7 +368,7 @@ pub async fn try_revoke(
         .revoke_db_mandate(mandate_uuid, actor_uuid, by.reason())
         .await;
     if let Some(ref proxy) = state.proxy_db {
-        let _ = proxy.revoke_mandate(mandate_uuid);
+        super::session_termination::not_told(mandate_uuid, proxy.revoke_mandate(mandate_uuid));
     }
     let revoked = match recorded {
         Ok(revoked) => revoked,

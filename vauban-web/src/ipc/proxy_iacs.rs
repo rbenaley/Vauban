@@ -250,9 +250,7 @@ impl ProxyIacsClient {
             session_id: session_id.to_string(),
             reason: reason.to_string(),
         };
-        self.core
-            .send_fire_and_forget(&msg)
-            .map_err(|e| e.into_app_ipc())
+        self.core.send_urgent(&msg).map_err(|e| e.into_app_ipc())
     }
 
     /// Ask proxy-iacs for all live IACS tunnel state (boot resync).

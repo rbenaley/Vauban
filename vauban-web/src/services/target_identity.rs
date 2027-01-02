@@ -10,6 +10,7 @@ use crate::AppState;
 use crate::models::asset::{
     ConfigPatch, TrustAnchorFlag, patch_connection_config, raise_trust_anchor_flag_for_pin,
 };
+use chrono::{DateTime, Utc};
 use diesel::prelude::*;
 use diesel_async::RunQueryDsl;
 use uuid::Uuid;
@@ -74,7 +75,9 @@ pub async fn seen_again(
 
 /// Mark the asset of the session a proxy reports as refused for the
 /// identity of its target. The proxy names a session; the asset, or the
-/// gateway of its route, is read from the database.
+/// gateway of its route, is read from the database. The pin it was checked
+/// against is the one of when the session began: an asset saved since may have
+/// another one, and is left as it is. The next connection will tell.
 pub async fn mark_target_of(state: &AppState, session_id: &str, flag: TrustAnchorFlag) {
     use crate::schema::{assets, proxy_sessions as ps};
     let Ok(session) = Uuid::parse_str(session_id) else {
@@ -82,13 +85,14 @@ pub async fn mark_target_of(state: &AppState, session_id: &str, flag: TrustAncho
     };
     let read = async {
         let mut conn = state.db_pool.get().await.map_err(|e| e.to_string())?;
-        let (asset_id, gateway, sql): (i32, Option<i32>, bool) = ps::table
+        let (asset_id, gateway, sql, began): (i32, Option<i32>, bool, DateTime<Utc>) = ps::table
             .inner_join(assets::table.on(assets::id.eq(ps::asset_id)))
             .filter(ps::uuid.eq(session))
             .select((
                 assets::id,
                 assets::ssh_gateway_asset_id,
                 assets::db_route_mode.is_not_null(),
+                ps::created_at,
             ))
             .first(&mut conn)
             .await
@@ -102,6 +106,7 @@ pub async fn mark_target_of(state: &AppState, session_id: &str, flag: TrustAncho
         };
         assets::table
             .filter(assets::id.eq(target))
+            .filter(assets::updated_at.le(began))
             .select((assets::uuid, assets::connection_config))
             .first::<(Uuid, serde_json::Value)>(&mut conn)
             .await
@@ -110,13 +115,19 @@ pub async fn mark_target_of(state: &AppState, session_id: &str, flag: TrustAncho
     match read.await {
         Ok((asset, config)) => mark(state, asset, flag, &config).await,
         Err(e) => {
-            tracing::warn!(session_id, error = %e, "asset of a refused target not marked");
+            tracing::warn!(session_id, error = %e, "asset of a refused target not marked (saved since, or not read)");
         }
     }
 }
 
-/// What the test of a SQL route showed (`code`: `None` when it signed in).
-pub async fn after_route_test(state: &AppState, asset_uuid: &str, code: Option<&str>) {
+/// What the test of a SQL route asked at `began` showed (`code`: `None` when it
+/// signed in). Says nothing of an asset saved since.
+pub async fn after_route_test(
+    state: &AppState,
+    asset_uuid: &str,
+    began: DateTime<Utc>,
+    code: Option<&str>,
+) {
     use crate::schema::assets;
     let Ok(uuid) = Uuid::parse_str(asset_uuid) else {
         return;
@@ -131,6 +142,7 @@ pub async fn after_route_test(state: &AppState, asset_uuid: &str, code: Option<&
         let mut conn = state.db_pool.get().await.map_err(|e| e.to_string())?;
         let own: (serde_json::Value, Option<i32>) = assets::table
             .filter(assets::uuid.eq(uuid))
+            .filter(assets::updated_at.le(began))
             .select((assets::connection_config, assets::ssh_gateway_asset_id))
             .first(&mut conn)
             .await
@@ -140,6 +152,7 @@ pub async fn after_route_test(state: &AppState, asset_uuid: &str, code: Option<&
         }
         assets::table
             .filter(assets::id.nullable().eq(own.1))
+            .filter(assets::updated_at.le(began))
             .select((assets::uuid, assets::connection_config))
             .first::<(Uuid, serde_json::Value)>(&mut conn)
             .await

@@ -79,6 +79,9 @@ pub struct IpcChannel {
     lost_exit: Option<i32>,
     unreadable: AtomicBool,
     unwritable: AtomicBool,
+    /// The last send was not read in time: the next ones do not wait, until
+    /// one enters the pipe.
+    unread: AtomicBool,
     /// A send gives up after this; `None`: it waits for the reader.
     send_within: Option<Duration>,
     /// The rest of a message that began is given up after this.
@@ -168,6 +171,7 @@ impl IpcChannel {
             lost_exit: None,
             unreadable: AtomicBool::new(false),
             unwritable: AtomicBool::new(false),
+            unread: AtomicBool::new(false),
             send_within: None,
             message_within: MESSAGE_WITHIN,
         }
@@ -286,13 +290,30 @@ impl IpcChannel {
         if self.unwritable.load(Ordering::SeqCst) {
             return Err(IpcError::ConnectionClosed);
         }
-        let until = within.map(|within| Instant::now() + within);
-        write_all_fd(self.write_fd.as_raw_fd(), &buffer, until).inspect_err(|e| {
-            // Cut short, it would be read with the next one.
-            if !matches!(e, IpcError::NotRead) {
-                self.unwritable.store(true, Ordering::SeqCst);
+        // Waited for once, not once for each of what is still to be said: a
+        // service that reads no more would otherwise hold the writer as long
+        // as it has answers to give.
+        if within.is_some() && self.unread.load(Ordering::SeqCst) {
+            let now = Some(Instant::now());
+            if ready(
+                std::os::fd::AsFd::as_fd(&self.write_fd),
+                PollFlags::POLLOUT,
+                now,
+            )
+            .is_err()
+            {
+                return Err(IpcError::NotRead);
             }
-        })
+        }
+        let until = within.map(|within| Instant::now() + within);
+        let sent = write_all_fd(self.write_fd.as_raw_fd(), &buffer, until);
+        let unread = matches!(sent, Err(IpcError::NotRead));
+        self.unread.store(unread, Ordering::SeqCst);
+        // Cut short, it would be read with the next one.
+        if sent.is_err() && !unread {
+            self.unwritable.store(true, Ordering::SeqCst);
+        }
+        sent
     }
 
     /// Receive a message from the channel (blocking).
@@ -952,6 +973,16 @@ mod tests {
                 };
                 assert_eq!(read, seq);
             }
+            ours.send(&ping(1)).unwrap();
+            assert!(theirs.recv().is_ok());
+            // Full again: one wait, whatever is still to be said.
+            while ours.send(&ping(2)).is_ok() {}
+            let began = Instant::now();
+            for _ in 0..1000 {
+                assert!(matches!(ours.send(&ping(3)), Err(IpcError::NotRead)));
+            }
+            assert!(began.elapsed() < Duration::from_secs(5), "{began:?}");
+            while theirs.try_recv().is_ok() {}
             ours.send(&ping(1)).unwrap();
             assert!(theirs.recv().is_ok());
         }

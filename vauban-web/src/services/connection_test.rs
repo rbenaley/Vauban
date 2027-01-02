@@ -178,6 +178,7 @@ pub async fn sql_route(state: &AppState, user_uuid: &str, asset_uuid: &str) -> R
     let Some(proxy) = state.proxy_db.as_ref().filter(|p| p.is_ready()) else {
         return Err("probe_proxy_unavailable".to_string());
     };
+    let began = chrono::Utc::now();
     let resolution = match state
         .access_client
         .issue_db_probe(user_uuid, asset_uuid)
@@ -193,12 +194,18 @@ pub async fn sql_route(state: &AppState, user_uuid: &str, asset_uuid: &str) -> R
     match proxy.probe(resolution).await {
         Ok(None) => {
             tracing::info!(asset_uuid, user_uuid, "SQL route test succeeded");
-            crate::services::target_identity::after_route_test(state, asset_uuid, None).await;
+            crate::services::target_identity::after_route_test(state, asset_uuid, began, None)
+                .await;
             Ok(())
         }
         Ok(Some(code)) => {
-            crate::services::target_identity::after_route_test(state, asset_uuid, Some(&code))
-                .await;
+            crate::services::target_identity::after_route_test(
+                state,
+                asset_uuid,
+                began,
+                Some(&code),
+            )
+            .await;
             let code = shown_code(&code).to_string();
             tracing::info!(asset_uuid, user_uuid, code, "SQL route test failed");
             Err(code)

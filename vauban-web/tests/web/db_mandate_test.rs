@@ -1167,6 +1167,55 @@ async fn replaced_mandate_with_a_tunnel_can_still_be_revoked() {
     test_db::cleanup(&mut conn).await;
 }
 
+/// SECURITY: a cut the proxy never received is told again, for a session that
+/// ended as for a mandate that was revoked. Not for one that a newer mandate
+/// replaced: its connections live on.
+#[tokio::test]
+#[serial]
+async fn attack_a_sql_cut_that_was_lost_is_rejected() {
+    use vauban_web::schema::{db_mandates, proxy_sessions as ps};
+    let app = TestApp::spawn_database().await;
+    let mut conn = app.get_conn().await;
+    let f = Fixture::new(&mut conn, app, "db_lost", "postgres", &["postgres"]).await;
+    let replaced = f.mandate(app).await;
+    let revoked = f.mandate(app).await;
+    // Written as the cut writes them, with no word to the proxy.
+    diesel::update(db_mandates::table.filter(db_mandates::uuid.eq(revoked)))
+        .set((
+            db_mandates::revoked_at.eq(chrono::Utc::now()),
+            db_mandates::revoke_reason.eq("owner"),
+        ))
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    let (id, session) =
+        create_test_session_with_uuid(&mut conn, f.user.user.id, f.asset_id, "postgres", "active")
+            .await;
+    diesel::update(ps::table.filter(ps::id.eq(id)))
+        .set((
+            ps::status.eq("terminated"),
+            ps::termination_reason.eq("user_terminated"),
+            ps::disconnected_at.eq(chrono::Utc::now()),
+        ))
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    vauban_web::services::session_termination::resend_lost_terminates(&app.app_state).await;
+    let wanted = session.to_string();
+    wait_db_proxy_message(
+        |m| matches!(m, Message::DbSessionClose { session_id } if *session_id == wanted),
+    )
+    .await;
+    let (wanted, other) = (revoked.to_string(), replaced.to_string());
+    let told = wait_db_proxy_message(
+        |m| matches!(m, Message::DbMandateRevoke { mandate_uuid } if *mandate_uuid == wanted),
+    )
+    .await;
+    assert!(!format!("{told:?}").contains(&other));
+
+    test_db::cleanup(&mut conn).await;
+}
+
 #[tokio::test]
 #[serial]
 async fn attack_revoke_of_another_users_mandate_is_rejected() {

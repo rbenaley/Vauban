@@ -40,6 +40,25 @@ pub struct SessionHandle {
     pub created_at: Instant,
 }
 
+/// Commands that may wait for a session: more than anybody types or moves
+/// while a target that works is busy.
+const COMMANDS_AHEAD: usize = 1024;
+
+impl SessionHandle {
+    /// Hand a command over. Never waits: a target that takes nothing any more
+    /// is the trouble of its session, not of the others.
+    fn tell(&self, command: SessionCommand) -> SessionResult<()> {
+        match self.tx.try_send(command) {
+            Ok(()) => Ok(()),
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                debug!("the target takes no input; dropped");
+                Ok(())
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => Err(SessionError::SessionClosed),
+        }
+    }
+}
+
 /// Thread-safe manager for multiple RDP sessions.
 pub struct SessionManager {
     sessions: Arc<RwLock<HashMap<String, SessionHandle>>>,
@@ -77,12 +96,7 @@ impl SessionManager {
         let enabled = enabled && self.video_encoding == RdpVideoEncoding::Avc444;
         let sessions = self.sessions.read().await;
         if let Some(handle) = sessions.get(session_id) {
-            handle
-                .tx
-                .send(SessionCommand::SetVideoAux { enabled })
-                .await
-                .map_err(|_| SessionError::SessionClosed)?;
-            Ok(())
+            handle.tell(SessionCommand::SetVideoAux { enabled })
         } else {
             Err(SessionError::SessionNotFound(session_id.to_string()))
         }
@@ -93,12 +107,7 @@ impl SessionManager {
     pub async fn request_display_sync(&self, session_id: &str, sync_id: u64) -> SessionResult<()> {
         let sessions = self.sessions.read().await;
         if let Some(handle) = sessions.get(session_id) {
-            handle
-                .tx
-                .send(SessionCommand::RequestDisplaySync { sync_id })
-                .await
-                .map_err(|_| SessionError::SessionClosed)?;
-            Ok(())
+            handle.tell(SessionCommand::RequestDisplaySync { sync_id })
         } else {
             Err(SessionError::SessionNotFound(session_id.to_string()))
         }
@@ -127,7 +136,7 @@ impl SessionManager {
         let user_id = config.user_id.clone();
         let asset_id = config.asset_id.clone();
 
-        let (cmd_tx, cmd_rx) = mpsc::channel(64);
+        let (cmd_tx, cmd_rx) = mpsc::channel(COMMANDS_AHEAD);
 
         let rdp_session = RdpSession::connect(
             config,
@@ -179,12 +188,7 @@ impl SessionManager {
     pub async fn send_input(&self, session_id: &str, input: RdpInputEvent) -> SessionResult<()> {
         let sessions = self.sessions.read().await;
         if let Some(handle) = sessions.get(session_id) {
-            handle
-                .tx
-                .send(SessionCommand::Input(input))
-                .await
-                .map_err(|_| SessionError::SessionClosed)?;
-            Ok(())
+            handle.tell(SessionCommand::Input(input))
         } else {
             Err(SessionError::SessionNotFound(session_id.to_string()))
         }
@@ -194,12 +198,7 @@ impl SessionManager {
     pub async fn resize(&self, session_id: &str, width: u16, height: u16) -> SessionResult<()> {
         let sessions = self.sessions.read().await;
         if let Some(handle) = sessions.get(session_id) {
-            handle
-                .tx
-                .send(SessionCommand::Resize { width, height })
-                .await
-                .map_err(|_| SessionError::SessionClosed)?;
-            Ok(())
+            handle.tell(SessionCommand::Resize { width, height })
         } else {
             Err(SessionError::SessionNotFound(session_id.to_string()))
         }
@@ -213,15 +212,10 @@ impl SessionManager {
     pub async fn set_video_mode(&self, session_id: &str, enabled: bool) -> SessionResult<()> {
         let sessions = self.sessions.read().await;
         if let Some(handle) = sessions.get(session_id) {
-            handle
-                .tx
-                .send(SessionCommand::SetVideoMode {
-                    enabled,
-                    bitrate_bps: self.video_bitrate_bps,
-                })
-                .await
-                .map_err(|_| SessionError::SessionClosed)?;
-            Ok(())
+            handle.tell(SessionCommand::SetVideoMode {
+                enabled,
+                bitrate_bps: self.video_bitrate_bps,
+            })
         } else {
             Err(SessionError::SessionNotFound(session_id.to_string()))
         }
@@ -231,7 +225,10 @@ impl SessionManager {
     pub async fn close_session(&self, session_id: &str) -> SessionResult<()> {
         let sessions = self.sessions.read().await;
         if let Some(handle) = sessions.get(session_id) {
-            let _ = handle.tx.send(SessionCommand::Close).await;
+            // The target may take nothing for now: the word waits for its
+            // place apart, not in the loop that serves every session.
+            let tx = handle.tx.clone();
+            tokio::spawn(async move { tx.send(SessionCommand::Close).await });
             Ok(())
         } else {
             Err(SessionError::SessionNotFound(session_id.to_string()))
@@ -291,6 +288,43 @@ impl SessionManagerCleanup {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// SECURITY: a target that takes no input holds neither the loop of the
+    /// proxy nor the cut of another session.
+    #[tokio::test]
+    async fn attack_a_target_that_takes_nothing_does_not_hold_the_proxy() {
+        let manager = SessionManager::new();
+        let mut kept = Vec::new();
+        for name in ["stuck", "other"] {
+            let (tx, commands) = mpsc::channel(4);
+            kept.push(commands);
+            let handle = SessionHandle {
+                tx,
+                user_id: String::new(),
+                asset_id: String::new(),
+                desktop_width: 800,
+                desktop_height: 600,
+                created_at: Instant::now(),
+            };
+            let mut sessions = manager.sessions.write().await;
+            sessions.insert(name.to_string(), handle);
+        }
+        let soon = std::time::Duration::from_secs(5);
+        tokio::time::timeout(soon, async {
+            for _ in 0..1000 {
+                manager.resize("stuck", 800, 600).await.unwrap();
+            }
+            manager.close_session("stuck").await.unwrap();
+            manager.close_session("other").await.unwrap();
+            drop(manager.sessions.write().await);
+            let other = kept[1].recv().await;
+            assert!(matches!(other, Some(SessionCommand::Close)));
+            // The word waits for the stuck one, and is there when it reads.
+            while !matches!(kept[0].recv().await, Some(SessionCommand::Close)) {}
+        })
+        .await
+        .expect("nothing waits for the target");
+    }
 
     #[test]
     fn test_session_manager_default_bitrate() {

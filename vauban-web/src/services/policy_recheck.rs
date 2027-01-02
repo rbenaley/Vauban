@@ -159,7 +159,7 @@ pub async fn recheck_tick(
         crate::services::mcp_recheck::cut_then_decide(state, run_once_shared(state, failures))
             .await;
     let resent = crate::services::session_termination::resend_lost_terminates(state).await;
-    if cut > 0 || filled > 0 || resent > 0 {
+    if cut > 0 || filled > 0 {
         tracing::info!(cut, filled, resent, "policy_recheck: tick complete");
     }
     (cut, filled, resent)

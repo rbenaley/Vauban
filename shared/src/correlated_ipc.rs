@@ -119,7 +119,7 @@ impl CorrelatedIpcCore {
     }
 
     /// Hand `msg` to the writer. An error: it will never be written.
-    fn queue(&self, msg: &Message) -> Result<(), CorrelatedIpcError> {
+    fn queue(&self, rank: Rank, msg: &Message) -> Result<(), CorrelatedIpcError> {
         crate::ipc::fits(msg).map_err(|e| CorrelatedIpcError::SendFailed(e.to_string()))?;
         let writer = self.writer.get_or_init(|| {
             let hooks = Hooks {
@@ -135,7 +135,7 @@ impl CorrelatedIpcCore {
             writer
         });
         writer
-            .push(Rank::Ordinary, vec![msg.clone()])
+            .push(rank, vec![msg.clone()])
             .map_err(|e| CorrelatedIpcError::SendFailed(e.to_string()))
     }
 
@@ -196,7 +196,7 @@ impl CorrelatedIpcCore {
         let (tx, rx) = oneshot::channel();
         let _guard = Self::insert_pending(pending, request_id, tx);
 
-        self.queue(msg)?;
+        self.queue(Rank::Ordinary, msg)?;
 
         match timeout {
             Some(d) => match tokio::time::timeout(d, rx).await {
@@ -222,7 +222,14 @@ impl CorrelatedIpcCore {
 
     /// Fire-and-forget send (INV-CORR-4: does not touch pending maps).
     pub fn send_fire_and_forget(&self, msg: &Message) -> Result<(), CorrelatedIpcError> {
-        self.queue(msg)
+        self.queue(Rank::Ordinary, msg)
+    }
+
+    /// As [`Self::send_fire_and_forget`], for what cuts an access: it enters
+    /// a queue that is full, and one whose reader has stopped for now. It is
+    /// read as soon as the other side reads again.
+    pub fn send_urgent(&self, msg: &Message) -> Result<(), CorrelatedIpcError> {
+        self.queue(Rank::Urgent, msg)
     }
 
     /// Canonical AsyncFd drain (INV-CORR-2).
@@ -381,6 +388,38 @@ mod tests {
         std::mem::forget(web_side);
         let core = CorrelatedIpcCore::from_fds(read_fd, write_fd).expect("core");
         (core, peer_side)
+    }
+
+    /// SECURITY: a user keeps the pipe of a proxy busy. What is ordinary is
+    /// refused, the word that cuts is not, and the proxy reads it once it
+    /// reads again.
+    #[tokio::test]
+    async fn attack_a_cut_refused_by_a_full_pipe_is_rejected() {
+        let (core, peer) = pair_core();
+        let mut queued = 0;
+        for size in [200 * 1024, 0] {
+            let data = Message::SshData {
+                session_id: "busy".to_string(),
+                data: vec![b'x'; size],
+            };
+            while core.send_fire_and_forget(&data).is_ok() {
+                queued += 1;
+                assert!(queued < 10_000, "the queue has an end");
+            }
+        }
+        let cut = Message::SftpSessionClose {
+            session_id: "s-1".to_string(),
+        };
+        assert!(
+            core.send_fire_and_forget(&cut).is_err(),
+            "the queue is full"
+        );
+        core.send_urgent(&cut).expect("a cut enters it");
+        let told = tokio::task::spawn_blocking(move || {
+            (0..=queued).any(|_| matches!(peer.recv(), Ok(Message::SftpSessionClose { .. })))
+        });
+        let told = tokio::time::timeout(Duration::from_secs(20), told).await;
+        assert!(told.expect("read in time").unwrap(), "and is read");
     }
 
     #[test]

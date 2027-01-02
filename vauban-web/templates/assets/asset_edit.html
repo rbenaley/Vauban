@@ -246,7 +246,7 @@
                     <input type="checkbox" name="confirm_route_change" id="confirm_route_change" value="on"
                            class="mt-0.5 h-4 w-4 rounded border-gray-300 text-vauban-600 focus:ring-vauban-500 dark:bg-gray-700 dark:border-gray-600">
                     <label for="confirm_route_change" class="ml-2 block text-sm text-gray-700 dark:text-gray-300">
-                        If the route, the gateway or the TLS identity above changes, send the stored secret to the server they now name. Not needed for a new hostname, address or port alone.
+                        If the route, the gateway or the TLS identity above changes, send the stored secret to the server they now name. {% if route.mode == "ssh_loopback" %}The address and the port count too: behind the gateway, nothing else names the server.{% else %}Not needed for a new hostname, address or port alone.{% endif %}
                     </label>
                 </div>
                 {% endif %}
@@ -480,6 +480,15 @@
                        class="mt-1 block w-full rounded-md border-gray-300 shadow-sm focus:border-vauban-500 focus:ring-vauban-500 dark:bg-gray-700 dark:border-gray-600 dark:text-white sm:text-sm font-mono"
                        maxlength="64" placeholder="SHA256:base64-of-the-SPKI-digest">
                 <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">Leave blank to keep the current pin. The upstream is always HTTPS (ADR 010).</p>
+                {% if asset.has_password %}
+                <div class="mt-4 flex items-start">
+                    <input type="checkbox" name="confirm_route_change" id="confirm_route_change" value="on"
+                           class="mt-0.5 h-4 w-4 rounded border-gray-300 text-vauban-600 focus:ring-vauban-500 dark:bg-gray-700 dark:border-gray-600">
+                    <label for="confirm_route_change" class="ml-2 block text-sm text-gray-700 dark:text-gray-300">
+                        If the pin changes, send the stored secret to the server it now names. Not needed for a new hostname, address or port alone.
+                    </label>
+                </div>
+                {% endif %}
             </div>
         </div>
 
