@@ -1127,6 +1127,25 @@ pub async fn session_closed(
     let Ok(mut conn) = state.db_pool.get().await else {
         return false;
     };
+    // Seen from the bastion: received from the client, sent to it. Counted once,
+    // whoever closed the row: a connection an operator ended carried as much.
+    if let Ok(uuid) = Uuid::parse_str(session_id)
+        && let Err(e) = diesel::update(
+            ps::table
+                .filter(ps::uuid.eq(uuid))
+                .filter(ps::db_mandate_id.is_not_null())
+                .filter(ps::bytes_received.eq(0))
+                .filter(ps::bytes_sent.eq(0)),
+        )
+        .set((
+            ps::bytes_received.eq(i64::try_from(bytes_to_engine).unwrap_or(i64::MAX)),
+            ps::bytes_sent.eq(i64::try_from(bytes_to_client).unwrap_or(i64::MAX)),
+        ))
+        .execute(&mut conn)
+        .await
+    {
+        tracing::warn!(session_id, error = %e, "sql: bytes of a connection not counted");
+    }
     // The journal is sealed when the connection ends, whoever closed
     // the row: its integrity is read back after the grace period.
     if let Some((row_id, _, Some(_), false)) = sql_row(&mut conn, session_id).await {
@@ -1164,9 +1183,6 @@ pub async fn session_closed(
         ps::status.eq(closed_status(end, was_active)),
         ps::disconnected_at.eq(Some(Utc::now())),
         ps::termination_reason.eq(Some(end_sentence(end))),
-        // Seen from the bastion: received from the client, sent to it.
-        ps::bytes_received.eq(i64::try_from(bytes_to_engine).unwrap_or(i64::MAX)),
-        ps::bytes_sent.eq(i64::try_from(bytes_to_client).unwrap_or(i64::MAX)),
     ))
     .execute(&mut conn)
     .await

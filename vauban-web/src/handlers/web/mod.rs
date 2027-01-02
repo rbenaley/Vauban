@@ -521,10 +521,10 @@ pub async fn htmx_empty() -> Html<&'static str> {
     Html("")
 }
 
-/// Fallback handler for unmatched routes.
-/// Redirects to the home page instead of returning a 404.
-pub async fn fallback_handler() -> Redirect {
-    Redirect::to("/")
+/// Fallback handler for unmatched routes: a page for a person, JSON for a
+/// program (`middleware::error_page`).
+pub async fn fallback_handler() -> AppError {
+    AppError::NotFound("There is no such page.".to_string())
 }
 
 /// Query string for the login page.

@@ -82,7 +82,7 @@
     </svg>
     <h3 class="mt-2 text-sm font-semibold text-gray-900 dark:text-white">No sessions</h3>
     <p class="mt-1 text-sm text-gray-500 dark:text-gray-400">
-        You don't have any connection sessions yet.
+        {% if self.is_filtered() %}No session matches these filters.{% else %}Nobody has opened a session yet.{% endif %}
     </p>
     <div class="mt-6">
         <a href="/assets"

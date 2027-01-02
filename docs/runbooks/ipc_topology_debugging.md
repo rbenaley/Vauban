@@ -198,7 +198,7 @@ This means:
    superuser must reach (`/asset-groups`).
 4. Create an access_rule binding (vauban-group, asset-group,
    protocols=[ssh, rdp], require_approval=false, is_active=true)
-   at `/access-rules`.
+   at `/assets/access`.
 5. Retry the connection. The proxy logs should now show
    `CheckAccessByUuid granted` instead of `denied: no granting
    access_rule`.

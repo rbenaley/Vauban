@@ -91,7 +91,8 @@
                     </button>
                 </form>
                 {% endif %}
-                <a x-show="ended" x-cloak href="/sessions/{{ live.session_uuid }}/live"
+                {# Nothing to watch again once the session itself is over. #}
+                <a x-show="ended && !sessionOver" x-cloak href="/sessions/{{ live.session_uuid }}/live"
                    class="inline-flex items-center rounded-md bg-white dark:bg-gray-700 px-3 py-1.5 text-sm font-semibold text-gray-900 dark:text-white shadow-sm ring-1 ring-inset ring-gray-300 dark:ring-gray-600 hover:bg-gray-50 dark:hover:bg-gray-600">
                     Watch again
                 </a>

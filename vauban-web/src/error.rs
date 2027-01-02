@@ -142,7 +142,12 @@ impl IntoResponse for AppError {
             "status": status.as_u16(),
         }));
 
-        (status, body).into_response()
+        let mut answer = (status, body).into_response();
+        // For whoever follows a link: see `middleware::error_page`.
+        answer
+            .extensions_mut()
+            .insert(crate::middleware::error_page::Sentence(error_message));
+        answer
     }
 }
 

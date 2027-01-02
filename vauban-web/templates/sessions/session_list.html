@@ -76,6 +76,7 @@
                     <option value="sftp" {% if type_filter.as_deref() == Some("sftp") %}selected{% endif %}>SFTP</option>
                     <option value="mysql" {% if type_filter.as_deref() == Some("mysql") %}selected{% endif %}>DB - MySQL / MariaDB</option>
                     <option value="postgres" {% if type_filter.as_deref() == Some("postgres") %}selected{% endif %}>DB - PostgreSQL</option>
+                    <option value="mcp" {% if type_filter.as_deref() == Some("mcp") %}selected{% endif %}>MCP</option>
                     {% if industrial_enabled %}
                     <option value="iacs_tunnel" {% if type_filter.as_deref() == Some("iacs_tunnel") %}selected{% endif %}>IACS Tunnel</option>
                     {% endif %}

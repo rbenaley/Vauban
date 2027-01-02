@@ -181,7 +181,7 @@ says only that the connection or the authentication failed:
 
 | Symptom | Likely cause |
 |---------|--------------|
-| Connection reset or refused at once | You connect from another address than your browser, the "Connect before" time has passed, or the access was revoked |
+| Connection reset or refused at once | You connect from another address than your browser, the "Connect before" time has passed, or the access was revoked. An administrator finds the attempt in the audit log |
 | "Authentication failed" / "Permission denied" | Wrong or expired password, user name other than `vauban`, a third connection, or the server could not be reached |
 | Client asks for a key or a code | Set the logon type to password; Vauban accepts nothing else |
 | Transfer stops in the middle | Your access ended, the access was revoked, an operator terminated the session, or Vauban restarted |

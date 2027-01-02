@@ -452,6 +452,15 @@ A connection from any other address is reset before the SSH banner is
 sent (`attack_unknown_address_gets_no_banner`). The listener does not
 answer a port scan with an SSH identification.
 
+The client is told nothing of why it was turned away. The operator can
+read it: a `MandateRefused` line in the audit log gives the address, the
+reason (`unknown_address`, `too_many_connections`, `secret_refused`) and
+how many times. The first refusal of an address is written at once, the
+next ones together, once a minute at most; 128 addresses are followed and
+the attempts of the others are counted together
+(`attack_a_scan_from_everywhere_is_bounded`). Nothing that was presented is
+written. The SQL listener does the same.
+
 The address is also bound to the mandate: a secret presented from an
 address other than the one recorded at issuance is refused
 (`attack_mandate_from_other_address_is_rejected`), and an

@@ -157,12 +157,12 @@ impl Backend for SupervisorBackend {
 
     fn recording_end(&self, message: Message) {
         let Some(tx) = self.audit_tx.clone() else {
-            warn!("sftp: no audit channel; the journal has no meta.json");
+            warn!("sftp: no audit channel; a journal has no meta.json, or a refusal no line");
             return;
         };
         tokio::spawn(async move {
             if tx.send(message).await.is_err() {
-                warn!("sftp: journal seal not sent to vauban-audit (channel closed)");
+                warn!("sftp: seal or refusal not sent to vauban-audit (channel closed)");
             }
         });
     }

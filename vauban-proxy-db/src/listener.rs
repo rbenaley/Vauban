@@ -43,7 +43,7 @@ use std::net::IpAddr;
 use std::os::fd::{AsRawFd, RawFd};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use russh::keys::PrivateKey;
 use russh::server::{
@@ -52,8 +52,10 @@ use russh::server::{
 };
 use russh::{Channel, ChannelOpenFailure, Disconnect, MethodKind, MethodSet};
 use shared::db_mandate::{SSH_USERNAME, canonical_ip, hash_secret, limits};
-use shared::mandate_listener::{AddressBook, Admission, Gate, reset_on_close};
-use shared::messages::{DbChannelResolution, DbSessionEnd};
+use shared::mandate_listener::{
+    AddressBook, Admission, Gate, Refusal as TurnedAway, Refusals, Refused, reset_on_close,
+};
+use shared::messages::{AuditEventType, DbChannelResolution, DbSessionEnd};
 use shared::messages::{DbCloseCause, DbMandateAddress, DbTransportResolution, Message};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tracing::{debug, info, warn};
@@ -106,7 +108,7 @@ pub trait Backend: Send + Sync + 'static {
         relative_path: &str,
     ) -> Option<Box<dyn journal::Sink>>;
 
-    /// Send the seal of a journal to vauban-audit.
+    /// Send the seal of a journal, or a refusal, to vauban-audit.
     fn seal(&self, message: Message);
 
     /// Send a report to vauban-web.
@@ -178,6 +180,8 @@ pub struct Listener {
     closing: AtomicBool,
     /// Connections refused at the TCP level, for the tests and the log.
     resets: AtomicU64,
+    /// What is written of those turned away.
+    refusals: Refusals,
     /// What serves a channel. `None`: every channel is refused.
     sql: Option<Sql>,
     /// The live SQL connections, each with the way to stop it.
@@ -252,6 +256,7 @@ impl Listener {
             settings,
             closing: AtomicBool::new(false),
             resets: AtomicU64::new(0),
+            refusals: Refusals::default(),
             sql,
             sessions: Mutex::new(std::collections::HashMap::new()),
             probes: tokio::sync::Semaphore::new(MAX_PROBES),
@@ -432,6 +437,9 @@ impl Listener {
             loop {
                 tick.tick().await;
                 purger.book().purge(unix_now());
+                for line in purger.refusals.due(Instant::now()) {
+                    purger.say_refused(line);
+                }
             }
         });
         info!("sql: accept loop started");
@@ -442,11 +450,13 @@ impl Listener {
                     // Before a single SSH byte: an address no live
                     // mandate was issued to gets a reset, no banner.
                     if !self.permits(ip) {
+                        self.turned_away(ip, TurnedAway::UnknownAddress);
                         self.refuse(stream.as_raw_fd());
                         continue;
                     }
                     let Some(admission) = self.gate.admit(ip) else {
                         debug!("sql: connection bound reached; resetting");
+                        self.turned_away(ip, TurnedAway::TooMany);
                         self.refuse(stream.as_raw_fd());
                         continue;
                     };
@@ -461,6 +471,33 @@ impl Listener {
                 }
             }
         }
+    }
+
+    /// A connection of `ip` was turned away. It is told nothing; the audit log
+    /// is, at a bounded rate.
+    fn turned_away(&self, ip: IpAddr, why: TurnedAway) {
+        if let Some(line) = self.refusals.note(ip, why, Instant::now()) {
+            self.say_refused(line);
+        }
+    }
+
+    fn say_refused(&self, line: Refused) {
+        let reason = line.why.as_str();
+        warn!(ip = ?line.ip, reason, count = line.count, "sql: connections turned away");
+        let details = serde_json::json!({
+            "event": "mandate_refused",
+            "listener": "sql",
+            "reason": reason,
+            "count": line.count,
+        });
+        self.backend.seal(Message::AuditEvent {
+            timestamp: u64::try_from(unix_now()).unwrap_or(0),
+            event_type: AuditEventType::MandateRefused,
+            user_id: None,
+            session_id: None,
+            source_ip: line.ip,
+            details: details.to_string(),
+        });
     }
 
     fn refuse(&self, fd: RawFd) {
@@ -1096,6 +1133,7 @@ impl TransportHandler {
     async fn open(&mut self, secret_hash: [u8; 32]) -> Result<(), ()> {
         let backend = Arc::clone(&self.listener.backend);
         let Some(resolution) = backend.resolve_transport(secret_hash, self.peer_ip).await else {
+            self.listener.turned_away(self.peer_ip, TurnedAway::Secret);
             return Err(());
         };
         // From here a transport row exists. Whatever ends this
@@ -1187,11 +1225,13 @@ impl Handler for TransportHandler {
         // The user name is a constant. Another one is refused without
         // a word to vauban-access, and reads like a wrong secret.
         if user != SSH_USERNAME {
+            self.listener.turned_away(self.peer_ip, TurnedAway::Secret);
             return Ok(Auth::reject());
         }
         // Only the hash goes further. A password that has not the
         // shape of a mandate secret has no hash and is refused here.
         let Some(secret_hash) = hash_secret(password) else {
+            self.listener.turned_away(self.peer_ip, TurnedAway::Secret);
             return Ok(Auth::reject());
         };
         // The connection runs in a task of its own: nothing drops this

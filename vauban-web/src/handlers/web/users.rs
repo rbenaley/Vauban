@@ -445,6 +445,8 @@ pub struct CreateUserWebForm {
     pub username: String,
     pub email: String,
     pub password: String,
+    /// Typed again on the page. A request that does not carry it was not typed.
+    pub password_confirm: Option<String>,
     pub first_name: Option<String>,
     pub last_name: Option<String>,
     pub is_active: Option<String>,
@@ -586,6 +588,16 @@ pub async fn create_user_web(
         validate_password_length(&form.password, state.config.security.password_min_length)
     {
         return flash_redirect(flash.error(msg), "/accounts/users/new");
+    }
+    if form
+        .password_confirm
+        .as_ref()
+        .is_some_and(|again| *again != form.password)
+    {
+        return flash_redirect(
+            flash.error("The two passwords are not the same."),
+            "/accounts/users/new",
+        );
     }
 
     let mut conn = match state.db_pool.get().await {
@@ -1854,7 +1866,7 @@ pub async fn delete_user_web(
 ///   second factor is strictly stronger than re-prompting a possibly-already-
 ///   compromised password, and is forward-compatible with Passkeys/WebAuthn.
 /// - Operators without an enrolled TOTP factor are refused outright with an
-///   actionable link to `/accounts/mfa/setup`. There is no password fallback.
+///   actionable link to `/accounts/mfa`. There is no password fallback.
 /// - Federated accounts (LDAP/SAML/OIDC) refuse the rotation: their password
 ///   lives in the upstream IdP, not in our `users.password_hash` column.
 #[derive(Debug, serde::Deserialize)]

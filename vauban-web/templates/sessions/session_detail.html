@@ -11,9 +11,9 @@
                 <ol class="flex items-center space-x-2 whitespace-nowrap">
                     <li>
                         <a href="/sessions" class="text-gray-400 hover:text-gray-500 dark:text-gray-500 dark:hover:text-gray-400">
-                            <svg class="h-5 w-5 flex-shrink-0" viewBox="0 0 20 20" fill="currentColor">
+                            <svg aria-hidden="true" class="h-5 w-5 flex-shrink-0" viewBox="0 0 20 20" fill="currentColor">
                                 <path fill-rule="evenodd" d="M9.293 2.293a1 1 0 011.414 0l7 7A1 1 0 0117 11h-1v6a1 1 0 01-1 1h-2a1 1 0 01-1-1v-3a1 1 0 00-1-1H9a1 1 0 00-1 1v3a1 1 0 01-1 1H5a1 1 0 01-1-1v-6H3a1 1 0 01-.707-1.707l7-7z" clip-rule="evenodd"/>
-                            </svg>
+                            </svg><span class="sr-only">Sessions</span>
                         </a>
                     </li>
                     <li>
@@ -243,9 +243,19 @@
                     <dt class="text-sm font-medium text-gray-500 dark:text-gray-400">Bytes Received</dt>
                     <dd class="mt-1 text-sm text-gray-900 dark:text-white font-mono">{{ session.bytes_received_display() }}</dd>
                 </div>
+                {# Counted for SFTP only: a terminal is a stream, and nobody knows where a
+                   command of it begins. #}
+                {% if session.session_type == "sftp" %}
                 <div>
-                    <dt class="text-sm font-medium text-gray-500 dark:text-gray-400">Commands Count</dt>
+                    <dt class="text-sm font-medium text-gray-500 dark:text-gray-400">Requests</dt>
                     <dd class="mt-1 text-sm text-gray-900 dark:text-white font-mono">{{ session.commands_count }}</dd>
+                </div>
+                {% endif %}
+                {% endif %}
+                {% if let Some(why) = session.ended_why.as_ref() %}
+                <div class="sm:col-span-2" data-testid="end-reason">
+                    <dt class="text-sm font-medium text-gray-500 dark:text-gray-400">Why it ended</dt>
+                    <dd class="mt-1 text-sm text-gray-900 dark:text-white">{{ why }}</dd>
                 </div>
                 {% endif %}
                 {% if session.mcp_end.is_some() %}

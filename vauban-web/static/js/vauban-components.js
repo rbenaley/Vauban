@@ -332,6 +332,8 @@ function vaubanLiveViewer(screen) {
         state: 'connecting',
         detail: 'Waiting for the session owner\'s page to show the notice...',
         ended: false,
+        // The session itself is over, not only this view of it.
+        sessionOver: false,
         // What is displayed is no longer what the session shows now.
         behind: false,
         duration: '',
@@ -505,6 +507,7 @@ function vaubanLiveViewer(screen) {
                 this.state = 'paused';
                 this.detail = 'The session owner is disconnected. The view resumes when they are back.';
             } else if (msg.type === 'ended') {
+                this.sessionOver = msg.cause === 'session_ended';
                 this.finish(typeof msg.message === 'string' ? msg.message : '');
             }
         },
@@ -1061,6 +1064,9 @@ function vaubanRdpViewer(sessionId) {
         _avc444Pending: {},
         _avc444Chain: Promise.resolve(),
         _avc444Failures: 0,
+        // The connection is over, and why when another than this user ended it.
+        ended: false,
+        endedWhy: '',
         desktopWidth: 1280,
         desktopHeight: 720,
         _lastMouseSend: 0,
@@ -1297,6 +1303,8 @@ function vaubanRdpViewer(sessionId) {
                             self.avc444 = !!msg.avc444 && !!self._avc444;
                             console.log('[RDP] Server confirmed H.264 video mode' +
                                 (self.avc444 ? ' (AVC444)' : ''));
+                        } else if (msg.ended) {
+                            self.endedWhy = msg.ended;
                         } else if (msg.error) {
                             self.error = msg.error;
                         }
@@ -1322,6 +1330,7 @@ function vaubanRdpViewer(sessionId) {
 
             this.ws.onclose = function (event) {
                 self.connected = false;
+                self.ended = true;
                 self.clearObservationNotice();
                 // 4401 = login session expired mid-session. Bounce to
                 // /login. Admin termination / user disconnect use 1000
@@ -2033,6 +2042,7 @@ document.addEventListener('alpine:init', function () {
             sessionId: sessionId,
             status: 'disconnected',
             statusText: 'Disconnected',
+            endedWhy: '',
             term: null,
             ws: null,
             fitAddon: null,
@@ -2158,6 +2168,9 @@ document.addEventListener('alpine:init', function () {
                             if (msg.error) {
                                 self.term.write('\r\n\x1b[31mError: ' + msg.error + '\x1b[0m\r\n');
                             }
+                            if (msg.ended) {
+                                self.endedWhy = msg.ended;
+                            }
                         } catch (e) {
                             self.term.write(event.data);
                         }
@@ -2165,9 +2178,13 @@ document.addEventListener('alpine:init', function () {
                 };
 
                 this.ws.onclose = function (event) {
-                    self.setStatus('disconnected', 'Disconnected');
+                    // Another than this user ended it: the server said why.
+                    self.setStatus('disconnected', self.endedWhy || 'Disconnected');
                     self.clearObservationNotice();
                     self.term.write('\r\n\x1b[31mConnection closed.\x1b[0m\r\n');
+                    if (self.endedWhy) {
+                        self.term.write('\x1b[31m' + self.endedWhy + '\x1b[0m\r\n');
+                    }
 
                     // 4401 = login session expired mid-session (server-side
                     // re-validation). Bounce to /login like the HTTP path.

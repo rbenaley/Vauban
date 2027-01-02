@@ -222,6 +222,29 @@ async fn a_vault_outage_writes_nothing_and_blocks_only_new_secrets() {
     assert_eq!(left, 0);
 }
 
+/// BUG-25: a gateway SQL assets go through is refused for that, with its
+/// credentials or without: sent again with them, it would be refused anyway.
+#[tokio::test]
+#[serial]
+async fn attack_moving_a_gateway_in_use_is_rejected() {
+    let mut s = scene().await;
+    let gateway = s.key.created(ssh("gw-in-use")).await;
+    pin(&mut s.conn, &gateway).await;
+    let mut sql = postgres();
+    sql["db_route_mode"] = json!("ssh_tls");
+    sql["db_gateway_asset_uuid"] = json!(gateway);
+    s.key.created(sql).await;
+    for change in [
+        json!({ "port": 2222 }),
+        json!({ "hostname": "evil.contoso.com" }),
+        json!({ "port": 2222, "credentials": { "password": PASSWORD } }),
+    ] {
+        let (status, said) = s.key.put(&gateway, change.clone()).await;
+        assert_eq!(status, 409, "{change}: {said}");
+        assert!(said.to_string().contains("gateway"), "{change}: {said}");
+    }
+}
+
 /// Each field that redirects an asset, alone, on an asset that holds a
 /// secret.
 #[tokio::test]

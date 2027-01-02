@@ -7,6 +7,7 @@ pub mod browser_tz;
 pub mod client_addr;
 pub mod cors;
 pub mod csrf;
+pub mod error_page;
 pub mod flash;
 pub mod ip_acl;
 pub mod permissions;

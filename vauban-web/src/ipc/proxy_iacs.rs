@@ -537,6 +537,7 @@ impl ProxyIacsClient {
                     .map(|s| s.config.recording.storage_path.as_str())
                     .unwrap_or("");
                 if let Some(pool) = self.db_pool.lock().await.as_ref() {
+                    count_tunnel(pool, &session_id, bytes_in, bytes_out).await;
                     match persist_tunnel_closed(pool, &session_id, iacs_recording, storage_path)
                         .await
                     {
@@ -917,6 +918,32 @@ pub async fn persist_tunnel_closed(
             .map_err(AppError::Database)?
     };
     Ok(updated > 0)
+}
+
+/// Write what a tunnel carried, whoever ended it: one an operator cut is
+/// already closed in the database, and carried as much.
+async fn count_tunnel(pool: &DbPool, session_id: &str, bytes_in: u64, bytes_out: u64) {
+    use crate::models::session::SessionType;
+    use crate::schema::proxy_sessions::dsl as ps;
+    use diesel::ExpressionMethods as _;
+    use diesel_async::RunQueryDsl as _;
+    let counted = async {
+        let session = uuid::Uuid::parse_str(session_id).map_err(|e| e.to_string())?;
+        let mut conn = pool.get().await.map_err(|e| e.to_string())?;
+        diesel::update(ps::proxy_sessions)
+            .filter(ps::uuid.eq(session))
+            .filter(ps::session_type.eq(SessionType::IacsTunnel))
+            .set((
+                ps::bytes_received.eq(i64::try_from(bytes_in).unwrap_or(i64::MAX)),
+                ps::bytes_sent.eq(i64::try_from(bytes_out).unwrap_or(i64::MAX)),
+            ))
+            .execute(&mut conn)
+            .await
+            .map_err(|e| e.to_string())
+    };
+    if let Err(e) = counted.await {
+        warn!(session_id = %session_id, error = %e, "iacs_tunnel: bytes not counted");
+    }
 }
 
 #[cfg(test)]

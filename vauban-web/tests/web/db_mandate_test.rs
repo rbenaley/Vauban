@@ -1820,6 +1820,35 @@ async fn sql_connection_end_decides_the_status_of_its_row() {
     }
 }
 
+/// BUG-21: a connection an operator ended is already closed when its proxy says
+/// what it carried. It is counted, and nothing else of its row changes.
+#[tokio::test]
+#[serial]
+async fn sql_connection_ended_by_an_operator_is_counted() {
+    use shared::messages::DbSessionEnd;
+    use vauban_web::schema::proxy_sessions as ps;
+    let app = TestApp::spawn_database().await;
+    let mut conn = app.get_conn().await;
+    let f = Fixture::new(&mut conn, app, "db_sess_cut", "mysql", &["mysql"]).await;
+    let mandate = f.mandate(app).await;
+    let transport = open_tunnel(&mut conn, mandate).await;
+    let session = sql_connection_row(&mut conn, mandate, transport, "mysql").await;
+    db_mandate::on_proxy_event(&app.app_state, opened(session)).await;
+    diesel::update(ps::table.filter(ps::uuid.eq(session)))
+        .set((
+            ps::status.eq("terminated"),
+            ps::termination_reason.eq("user_terminated"),
+        ))
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    let end = closed(session, DbSessionEnd::Terminated, 7, 9);
+    db_mandate::on_proxy_event(&app.app_state, end).await;
+    let (status, _, _, received, sent, reason) = session_state(&mut conn, session).await;
+    assert_eq!((status.as_str(), received, sent), ("terminated", 7, 9));
+    assert_eq!(reason.as_deref(), Some("user_terminated"));
+}
+
 /// The proxy names a session identifier. It can only touch the open
 /// row of a SQL connection: not a session of another protocol, not an
 /// identifier that is no row, not text that is no identifier.

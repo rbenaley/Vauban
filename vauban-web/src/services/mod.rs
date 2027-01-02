@@ -79,6 +79,7 @@ pub mod rule_revoke;
 pub mod secret_access;
 pub mod session_access;
 pub mod session_activity;
+pub mod session_end;
 pub mod session_history;
 pub mod session_lifecycle;
 pub mod session_limits;

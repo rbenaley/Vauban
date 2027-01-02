@@ -119,14 +119,17 @@ catalogues show the same SQL identity.
 4. Wait until **Open the tunnel before** has passed. Open a third
    console in the same tunnel: expect success, no code asked.
 5. Close the tunnel. Reopen it with the same secret: expect
-   `Permission denied`.
+   `Permission denied`, or a connection closed at once when no other
+   access of this address may be opened any more.
 6. U1 gets a new SQL access to the same asset while a tunnel of the
    previous one is open: the old tunnel goes on and stays listed;
    the old secret opens nothing.
 7. U1 revokes the access in **SQL access**: expect the tunnel and
    its SQL connections to close within seconds.
-8. From W2, with a valid secret requested from W1: expect
-   `Permission denied`.
+8. From W2, with a valid secret requested from W1: expect the
+   connection closed at once, before any SSH exchange. The client is
+   told nothing more, on purpose. The audit log has a `MandateRefused`
+   line with the address of W2 and the reason `unknown_address`.
 
 ## C -- Transports
 

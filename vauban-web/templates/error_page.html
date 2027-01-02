@@ -1,0 +1,22 @@
+<!DOCTYPE html>
+<html lang="en" class="{{ vauban.theme }}">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>{{ title }} - {{ vauban.brand_name }}</title>
+    {# Nothing but the style: a page of refusal asks nothing of the server. #}
+    <link rel="stylesheet" href="/static/css/vauban.css">
+    <script src="/static/js/vendor/tailwindcss.js"></script>
+    <script src="/static/js/tailwind-config.js"></script>
+</head>
+<body class="min-h-screen bg-gray-100 dark:bg-gray-900 text-gray-900 dark:text-gray-100">
+    <main class="mx-auto flex min-h-screen max-w-xl flex-col items-center justify-center px-4 py-12 text-center">
+        <p class="font-mono text-sm text-gray-500 dark:text-gray-400">{{ status }}</p>
+        <h1 class="mt-2 text-xl font-bold sm:text-2xl lg:text-3xl">{{ title }}</h1>
+        <p class="mt-4 max-w-full break-words text-sm text-gray-700 dark:text-gray-300" data-testid="error-sentence">{{ sentence }}</p>
+        <a href="/" class="mt-8 inline-flex items-center rounded-md bg-vauban-600 px-4 py-2 text-sm font-semibold text-white hover:bg-vauban-500 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-vauban-600">
+            Back to {{ vauban.brand_name }}
+        </a>
+    </main>
+</body>
+</html>

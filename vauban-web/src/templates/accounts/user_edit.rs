@@ -38,7 +38,7 @@ pub struct UserEditTemplate {
     /// Whether the OPERATOR (the currently logged-in user looking at this
     /// page) has a usable TOTP factor enrolled. When `false`, password
     /// rotation and user deletion are disabled in the UI with a banner
-    /// linking to `/accounts/mfa/setup`. The handler enforces the same
+    /// linking to `/accounts/mfa`. The handler enforces the same
     /// rule server-side (see `crate::auth::step_up`).
     pub auth_user_has_mfa: bool,
 }

@@ -28,9 +28,7 @@
         </div>
     </div>
     {% else %}
-    <div class="bg-white dark:bg-gray-800 shadow rounded-lg overflow-hidden"
-         hx-ext="ws"
-         ws-connect="/ws/notifications">
+    <div class="bg-white dark:bg-gray-800 shadow rounded-lg overflow-hidden">
         <ul role="list" class="divide-y divide-gray-200 dark:divide-gray-700" id="admin-sessions-list">
             {% for session in sessions %}
             <li id="admin-session-row-{{ session.uuid }}" class="px-4 py-4 sm:px-6">

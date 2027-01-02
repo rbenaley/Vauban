@@ -77,10 +77,14 @@ async fn e2e_the_page_of_an_ended_visit_says_why() {
     let html = page(app, &user.token, uuid).await;
     assert!(html.contains("Ended by its own user") && !html.contains(did));
 
-    // The other protocols keep their page.
+    // The other protocols say why too, and have no decision. A terminal is a
+    // stream: nobody counted its commands.
     end(app, uuid, "ssh", None, cut).await;
     let html = page(app, &user.token, uuid).await;
-    assert!(html.contains("Commands Count") && !html.contains("Why it ended"));
+    for expected in ["Bytes Sent", "Why it ended", "Access was withdrawn"] {
+        assert!(html.contains(expected), "{expected}");
+    }
+    assert!(!html.contains("Commands Count") && !html.contains(did));
     test_db::cleanup(&mut conn).await;
 }
 

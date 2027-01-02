@@ -59,6 +59,15 @@
          hx-target="#approvals-list-container"
          hx-swap="outerHTML">
     </div>
+    {# The throttle drops what follows the first event: this one reloads once more
+       after the last. One element cannot carry both. #}
+    <div id="approval-ws-trigger-last" class="hidden"
+         hx-get="/sessions/approvals{% if let Some(s) = status_filter.as_ref() %}?status={{ s }}{% endif %}"
+         hx-trigger="htmx:wsAfterMessage[detail.message&&(detail.message.indexOf('access_request')>-1||detail.message.indexOf('request_approved')>-1||detail.message.indexOf('request_rejected')>-1||detail.message.indexOf('request_expired')>-1||detail.message.indexOf('request_cancelled')>-1||detail.message.indexOf('request_revoked')>-1||detail.message.indexOf('request_duration_updated')>-1)] from:body delay:1200ms"
+         hx-select="#approvals-list-container"
+         hx-target="#approvals-list-container"
+         hx-swap="outerHTML">
+    </div>
 
     {% if !own_pending.is_empty() %}
     <!-- Operator's own pending requests, read-only (separation of duties) -->
@@ -103,7 +112,7 @@
     <div id="approvals-list-container" class="bg-white dark:bg-gray-800 shadow rounded-lg overflow-hidden">
         {% if !own_pending.is_empty() || !approvals.is_empty() %}
         <div class="px-4 py-3 sm:px-6 border-b border-gray-200 dark:border-gray-700 bg-gray-50 dark:bg-gray-900/40">
-            <h3 class="text-sm font-semibold text-gray-700 dark:text-gray-200">Awaiting your decision</h3>
+            <h3 class="text-sm font-semibold text-gray-700 dark:text-gray-200">{% if status_filter.as_deref() == Some("pending") %}Awaiting your decision{% else %}All requests{% endif %}</h3>
         </div>
         {% endif %}
         {% if !approvals.is_empty() %}

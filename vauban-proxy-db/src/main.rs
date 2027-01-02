@@ -159,7 +159,7 @@ impl Backend for IpcBackend {
     fn seal(&self, message: Message) {
         match self.audit_tx.as_ref() {
             Some(audit_tx) if audit_tx.send(message).is_ok() => {}
-            _ => warn!("journal seal dropped: no writer to vauban-audit"),
+            _ => warn!("journal seal or refusal dropped: no writer to vauban-audit"),
         }
     }
 

@@ -48,18 +48,11 @@ impl MyRequestItem {
     /// User-friendly label for display (avoids raw DB statuses).
     /// Kept in lock-step with `status_vocab::MY_REQUESTS`.
     pub fn status_label(&self) -> &str {
-        match self.status.as_str() {
-            "pending" => "Pending",
-            "approved" => "Approved",
-            "rejected" => "Rejected",
-            "revoked" => "Revoked",
-            "cancelled" => "Cancelled",
-            "expired" => "Expired",
-            "active" => "Connected",
-            "disconnected" => "Completed",
-            "terminated" => "Terminated",
-            _ => "Unknown",
-        }
+        crate::services::status_vocab::MY_REQUESTS
+            .entries
+            .iter()
+            .find(|(value, _)| *value == self.status)
+            .map_or("Unknown", |(_, label)| label)
     }
 
     pub fn is_pending(&self) -> bool {

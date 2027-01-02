@@ -25,7 +25,7 @@ async fn get_user_uuid(conn: &mut AsyncPgConnection, user_id: i32) -> Uuid {
 // =============================================================================
 
 #[tokio::test]
-async fn test_fallback_route_redirects_to_home() {
+async fn test_an_unknown_address_is_not_found() {
     let app = TestApp::spawn().await;
     let mut conn = app.get_conn().await;
 
@@ -44,13 +44,9 @@ async fn test_fallback_route_redirects_to_home() {
         .add_header(COOKIE, format!("access_token={}", token))
         .await;
 
-    // Should redirect to home page
-    assert_status(&response, 303);
-    let location = response
-        .headers()
-        .get("location")
-        .and_then(|v| v.to_str().ok());
-    assert_eq!(location, Some("/"));
+    // Said, and not taken for the home page.
+    assert_status(&response, 404);
+    assert!(response.headers().get("location").is_none());
 }
 
 #[tokio::test]
@@ -88,8 +84,8 @@ async fn test_fallback_route_with_random_path() {
             .and_then(|v| v.to_str().ok());
 
         assert!(
-            status == 303 && location == Some("/"),
-            "Path {} should redirect to /, got status {} location {:?}",
+            status == 404 && location.is_none(),
+            "Path {} should not be found, got status {} location {:?}",
             path,
             status,
             location
@@ -101,13 +97,13 @@ async fn test_fallback_route_with_random_path() {
 async fn test_fallback_route_unauthenticated() {
     let app = TestApp::spawn().await;
 
-    // Even without auth, random paths should redirect to /
+    // The same without a login: it tells nothing of what exists.
     let response = app.server.get("/random-path-no-auth").await;
 
     let status = response.status_code().as_u16();
     assert!(
-        status == 303,
-        "Unauthenticated access to unknown path should redirect, got {}",
+        status == 404,
+        "Unauthenticated access to an unknown path is not found, got {}",
         status
     );
 }

@@ -41,6 +41,13 @@ amendment.
 `{uuid}.mp4.blake3` via `Path::with_added_extension("blake3")`
 (`shared::recording_paths::delete_recording_storage_path`).
 
+**Amended:** 31 December 2026 (crates 1.0.0-rc.1, no version bump): §6.1, the
+files of every recording are compared with a seal kept away from them each time
+they are read; §6, the digest of an RDP segment is the one of its file; §8, one
+pass of the hydrator no longer stops at the recordings it cannot finalize, and a
+refusal is no longer a missing file; §11, each deletion is in the audit log and
+the quota stops as soon as it is met.
+
 ---
 
 ## Table of Contents
@@ -301,6 +308,7 @@ older recordings.
 | `DbRecordingEnd` (seal stats, `partial` flag) | proxy-db -> audit | SQL journal seal; the journal is proxy FD write |
 | `DbSessionRecorded` | proxy-db -> web | Where the journal of a SQL connection is, sent before the connection serves anything, so the session row names its journal whatever ends it |
 | `IacsRecordingChannelStart`, `IacsRecordingData`, `IacsRecordingChannelEnd`, `IacsRecordingSessionEnd` | proxy-iacs -> audit | IACS recording control + payload |
+| `RecordingSealed` | audit -> web | The digests of a recording, once its line is in the audit log (§6.1) |
 | `IacsRecordingDataAck` | audit -> proxy-iacs | Per-batch durability ack (gates relay forward) |
 
 All variants travel on the existing bincode-serialized IPC pipes
@@ -780,7 +788,7 @@ the protocol:
 
 | Pipeline | Per-unit hash | Aggregate exposed in `recording_blake3` |
 |----------|---------------|-----------------------------------------|
-| RDP | One BLAKE3 per fMP4 segment (over raw Annex-B NAL data, before AVCC conversion) | `BLAKE3(concat(ASCII hex bytes of every segment hash, in segment order))` |
+| RDP | One BLAKE3 per fMP4 segment, over the file (`"digest_of": "file"` in `meta.json`; without that field the recording is older and its digests are those of the Annex-B pictures, which a file cannot be compared with) | `BLAKE3(concat(ASCII hex bytes of every segment hash, in segment order))` |
 | SSH | One BLAKE3 over the full `.cast` (header + every event line) | Same single digest |
 | IACS | One BLAKE3 per `.pcap.gz` (computed by audit after gzip + fdatasync, before unlink) | `BLAKE3(concat(ASCII hex bytes of every channel hash, in channel order))` |
 | SFTP | One BLAKE3 over the full `session.sftp.jsonl` (header + every line), computed by the proxy while writing | Same single digest |
@@ -791,6 +799,55 @@ verifier with only `meta.json` and the artefacts can recompute and
 compare in linear time without any side-channel. BLAKE3 was chosen
 for the speed (>1 GB/s on a single core) and the streaming API
 (no buffering required).
+
+### 6.1 The seal
+
+The digests of `meta.json` lie next to the files they describe: who can write in
+that folder changes them together. So they are kept in two other places.
+
+1. `vauban-audit` writes `meta.json` from what the proxy said when it closed the
+   files, and hashes it too. It writes a `RecordingSealed` line in its own log
+   (each digest when there are 64 files or fewer, and always the digest of their
+   list), then tells `vauban-web` (`Message::RecordingSealed`). No other service
+   may write that line. A line the log refuses is tried again every 5 seconds,
+   and `vauban-web` is not told before.
+2. `vauban-web` keeps them in `recording_seals`, one row per file, with
+   `sealed_by = 'audit'`.
+
+Every reading goes through `services/recording_evidence.rs`: page, player,
+download, ZIP, journals, Inspect Capture. The file is hashed whole and compared
+before the first byte leaves, and again while it is sent, so that one changed in
+between never arrives complete. A piece of a video (`Range`) is given once its
+whole segment was compared, and ends only if the segment was not touched
+meanwhile; a segment compared is remembered by its inode, its size and its
+status change time, which who writes in a file cannot set.
+
+| What is found | What is done |
+|---|---|
+| The file is what was sealed | Shown. *Verified* |
+| The file or `meta.json` differs, or two seals disagree | Nothing of the recording is shown (409), a critical `RecordingAltered` line is written once, and the recording stays marked even when the file is put back |
+| The audit log refuses that line | Refused all the same, by every later reading, each of which says it again until the log has it |
+| A file that is not in the seal | 404 |
+| No word of the audit (service stopped for long) | The digests of the folder, kept as the recording is indexed, seconds after the session ended: *Unchanged since Vauban first read the files*, and no more than that |
+| A recording of before `recording_seals` | The same, kept the first time it is read, if they agree with the digest indexed when the session ended. Indexed and without a readable `meta.json`, it is refused |
+| No `meta.json` and no seal | Shown as *Not verified*: its proxy did not close it |
+
+MCP visits keep a table of their own (`mcp_recording_seals`), filled by the MCP
+proxy. Answers that carry a part of a recording are `no-store`.
+
+A session has one folder: the supervisor leases its files only in the one of its
+first lease. A proxy cannot have a second seal written, under another month, for
+a recording that is over.
+
+The size that counts for the quota is the one the files take, not the one the
+proxy said.
+
+**What this does not stop.** Who can write in the database changes the seals
+too; the audit log still has them, and `vauban-audit verify` checks it with the
+key the operator keeps. Who runs as `root` on the host can change a file while it
+is read, through a shared memory map, without its dates telling it at once: the
+next whole reading sees it.
+
 
 ---
 
@@ -905,13 +962,21 @@ Every UPDATE is gated by `WHERE recording_finalized_at IS NULL`, so
 double-enqueues are silent no-ops -- the hydrator is idempotent by
 construction.
 
+A scan looks at ended sessions only: a tunnel open for hours has its folder from
+the start and its seal at the end. It reads `hydration_batch_size` rows, and the
+next one begins after the last of them, so that recordings which cannot be
+finalized do not hide the others. Before it, `recording_hydrator::place` writes
+where the recording of an ended session is when nobody did (a session closed by
+the periodic cleanup). The size indexed is the one the files take.
+
 ### 8.3 Failure Modes
 
 | Condition | Hydrator action | UI surface |
 |-----------|-----------------|------------|
 | `meta.json` missing within `hydration_missing_meta_grace_secs` (default 300 s) | DEBUG `skipped_missing_meta`; row stays unfinalized; next bootstrap or cron retries | "Integrity metadata pending finalization" |
 | `meta.json` missing past grace | WARN once; `recording_finalized_at = NOW()` with NULL columns | "Integrity metadata unavailable" |
-| `meta.json` corrupt | ERROR; same NULL-finalize pattern | "Integrity metadata unavailable" |
+| `meta.json` refused (too many open files, disk error, not a regular file) | Logged; the row stays pending and the next scan looks again | "Integrity metadata pending finalization" |
+| `meta.json` corrupt, or larger than 8 MiB | ERROR; same NULL-finalize pattern | "Integrity metadata unavailable" |
 | Legacy flat `.mp4` (`recording_path` does not end with `/`) | INFO once; `recording_format = 'fmp4-flat'`; never retried | "Integrity metadata unavailable" |
 | Supervisor down (dev mode) | Hydrator short-circuits; bootstrap and cron skipped; logged at boot | "Integrity metadata pending finalization" indefinitely |
 
@@ -1018,6 +1083,10 @@ After `gunzip`, every IACS PCAP is directly Wireshark-compatible:
 Modbus/TCP, OPC-UA Binary, S7, EtherNet/IP all dissect natively
 thanks to the synthetic L3/L4 layer.
 
+No answer that carries a part of a recording is kept by the browser
+(`Cache-Control: no-store`), and a recording whose files changed answers 409
+(§6.1).
+
 ---
 
 ## 11. Retention
@@ -1046,6 +1115,11 @@ delete_recording_storage_path`). The same transaction clears all
 `proxy_sessions` row remains for session audit. Configuration is
 TOML-only (`[recording].retention_*`) -- no web UI or API knob.
 Operational runbook: [recording_retention.md](../runbooks/recording_retention.md).
+
+Each deletion writes a `RecordingDeleted` line: the session, why (`age` or
+`quota`), when it ended, the digest and the bytes freed. The deletion does not
+wait for it, and the line is sent again until it is written. The quota deletes
+the oldest recordings and stops as soon as the total is under the limit.
 
 ---
 

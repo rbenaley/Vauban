@@ -2748,6 +2748,8 @@ async fn create_app(state: AppState) -> Result<Router, AppError> {
     let http_app = web_routes
         .layer(cors)
         .merge(api_routes)
+        // Inside every layer below: its answer has their headers too.
+        .fallback(handlers::web::fallback_handler)
         // Innermost: what runs to its end is the action on MCP itself, once
         // the caller is known and allowed in.
         .layer(axum::middleware::from_fn_with_state(
@@ -2757,17 +2759,17 @@ async fn create_app(state: AppState) -> Result<Router, AppError> {
         .layer(common_layers.layer(TimeoutLayer::with_status_code(
             axum::http::StatusCode::REQUEST_TIMEOUT,
             std::time::Duration::from_secs(30),
-        )));
+        )))
+        // Outermost: the refusals of every layer are pages for a person.
+        .layer(axum::middleware::from_fn(
+            middleware::error_page::error_page_middleware,
+        ));
 
     // Hop 2. Outside common_layers: no cookie, CSRF, auth or Casbin.
     let mcp_bare = handlers::mcp_relay::mcp_bare_router(&state);
 
     // Merge all routes
-    let app = ws_app
-        .merge(http_app)
-        .merge(mcp_bare)
-        .fallback(handlers::web::fallback_handler)
-        .with_state(state);
+    let app = ws_app.merge(http_app).merge(mcp_bare).with_state(state);
 
     Ok(app)
 }

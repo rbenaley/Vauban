@@ -401,6 +401,56 @@ are gone are counted as *lost*.
 **Pass:** the oldest recordings go until the total is under the limit, and not
 one more. The audit log has one `RecordingDeleted` line for each.
 
+## 10. Pages, lists and counters
+
+### 10.1 Addresses and refusals
+
+1. As a plain user, open `/nothing-here`, then `/accounts/users`.
+2. Ask for the same with `curl` and the same cookie.
+
+**Pass:** 1 shows a page (404, 403) with a sentence and a link home. 2 gives JSON
+with the same status.
+
+### 10.2 A session an operator ends
+
+1. Open an SSH session and an RDP session as a user. Type a few commands.
+2. As an operator, watch one, then end both with **Disconnect Session**.
+
+**Pass:** the user reads *An operator ended this session.*, and there is no
+**Disconnect** button any more. The view of the operator offers no **Watch
+again**. The page of each session says why it ended and shows the bytes that
+went through. No number of commands is shown for SSH and RDP.
+
+### 10.3 A mandate used from elsewhere (*security*)
+
+1. Get an SFTP access from one machine, and use its secret from another one.
+
+**Pass:** the connection is closed before any SSH exchange. The audit log has a
+`MandateRefused` line with the address of the second machine.
+
+### 10.4 Lists
+
+1. In **Sessions**, filter on MCP, then on *Failed*. In **Recordings**, on MCP.
+2. Open **My requests** with more than 30 requests.
+3. Open **Active sessions** and look at the network panel of the browser.
+
+**Pass:** each row of a list can be found with a filter, and the number in the
+tab is the one below the list. One `/ws/notifications` and one
+`/ws/sessions/active` are open.
+
+### 10.5 Dashboard
+
+**Pass:** the *unrecorded sessions* anomaly does not appear for requests that
+were refused, expired or never connected. The version is at the bottom of the
+side menu.
+
+### 10.6 Small screen
+
+1. At 375 px: the pages of 10.1, a recording, the form of a user, an access rule
+   and an asset.
+
+**Pass:** nothing is wider than the screen.
+
 ## Related
 
 - [Adversarial review](adversarial_review.md)

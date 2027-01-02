@@ -685,6 +685,17 @@ pub async fn update_asset(
         .unwrap_or_else(|| existing.hostname.clone());
     let new_port = request.port.unwrap_or(existing.port);
 
+    // A gateway in use, before what its credentials would become: sent again
+    // with them, the request would be refused for this. Checked again as it is
+    // written.
+    if existing.asset_type == AssetType::Ssh
+        && (new_hostname != existing.hostname || new_port != existing.port)
+        && let Err(e) =
+            provision_scope::refuse_gateway_with_dependents(&mut conn, existing.id, caller).await
+    {
+        return e.into_response();
+    }
+
     // RDP NLA settings, validated on the EFFECTIVE (mode, hostname,
     // domain) after this update: the stored mode still binds when the
     // request only changes the hostname. Same service as the web form.

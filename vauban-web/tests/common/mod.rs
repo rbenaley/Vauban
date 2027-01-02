@@ -2411,6 +2411,7 @@ pub fn build_test_router(state: AppState) -> Router {
         .route("/htmx/empty", get(handlers::web::htmx_empty))
         // Dashboard home
         .route("/", get(handlers::web::dashboard_home))
+        .route("/dashboard", get(handlers::web::dashboard_home))
         // Admin dashboard (handler-gated on perms.admin_view; the
         // bac_gate_matrix_test drives the 403 / anonymous contracts)
         .route("/admin", get(handlers::web::dashboard_admin))
@@ -2473,6 +2474,9 @@ pub fn build_test_router(state: AppState) -> Router {
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             middleware::ip_acl::ip_acl_middleware,
+        ))
+        .layer(axum::middleware::from_fn(
+            middleware::error_page::error_page_middleware,
         ))
         .merge(vauban_web::handlers::mcp_relay::mcp_bare_router(&state))
         .with_state(state)

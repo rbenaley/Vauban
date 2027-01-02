@@ -153,7 +153,7 @@ pub async fn session_list(
             users::username,
             proxy_sessions::created_at,
         ))
-        .order(proxy_sessions::created_at.desc())
+        .order((proxy_sessions::created_at.desc(), proxy_sessions::id.desc()))
         .limit(window.limit_i64())
         .offset(window.offset_i64())
         .load(&mut conn)
@@ -522,6 +522,15 @@ pub async fn session_detail(
         ),
     );
 
+    // SFTP and SQL rows hold a sentence, the others a code.
+    let ended_why = s_ended_why.filter(|_| s_session_type != "mcp").map(|why| {
+        if why.contains(' ') {
+            why
+        } else {
+            crate::services::access_decision::reason_label(&why).to_string()
+        }
+    });
+
     let session = SessionDetail {
         id: s_id,
         uuid: s_uuid.to_string(),
@@ -555,6 +564,7 @@ pub async fn session_detail(
         connected_at_raw: s_connected_at,
         disconnected_at_raw: s_disconnected_at,
         mcp_end,
+        ended_why,
     };
 
     let base = BaseTemplate::new(format!("Session #{}", s_id), user.clone(), browser_tz.0)
@@ -697,7 +707,7 @@ pub async fn recording_list(
             proxy_sessions::recording_segment_count,
             proxy_sessions::recording_lossy,
         ))
-        .order(proxy_sessions::created_at.desc())
+        .order((proxy_sessions::created_at.desc(), proxy_sessions::id.desc()))
         .limit(window.limit_i64())
         .offset(window.offset_i64())
         .load(&mut conn)
@@ -1098,7 +1108,7 @@ pub async fn approval_list(
             proxy_sessions::status,
             proxy_sessions::max_session_duration,
         ))
-        .order(proxy_sessions::created_at.desc())
+        .order((proxy_sessions::created_at.desc(), proxy_sessions::id.desc()))
         .limit(window.limit_i64())
         .offset(window.offset_i64())
         .load(&mut conn)
@@ -1174,7 +1184,7 @@ pub async fn approval_list(
                     proxy_sessions::status,
                     proxy_sessions::max_session_duration,
                 ))
-                .order(proxy_sessions::created_at.desc())
+                .order((proxy_sessions::created_at.desc(), proxy_sessions::id.desc()))
                 .limit(50)
                 .load(&mut conn)
                 .await
@@ -2925,10 +2935,6 @@ pub async fn my_requests(
 
     let page = parse_page(&params);
 
-    // Closed vocabulary of the self-service JIT lifecycle: single
-    // source of truth for the row filter AND the select options.
-    let statuses = crate::services::status_vocab::MY_REQUESTS.values();
-
     // Live filters (issue #28 pattern), independent per tab:
     // `search` / `status` drive the Access list (SQL), `ews_search` /
     // `ews_state` drive the EWS list (in-memory). The status select is
@@ -2944,7 +2950,6 @@ pub async fn my_requests(
         .inner_join(schema_assets::table)
         .filter(proxy_sessions::user_id.eq(user_id))
         .filter(proxy_sessions::justification.is_not_null())
-        .filter(proxy_sessions::status.eq_any(&statuses))
         .into_boxed();
     if let Some(ref search) = search_filter {
         let pattern = crate::db::like_contains(search);
@@ -2988,7 +2993,6 @@ pub async fn my_requests(
             .left_join(users::table.on(users::id.nullable().eq(proxy_sessions::approved_by_id)))
             .filter(proxy_sessions::user_id.eq(user_id))
             .filter(proxy_sessions::justification.is_not_null())
-            .filter(proxy_sessions::status.eq_any(&statuses))
             .into_boxed();
         if let Some(ref search) = search_filter {
             let pattern = crate::db::like_contains(search);
@@ -3022,7 +3026,7 @@ pub async fn my_requests(
                     proxy_sessions::decision_by_id,
                 ),
             ))
-            .order(proxy_sessions::created_at.desc())
+            .order((proxy_sessions::created_at.desc(), proxy_sessions::id.desc()))
             .limit(window.limit_i64())
             .offset(window.offset_i64())
             .load(&mut conn)

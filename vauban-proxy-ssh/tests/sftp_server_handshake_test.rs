@@ -6,7 +6,7 @@ mod sftp_support;
 use russh::ChannelMsg;
 use russh::keys::PrivateKeyWithHashAlg;
 use sftp_support::*;
-use shared::messages::SftpCloseCause;
+use shared::messages::{Message, SftpCloseCause};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -64,6 +64,34 @@ async fn attack_unknown_address_gets_no_banner() {
     assert_eq!(bench.listener.resets(), 1);
     assert_eq!(bench.listener.admitted(), 0);
     assert!(bench.backend.calls().is_empty(), "nothing behind was asked");
+    // The client is told nothing, and the operator can read it.
+    let from = Some(bench.addr.ip());
+    assert_eq!(refused(&bench), [("unknown_address".into(), from)]);
+    // Once for all those of a minute.
+    assert_eq!(banner_len(bench.addr).await, 0);
+    assert_eq!(refused(&bench).len(), 1);
+}
+
+/// The reason of each refusal in the audit log, with its address.
+fn refused(bench: &Bench) -> Vec<(String, Option<std::net::IpAddr>)> {
+    let audited = bench.backend.recordings.lock().unwrap();
+    let reason = |m: &Message| match m {
+        Message::AuditEvent {
+            event_type: shared::messages::AuditEventType::MandateRefused,
+            source_ip,
+            details,
+            ..
+        } => {
+            let said: serde_json::Value = serde_json::from_str(details).unwrap();
+            assert_eq!(
+                (&said["listener"], &said["count"]),
+                (&"sftp".into(), &1.into())
+            );
+            Some((said["reason"].as_str().unwrap().to_string(), *source_ip))
+        }
+        _ => None,
+    };
+    audited.iter().filter_map(reason).collect()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -248,6 +276,8 @@ async fn attack_wrong_username_is_rejected_like_wrong_secret() {
         std::mem::discriminant(&wrong_secret)
     );
     assert!(bench.backend.opened().is_empty());
+    let from = Some(bench.addr.ip());
+    assert_eq!(refused(&bench), [("secret_refused".into(), from)]);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

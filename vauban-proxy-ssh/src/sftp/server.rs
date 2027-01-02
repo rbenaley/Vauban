@@ -24,7 +24,7 @@ use std::net::IpAddr;
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use russh::keys::PrivateKey;
 use russh::server::{
@@ -34,7 +34,10 @@ use russh::server::{
 use russh::{
     Channel, ChannelId, ChannelMsg, ChannelOpenFailure, Disconnect, MethodKind, MethodSet,
 };
-use shared::messages::{Message, SftpCloseCause, SftpMandateAddress, SftpMandateResolution};
+use shared::mandate_listener::{Refusal, Refusals, Refused};
+use shared::messages::{
+    AuditEventType, Message, SftpCloseCause, SftpMandateAddress, SftpMandateResolution,
+};
 use shared::sftp_mandate::{SSH_USERNAME, canonical_ip, hash_secret, limits};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::task::JoinHandle;
@@ -113,7 +116,7 @@ pub trait Backend: Send + Sync + 'static {
     /// Send a session report to vauban-web.
     fn report(&self, message: Message);
 
-    /// Send the sealed journal's metadata to vauban-audit.
+    /// Send the sealed journal's metadata, or a refusal, to vauban-audit.
     fn recording_end(&self, message: Message);
 }
 
@@ -209,6 +212,8 @@ pub struct Listener {
     recheck_interval: Duration,
     /// Connections refused at the TCP level, for the tests and the log.
     resets: AtomicU64,
+    /// What is written of those turned away.
+    refusals: Refusals,
 }
 
 impl Listener {
@@ -236,6 +241,7 @@ impl Listener {
             max_per_mandate,
             recheck_interval,
             resets: AtomicU64::new(0),
+            refusals: Refusals::default(),
         })
     }
 
@@ -329,6 +335,9 @@ impl Listener {
             loop {
                 tick.tick().await;
                 purger.book().purge(unix_now());
+                for line in purger.refusals.due(Instant::now()) {
+                    purger.say_refused(line);
+                }
             }
         });
         info!("sftp: accept loop started");
@@ -339,11 +348,13 @@ impl Listener {
                     // Before a single SSH byte: an address no live
                     // mandate was issued to gets a reset, no banner.
                     if !self.permits(ip) {
+                        self.turned_away(ip, Refusal::UnknownAddress);
                         self.refuse(stream.as_raw_fd());
                         continue;
                     }
                     let Some(admission) = self.gate.admit(ip) else {
                         debug!("sftp: connection bound reached; resetting");
+                        self.turned_away(ip, Refusal::TooMany);
                         self.refuse(stream.as_raw_fd());
                         continue;
                     };
@@ -358,6 +369,33 @@ impl Listener {
                 }
             }
         }
+    }
+
+    /// A connection of `ip` was turned away. It is told nothing; the audit log
+    /// is, at a bounded rate.
+    fn turned_away(&self, ip: IpAddr, why: Refusal) {
+        if let Some(line) = self.refusals.note(ip, why, Instant::now()) {
+            self.say_refused(line);
+        }
+    }
+
+    fn say_refused(&self, line: Refused) {
+        let reason = line.why.as_str();
+        warn!(ip = ?line.ip, reason, count = line.count, "sftp: connections turned away");
+        let details = serde_json::json!({
+            "event": "mandate_refused",
+            "listener": "sftp",
+            "reason": reason,
+            "count": line.count,
+        });
+        self.backend.recording_end(Message::AuditEvent {
+            timestamp: u64::try_from(unix_now()).unwrap_or(0),
+            event_type: AuditEventType::MandateRefused,
+            user_id: None,
+            session_id: None,
+            source_ip: line.ip,
+            details: details.to_string(),
+        });
     }
 
     fn refuse(&self, fd: RawFd) {
@@ -609,6 +647,7 @@ impl SftpHandler {
     async fn open(&mut self, secret_hash: [u8; 32]) -> Result<(), ()> {
         let backend = Arc::clone(&self.listener.backend);
         let Some(resolution) = backend.resolve(secret_hash, self.peer_ip).await else {
+            self.listener.turned_away(self.peer_ip, Refusal::Secret);
             return Err(());
         };
         let session_id = resolution.session_id.clone();
@@ -900,11 +939,13 @@ impl Handler for SftpHandler {
         // The user name is a constant. Another one is refused without a
         // word to vauban-access, and reads like a wrong secret.
         if user != SSH_USERNAME {
+            self.listener.turned_away(self.peer_ip, Refusal::Secret);
             return Ok(Auth::reject());
         }
         // Only the hash goes further. A password that has not the shape
         // of a mandate secret has no hash and is refused here.
         let Some(secret_hash) = hash_secret(password) else {
+            self.listener.turned_away(self.peer_ip, Refusal::Secret);
             return Ok(Auth::reject());
         };
         // The session runs in a task of its own: nothing drops this

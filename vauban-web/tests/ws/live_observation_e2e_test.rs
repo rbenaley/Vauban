@@ -1795,3 +1795,112 @@ async fn limit_observers_per_session_is_enforced() {
     let ticket = rig.ticket(scene.session, &late.token).await;
     assert_eq!(ticket.len(), 64);
 }
+
+// ---------------------------------------------------------------------------
+// The end of the owner's session
+// ---------------------------------------------------------------------------
+
+async fn terminate_as(rig: &Rig, scene: &Scene, token: &str) {
+    let csrf = rig.app.generate_csrf_token();
+    let response = rig
+        .http()
+        .post(&format!("/sessions/{}/terminate", scene.session))
+        .add_header(
+            axum::http::header::COOKIE,
+            format!("access_token={token}; __vauban_csrf={csrf}"),
+        )
+        .form(&[("csrf_token", csrf.as_str())])
+        .await;
+    let status = response.status_code().as_u16();
+    assert!(status < 400, "terminate: {status}");
+}
+
+/// What the owner reads until the socket closes: the sentence, if any.
+async fn farewell(owner: &mut Ws) -> Option<String> {
+    let mut said = None;
+    loop {
+        match next(owner).await {
+            Got::Json(json) if json.get("ended").is_some() => {
+                said = json["ended"].as_str().map(str::to_string);
+            }
+            Got::Closed(code) => {
+                assert_eq!(code, Some(1000), "never an automatic reconnection");
+                return said;
+            }
+            _ => {}
+        }
+    }
+}
+
+/// BUG-21, BUG-22: an operator ends a session. Its user reads it, and the row
+/// has what the session carried, as it has for one its user ended.
+#[tokio::test]
+#[serial]
+async fn e2e_an_ended_session_is_counted_and_its_user_told() {
+    use diesel::{ExpressionMethods as _, QueryDsl as _};
+    use diesel_async::RunQueryDsl as _;
+    use vauban_web::schema::proxy_sessions as ps;
+    let rig = rig().await;
+    for (protocol, kind) in [("ssh", "terminal"), ("rdp", "rdp")] {
+        for by_operator in [true, false] {
+            let scene = Scene::new(rig, protocol).await;
+            let mut owner = rig.owner_ws(kind, scene.session, &scene.owner.token).await;
+            let typed = match protocol {
+                "ssh" => "ls -l\r",
+                _ => r#"{"type":"mouse_move","x":1,"y":2}"#,
+            };
+            send_text(&mut owner, typed).await;
+            if protocol == "ssh" {
+                rig.ssh.send(&ssh_data(&scene, &[b'x'; 3_000]));
+            } else {
+                rig.rdp.send(&Message::RdpDisplayUpdate {
+                    session_id: scene.id(),
+                    x: 0,
+                    y: 0,
+                    width: 8,
+                    height: 8,
+                    png_data: vec![1; 3_000],
+                });
+            }
+            while !matches!(next(&mut owner).await, Got::Binary(_)) {}
+
+            let operator = Scene::another_operator(rig).await;
+            let who = match by_operator {
+                true => &operator.token,
+                false => &scene.owner.token,
+            };
+            terminate_as(rig, &scene, who).await;
+            let said = farewell(&mut owner).await;
+            let expected = by_operator.then(|| "An operator ended this session.".to_string());
+            assert_eq!(said, expected, "{protocol}");
+
+            let mut row = (String::new(), 0i64, 0i64, None::<String>);
+            for _ in 0..200 {
+                row = ps::table
+                    .filter(ps::uuid.eq(scene.session))
+                    .select((
+                        ps::status,
+                        ps::bytes_sent,
+                        ps::bytes_received,
+                        ps::termination_reason,
+                    ))
+                    .first(&mut *rig.app.get_conn().await)
+                    .await
+                    .unwrap();
+                if row.1 > 0 {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            assert_eq!(row.0, "terminated");
+            assert!((3_000..3_100).contains(&row.1), "{protocol}: {row:?}");
+            assert_eq!(row.2, typed.len() as i64, "{protocol}");
+            let reason = if by_operator {
+                "user_terminated"
+            } else {
+                "owner_ended"
+            };
+            assert_eq!(row.3.as_deref(), Some(reason), "{protocol}");
+        }
+    }
+}

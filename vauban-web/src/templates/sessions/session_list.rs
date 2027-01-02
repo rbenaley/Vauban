@@ -206,6 +206,20 @@ pub struct SessionListTemplate {
     pub tz: chrono_tz::Tz,
 }
 
+impl SessionListTemplate {
+    /// An empty list then says that nothing matches, not that there is nothing.
+    pub fn is_filtered(&self) -> bool {
+        self.status_filter.is_some() || self.type_filter.is_some() || self.asset_filter.is_some()
+    }
+}
+
+impl SessionListContentWidget {
+    /// Pushed to the page without filters only.
+    pub fn is_filtered(&self) -> bool {
+        false
+    }
+}
+
 /// Partial widget for the session list content (used for WS pushes).
 #[derive(Template)]
 #[template(path = "sessions/session_list_content.html")]

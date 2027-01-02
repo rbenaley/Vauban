@@ -1909,7 +1909,7 @@ pub(crate) async fn fetch_session_list_data(
             crate::schema::users::username,
             proxy_sessions::created_at,
         ))
-        .order(proxy_sessions::created_at.desc())
+        .order((proxy_sessions::created_at.desc(), proxy_sessions::id.desc()))
         .limit(SESSIONS_PER_PAGE)
         .load(&mut conn)
         .await
@@ -2101,6 +2101,7 @@ async fn handle_terminal_socket(
     let mut reval_interval = interval(Duration::from_secs(REVALIDATE_INTERVAL_SECS));
     reval_interval.tick().await;
     let mut should_close = false;
+    let mut traffic = crate::services::session_end::Traffic::default();
 
     loop {
         tokio::select! {
@@ -2145,6 +2146,7 @@ async fn handle_terminal_socket(
                                     }
                                 }
                                 Some(TerminalCommand::Data { data }) => {
+                                    traffic.received(data.len());
                                     // Explicit data command
                                     if let Err(e) = proxy_client.send_data(&session_id, data.as_bytes()) {
                                         error!(session_id = %session_id, error = %e, "Failed to send to SSH proxy");
@@ -2161,6 +2163,7 @@ async fn handle_terminal_socket(
                                         len = text.len(),
                                         "Received terminal input"
                                     );
+                                    traffic.received(text.len());
                                     if let Err(e) = proxy_client.send_data(&session_id, text.as_bytes()) {
                                         error!(session_id = %session_id, error = %e, "Failed to send to SSH proxy");
                                         should_close = true;
@@ -2179,6 +2182,7 @@ async fn handle_terminal_socket(
                             len = data.len(),
                             "Received binary terminal input"
                         );
+                        traffic.received(data.len());
                         if let Err(e) = proxy_client.send_data(&session_id, &data) {
                             error!(session_id = %session_id, error = %e, "Failed to send to SSH proxy");
                             should_close = true;
@@ -2218,6 +2222,7 @@ async fn handle_terminal_socket(
                     Some(data) => {
                         // Send binary data to terminal
                         let data = axum::body::Bytes::from(data);
+                        traffic.sent(data.len());
                         if sender.send(Message::Binary(data.clone())).await.is_err() {
                             warn!(channel = %channel_label, session_id = %session_id,
                                   "Failed to send SSH output to WebSocket");
@@ -2235,6 +2240,12 @@ async fn handle_terminal_socket(
                         // Send Close(1000) so the browser does NOT auto-reconnect.
                         warn!(channel = %channel_label, session_id = %session_id,
                               "SSH data channel closed");
+                        // Said first: the close carries a code, not a reason.
+                        if let Some(said) =
+                            crate::services::session_end::farewell(&state, &session_id).await
+                        {
+                            let _ = sender.send(Message::Text(said.into())).await;
+                        }
                         let _ = sender.send(Message::Close(Some(
                             axum::extract::ws::CloseFrame {
                                 code: 1000,
@@ -2279,6 +2290,7 @@ async fn handle_terminal_socket(
             //      reached) -> close 4403, browser shows "access
             //      revoked" and does NOT redirect to /login.
             _ = reval_interval.tick() => {
+                traffic.keep(&state, &session_id).await;
                 if !crate::services::session_activity::is_login_session_live(&state, auth_session.0).await {
                     if let Err(e) = proxy_client.close_session(&session_id) {
                         warn!(channel = %channel_label, session_id = %session_id,
@@ -2324,6 +2336,8 @@ async fn handle_terminal_socket(
     {
         owner.session_ended();
     }
+
+    traffic.keep(&state, &session_id).await;
 
     // Unsubscribe from session data
     proxy_client.unsubscribe_session(&session_id).await;
@@ -2628,6 +2642,7 @@ async fn handle_rdp_socket(
     let mut reval_interval = interval(Duration::from_secs(REVALIDATE_INTERVAL_SECS));
     reval_interval.tick().await;
     let mut should_close = false;
+    let mut traffic = crate::services::session_end::Traffic::default();
     let mut video_mode = false;
 
     loop {
@@ -2635,6 +2650,7 @@ async fn handle_rdp_socket(
             msg = receiver.next() => {
                 match msg {
                     Some(Ok(Message::Text(text))) => {
+                        traffic.received(text.len());
                         if let Ok(cmd) = serde_json::from_str::<RdpCommand>(&text) {
                             match cmd {
                                 RdpCommand::Capabilities { video_codecs, avc444 } => {
@@ -2794,6 +2810,7 @@ async fn handle_rdp_socket(
                             "Sending RDP display update via WebSocket"
                         );
                         let buf = axum::body::Bytes::from(buf);
+                        traffic.sent(buf.len());
                         if sender.send(Message::Binary(buf.clone())).await.is_err() {
                             warn!(session_id = %session_id, "Failed to send RDP display to WebSocket");
                             should_close = true;
@@ -2830,6 +2847,7 @@ async fn handle_rdp_socket(
                             "Sending H.264 video frame via WebSocket"
                         );
                         let buf = axum::body::Bytes::from(buf);
+                        traffic.sent(buf.len());
                         if sender.send(Message::Binary(buf.clone())).await.is_err() {
                             warn!(session_id = %session_id, "Failed to send video frame to WebSocket");
                             should_close = true;
@@ -2848,6 +2866,7 @@ async fn handle_rdp_socket(
                         buf.extend_from_slice(&timestamp_ms.to_le_bytes());
                         buf.extend_from_slice(&data);
                         let buf = axum::body::Bytes::from(buf);
+                        traffic.sent(buf.len());
                         if sender.send(Message::Binary(buf.clone())).await.is_err() {
                             warn!(session_id = %session_id, "Failed to send auxiliary video frame to WebSocket");
                             should_close = true;
@@ -2875,6 +2894,12 @@ async fn handle_rdp_socket(
                         // Send Close(1000) so the browser does NOT auto-reconnect.
                         warn!(channel = %channel_label, session_id = %session_id,
                               "RDP display channel closed");
+                        // Said first: the close carries a code, not a reason.
+                        if let Some(said) =
+                            crate::services::session_end::farewell(&state, &session_id).await
+                        {
+                            let _ = sender.send(Message::Text(said.into())).await;
+                        }
                         let _ = sender.send(Message::Close(Some(
                             axum::extract::ws::CloseFrame {
                                 code: 1000,
@@ -2930,6 +2955,7 @@ async fn handle_rdp_socket(
             //      reached) -> close 4403, browser shows "access
             //      revoked" and does NOT redirect to /login.
             _ = reval_interval.tick() => {
+                traffic.keep(&state, &session_id).await;
                 if !crate::services::session_activity::is_login_session_live(&state, auth_session.0).await {
                     let pc = proxy_client.clone();
                     let sid = session_id.clone();
@@ -3007,6 +3033,7 @@ async fn handle_rdp_socket(
         owner.session_ended();
     }
 
+    traffic.keep(&state, &session_id).await;
     proxy_client.unsubscribe_session(&session_id).await;
 
     // Always mark the session as disconnected when the WebSocket closes.

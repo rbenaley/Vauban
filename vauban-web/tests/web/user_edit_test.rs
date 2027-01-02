@@ -18,7 +18,7 @@
 /// person currently logged in -- to confirm with a fresh TOTP code from
 /// their own authenticator app. There is NO password fallback: an operator
 /// without an enrolled TOTP factor is refused outright with an actionable
-/// link to `/accounts/mfa/setup`. The proof is single-use within its
+/// link to `/accounts/mfa`. The proof is single-use within its
 /// 30-second window (RFC 6238 §5.2 replay protection persisted via
 /// `users.last_totp_used_window`). See [`crate::auth::step_up`] for the
 /// helper, and [`vauban_web::handlers::web::users::update_user_web`] /
@@ -36,7 +36,7 @@
 /// - missing/empty totp_code                    -> rejected with explicit error
 /// - wrong totp_code                            -> rejected, hash unchanged
 /// - replay (same code consumed twice)          -> rejected with explicit error
-/// - operator without enrolled MFA              -> rejected with link to /accounts/mfa/setup
+/// - operator without enrolled MFA              -> rejected with link to /accounts/mfa
 /// - operator mfa_enabled=true, secret empty    -> rejected (degraded state)
 /// - target's TOTP code as operator's code      -> rejected (operator != target)
 /// - self-edit with correct TOTP                -> succeeds
@@ -1348,7 +1348,7 @@ async fn test_mfa_target_totp_not_accepted_as_operator_totp() {
 
 /// Operator without an enrolled TOTP factor (mfa_enabled = false) MUST NOT
 /// be allowed to rotate -- there is no password fallback in this design.
-/// The user-facing message MUST point to /accounts/mfa/setup.
+/// The user-facing message MUST point to /accounts/mfa.
 #[tokio::test]
 #[serial]
 async fn test_mfa_operator_without_enrolled_mfa_rejected_with_actionable_message() {
@@ -1414,7 +1414,7 @@ async fn test_mfa_operator_without_enrolled_mfa_rejected_with_actionable_message
         &body[..body.len().min(800)]
     );
     assert!(
-        body.contains("/accounts/mfa/setup"),
+        body.contains("/accounts/mfa"),
         "the error must offer an actionable link to enrol MFA"
     );
 }
@@ -1831,7 +1831,7 @@ async fn test_mfa_edit_form_renders_totp_input_when_operator_has_mfa() {
 }
 
 /// Form rendering: an operator WITHOUT enrolled MFA MUST see an actionable
-/// banner pointing to /accounts/mfa/setup AND must have the password input
+/// banner pointing to /accounts/mfa AND must have the password input
 /// disabled (so the UI matches the server-side enforcement).
 #[tokio::test]
 #[serial]
@@ -1868,7 +1868,7 @@ async fn test_mfa_edit_form_shows_enrollment_banner_when_operator_has_no_mfa() {
         "the banner MUST carry the explicit headline"
     );
     assert!(
-        body.contains(r#"href="/accounts/mfa/setup""#),
+        body.contains(r#"href="/accounts/mfa""#),
         "the banner MUST offer an actionable link to enrol MFA"
     );
     assert!(

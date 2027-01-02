@@ -599,14 +599,13 @@ async fn legacy_flat_asset_group_urls_stay_unrouted() {
             .get("location")
             .and_then(|v| v.to_str().ok())
             .unwrap_or("");
-        // Unrouted paths land on the global `fallback_handler`
-        // (303 -> "/"); a hard 404/410 would be equally fine. What
-        // must NEVER happen is a 2xx rendering or a redirect back
+        // Unrouted paths land on the global `fallback_handler` (404).
+        // What must NEVER happen is a 2xx rendering or a redirect back
         // into an asset-group page.
-        let unrouted = status == 404 || status == 410 || (status == 303 && location == "/");
+        let unrouted = status == 404 || status == 410;
         assert!(
             unrouted,
-            "{} must be unrouted (404/410 or fallback 303 to /), got {} \
+            "{} must be unrouted (404/410), got {} \
              (Location: {:?}) — the flat asset-group surface must never \
              come back outside the manage nest",
             probe, status, location

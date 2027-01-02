@@ -1590,6 +1590,7 @@ fn audit_event_type_allowed(event_type: AuditEventType) -> bool {
             | AuditEventType::DirectoryHoldReleased
             | AuditEventType::RecordingSealed
             | AuditEventType::RecordingAltered
+            | AuditEventType::MandateRefused
     )
 }
 

@@ -399,6 +399,22 @@ async fn terminate_here(
                 };
                 let cut = updated.session_type == SessionType::Mcp
                     && record_mcp_cut(c, &updated, &reason, decided_by).await?;
+                if updated.session_type != SessionType::Mcp {
+                    let own = crate::services::access_decision::ended_by_its_user(
+                        Some(&reason),
+                        decided_by,
+                        updated.user_id,
+                    );
+                    let why = match own {
+                        true => crate::services::access_decision::REASON_OWNER_ENDED,
+                        false => &reason,
+                    };
+                    // What its user reads, and the page of the session.
+                    diesel::update(proxy_sessions::table.find(updated.id))
+                        .set(proxy_sessions::termination_reason.eq(why))
+                        .execute(c)
+                        .await?;
+                }
                 Ok((updated, true, cut))
             })
         })

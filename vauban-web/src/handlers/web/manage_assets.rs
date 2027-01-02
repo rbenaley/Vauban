@@ -1430,6 +1430,24 @@ pub async fn asset_detail(
     )
     .await;
 
+    // A key says more than its owner: a script created this asset.
+    let created_with_key = match asset_model.created_by_api_key_uuid {
+        None => None,
+        Some(key) => {
+            use crate::schema::api_keys;
+            let known: Option<(String, String)> = api_keys::table
+                .filter(api_keys::uuid.eq(key))
+                .select((api_keys::name, api_keys::key_prefix))
+                .first(&mut conn)
+                .await
+                .ok();
+            Some(known.map_or_else(
+                || "an API key that no longer exists".to_string(),
+                |(name, prefix)| format!("API key {name} ({prefix}...)"),
+            ))
+        }
+    };
+
     let iacs_protocol_label = asset_model
         .asset_type
         .iacs_protocol()
@@ -1455,6 +1473,7 @@ pub async fn asset_detail(
         updated_at: crate::utils::format_local(asset_model.updated_at, browser_tz.0),
         created_by,
         updated_by,
+        created_with_key,
         ssh_host_key_fingerprint,
         ssh_host_key_mismatch,
         rdp_server_cert_fingerprint,

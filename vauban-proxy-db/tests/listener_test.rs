@@ -61,6 +61,8 @@ struct Double {
     /// (transport, cause) of every closure recorded.
     closures: Mutex<Vec<(String, DbCloseCause)>>,
     reports: Mutex<Vec<Message>>,
+    /// What the audit log was told.
+    audited: Mutex<Vec<Message>>,
     /// Channel authorizations asked.
     authorizations: AtomicUsize,
     next_transport: AtomicUsize,
@@ -91,6 +93,28 @@ impl Double {
 
     fn resolutions(&self) -> Vec<([u8; 32], IpAddr)> {
         self.resolutions.lock().unwrap().clone()
+    }
+
+    /// The reason of each refusal in the audit log, with its address.
+    fn refused(&self) -> Vec<(String, Option<IpAddr>)> {
+        let audited = self.audited.lock().unwrap();
+        let reason = |m: &Message| match m {
+            Message::AuditEvent {
+                event_type: shared::messages::AuditEventType::MandateRefused,
+                source_ip,
+                details,
+                ..
+            } => {
+                let said: serde_json::Value = serde_json::from_str(details).unwrap();
+                assert_eq!(
+                    (&said["listener"], &said["count"]),
+                    (&"sql".into(), &1.into())
+                );
+                (said["reason"].as_str().unwrap().to_string(), *source_ip)
+            }
+            other => panic!("{other:?}"),
+        };
+        audited.iter().map(reason).collect()
     }
 
     fn closures(&self) -> Vec<(String, DbCloseCause)> {
@@ -164,7 +188,9 @@ impl Backend for Double {
         None
     }
 
-    fn seal(&self, _message: Message) {}
+    fn seal(&self, message: Message) {
+        self.audited.lock().unwrap().push(message);
+    }
 
     async fn close_transport(&self, transport_id: &str, cause: DbCloseCause) {
         self.closures
@@ -321,6 +347,12 @@ async fn attack_unknown_address_gets_no_banner() {
         bench.backend.resolutions().is_empty(),
         "nothing behind was asked"
     );
+    // The client is told nothing, and the operator can read it.
+    let from = Some(bench.addr.ip());
+    assert_eq!(bench.backend.refused(), [("unknown_address".into(), from)]);
+    // Once for all those of a minute.
+    assert_eq!(banner_len(bench.addr).await, 0);
+    assert_eq!(bench.backend.refused().len(), 1);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -408,6 +440,7 @@ async fn attack_fifth_unauthenticated_connection_of_an_address_is_reset() {
     assert_eq!(bench.listener.admitted(), 4);
     assert_eq!(banner_len(bench.addr).await, 0, "the fifth gets no banner");
     assert_eq!(bench.listener.resets(), 1);
+    assert_eq!(bench.backend.refused()[0].0, "too_many_connections");
     // A place freed is a place again.
     drop(held.pop());
     for _ in 0..200 {
@@ -474,6 +507,11 @@ async fn attack_unknown_secret_wrong_user_and_foreign_secret_are_rejected() {
     assert_eq!(bench.backend.resolutions().len(), 1);
     assert_eq!(bench.listener.transports(), 0);
     assert!(bench.backend.closures().is_empty());
+    // Ten refusals, one line for now, and not a word of what was presented.
+    let from = Some(bench.addr.ip());
+    assert_eq!(bench.backend.refused(), [("secret_refused".into(), from)]);
+    let said = format!("{:?}", bench.backend.audited.lock().unwrap());
+    assert!(!said.contains("hunter2") && !said.contains("vbd_"));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

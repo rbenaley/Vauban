@@ -65,6 +65,7 @@
                     <option value="mysql" {% if format_filter.as_deref() == Some("mysql") %}selected{% endif %}>SQL journal (MySQL / MariaDB)</option>
                     <option value="postgres" {% if format_filter.as_deref() == Some("postgres") %}selected{% endif %}>SQL journal (PostgreSQL)</option>
                     <option value="iacs_tunnel" {% if format_filter.as_deref() == Some("iacs_tunnel") %}selected{% endif %}>PCAP bundle (IACS)</option>
+                    <option value="mcp" {% if format_filter.as_deref() == Some("mcp") %}selected{% endif %}>MCP journal</option>
                 </select>
             </div>
         </div>
@@ -81,8 +82,17 @@
 
     <!-- Auto-refresh: WebSocket for instant updates + periodic polling as fallback -->
     <div id="recording-ws-trigger" class="hidden"
-         hx-get="/sessions/recordings{% if format_filter.is_some() || asset_filter.is_some() %}?{% endif %}{% if let Some(f) = format_filter.as_ref() %}format={{ f }}{% endif %}{% if format_filter.is_some() && asset_filter.is_some() %}&{% endif %}{% if let Some(a) = asset_filter.as_ref() %}asset={{ a }}{% endif %}"
+         hx-get="/sessions/recordings{% if format_filter.is_some() || asset_filter.is_some() %}?{% endif %}{% if let Some(f) = format_filter.as_ref() %}format={{ f|urlencode }}{% endif %}{% if format_filter.is_some() && asset_filter.is_some() %}&{% endif %}{% if let Some(a) = asset_filter.as_ref() %}asset={{ a|urlencode }}{% endif %}"
          hx-trigger="htmx:wsAfterMessage[detail.message&&(detail.message.indexOf('recording_ready')>-1||detail.message.indexOf('recording_hydrated')>-1)] from:body throttle:1s, every 30s"
+         hx-select="#recordings-list-container"
+         hx-target="#recordings-list-container"
+         hx-swap="outerHTML">
+    </div>
+    {# The throttle drops what follows the first event: this one reloads once more
+       after the last. One element cannot carry both. #}
+    <div id="recording-ws-trigger-last" class="hidden"
+         hx-get="/sessions/recordings{% if format_filter.is_some() || asset_filter.is_some() %}?{% endif %}{% if let Some(f) = format_filter.as_ref() %}format={{ f|urlencode }}{% endif %}{% if format_filter.is_some() && asset_filter.is_some() %}&{% endif %}{% if let Some(a) = asset_filter.as_ref() %}asset={{ a|urlencode }}{% endif %}"
+         hx-trigger="htmx:wsAfterMessage[detail.message&&(detail.message.indexOf('recording_ready')>-1||detail.message.indexOf('recording_hydrated')>-1)] from:body delay:1200ms"
          hx-select="#recordings-list-container"
          hx-target="#recordings-list-container"
          hx-swap="outerHTML">
@@ -119,12 +129,14 @@
                                 <p class="text-sm font-medium text-gray-900 dark:text-white break-words">
                                     {{ recording.asset_name }}
                                 </p>
+                                {# One or the other: an incomplete recording is not a ready one. #}
+                                {% if recording.recording_lossy %}
+                                <span class="inline-flex items-center rounded-full px-2.5 py-0.5 text-xs font-medium bg-amber-100 text-amber-800 dark:bg-amber-900/50 dark:text-amber-300" title="A part of the session is not in this recording">
+                                    Incomplete capture
+                                </span>
+                                {% else %}
                                 <span class="inline-flex items-center rounded-full px-2.5 py-0.5 text-xs font-medium bg-green-100 text-green-800 dark:bg-green-900/50 dark:text-green-300">
                                     Ready
-                                </span>
-                                {% if recording.recording_lossy %}
-                                <span class="inline-flex items-center rounded-full px-2.5 py-0.5 text-xs font-medium bg-amber-100 text-amber-800 dark:bg-amber-900/50 dark:text-amber-300" title="SSH/RDP audit channel dropped one or more frames (best-effort recording)">
-                                    Incomplete capture
                                 </span>
                                 {% endif %}
                             </div>

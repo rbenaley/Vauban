@@ -19,10 +19,10 @@
 //! 3. [`rules_expiring_soon`] -- access rules whose `valid_until`
 //!    falls within the next 7 days, so the SOC can plan the
 //!    rotation.
-//! 4. [`unrecorded_recent_sessions`] -- sessions that completed in
-//!    the last 30 days with `is_recorded = false`. Recording is
-//!    Vauban's evidence baseline; a non-zero count here is an
-//!    audit-mode breach.
+//! 4. [`unrecorded_recent_sessions`] -- sessions that somebody was
+//!    connected to, that ended in the last 30 days, and that have no
+//!    recording. One that was refused, expired or never connected had
+//!    nothing to record.
 
 use crate::db::DbPool;
 use crate::schema::{access_rules, proxy_sessions, users};
@@ -198,9 +198,12 @@ pub async fn unrecorded_recent_sessions(
         Err(_) => return Vec::new(),
     };
     let cutoff = now - window;
+    // The retention removes recordings and leaves their row: what it may have
+    // removed says nothing.
     let count: i64 = proxy_sessions::table
         .filter(proxy_sessions::is_recorded.eq(false))
-        .filter(proxy_sessions::created_at.gt(cutoff))
+        .filter(proxy_sessions::connected_at.is_not_null())
+        .filter(proxy_sessions::disconnected_at.gt(cutoff))
         .select(count_star())
         .get_result(&mut conn)
         .await

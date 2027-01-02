@@ -76,6 +76,7 @@ fn sample_detail() -> ManageAssetDetail {
         updated_at: "2026-04-30T11:00:00Z".to_string(),
         created_by: None,
         updated_by: None,
+        created_with_key: None,
         ssh_host_key_fingerprint: Some("SHA256:fingerprint".to_string()),
         ssh_host_key_mismatch: false,
         rdp_server_cert_fingerprint: None,

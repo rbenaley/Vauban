@@ -47,7 +47,7 @@ pub enum StepUpError {
     OperatorNotFound,
     /// The operator does not have a usable TOTP factor enrolled. Either
     /// `mfa_enabled = false` or `mfa_secret` is NULL/empty. The caller
-    /// should surface a message that links to `/accounts/mfa/setup`.
+    /// should surface a message that links to `/accounts/mfa`.
     MfaNotEnrolled,
     /// The form did not contain a TOTP code (or contained only whitespace).
     CodeMissing,

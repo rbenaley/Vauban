@@ -60,6 +60,8 @@ pub struct ManageAssetDetail {
     pub updated_at: String,
     pub created_by: Option<AuthorRef>,
     pub updated_by: Option<AuthorRef>,
+    /// The API key the asset was created with, in words.
+    pub created_with_key: Option<String>,
     pub ssh_host_key_fingerprint: Option<String>,
     pub ssh_host_key_mismatch: bool,
     /// VAU-001: pinned RDP server-certificate fingerprint (`SHA256:<base64>`)

@@ -28,9 +28,9 @@
     <div class="rdp-toolbar flex flex-wrap items-center justify-between gap-x-3 gap-y-2 px-3 py-2 sm:px-4 bg-gray-800 border-b border-gray-700 text-sm">
         <div class="flex flex-wrap items-center gap-x-3 gap-y-1 min-w-0">
             <a href="/assets" class="text-gray-500 hover:text-gray-200 flex-shrink-0">
-                <svg class="h-5 w-5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                <svg aria-hidden="true" class="h-5 w-5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
                     <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M10 19l-7-7m0 0l7-7m-7 7h18"/>
-                </svg>
+                </svg><span class="sr-only">Assets</span>
             </a>
             <span class="text-gray-400">RDP Session</span>
             <span class="font-mono text-xs text-gray-500 truncate" x-text="sessionId.substring(0, 8)"></span>
@@ -47,7 +47,7 @@
                     class="px-3 py-1 text-xs bg-gray-600 hover:bg-gray-700 text-white rounded transition-colors">
                 Fullscreen
             </button>
-            <button @click="disconnect()"
+            <button @click="disconnect()" x-show="!ended"
                     class="px-3 py-1 text-xs bg-red-600 hover:bg-red-700 text-white rounded transition-colors">
                 Disconnect
             </button>
@@ -72,11 +72,20 @@
                 tabindex="0"></canvas>
 
         <!-- Loading overlay -->
-        <div x-show="!connected" x-transition class="absolute inset-0 flex items-center justify-center bg-black bg-opacity-75">
+        <div x-show="!connected && !ended" x-transition class="absolute inset-0 flex items-center justify-center bg-black bg-opacity-75">
             <div class="text-center">
                 <div class="inline-block animate-spin rounded-full h-8 w-8 border-t-2 border-b-2 border-blue-500 mb-4"></div>
                 <p class="text-gray-400">Connecting to RDP session...</p>
                 <p class="text-red-400 text-sm mt-2" x-show="error" x-text="error"></p>
+            </div>
+        </div>
+
+        <!-- Over: nothing is being connected any more -->
+        <div x-show="ended" x-cloak role="status" data-testid="rdp-ended"
+             class="absolute inset-0 flex items-center justify-center bg-black bg-opacity-75 px-4">
+            <div class="text-center">
+                <p class="text-gray-200" x-text="endedWhy || error || 'The session is over.'"></p>
+                <a href="/assets" class="mt-4 inline-flex items-center rounded-md bg-gray-600 px-3 py-1.5 text-sm text-white hover:bg-gray-700">Back to the assets</a>
             </div>
         </div>
     </div>

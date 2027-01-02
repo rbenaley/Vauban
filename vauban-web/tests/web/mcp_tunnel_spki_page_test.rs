@@ -55,6 +55,7 @@ fn detail(asset_type: &str, pin: Option<&str>) -> ManageAssetDetail {
         updated_at: "2026-10-04T10:00:00Z".to_string(),
         created_by: None,
         updated_by: None,
+        created_with_key: None,
         ssh_host_key_fingerprint: None,
         ssh_host_key_mismatch: false,
         rdp_server_cert_fingerprint: None,

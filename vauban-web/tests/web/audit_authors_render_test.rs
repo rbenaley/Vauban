@@ -102,6 +102,7 @@ fn make_manage_detail(
             updated_at: "2026-04-30 11:00".to_string(),
             created_by,
             updated_by,
+            created_with_key: None,
             ssh_host_key_fingerprint: None,
             ssh_host_key_mismatch: false,
             rdp_server_cert_fingerprint: None,

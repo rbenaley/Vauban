@@ -529,3 +529,51 @@ async fn proxy_pump_demotes_unknown_status_to_stats_frame() {
     );
     assert_eq!(status_value, "waiting_client");
 }
+
+/// BUG-21: a tunnel an operator ended is already closed when its proxy says
+/// what it carried. It is counted all the same, and its status stays.
+#[tokio::test]
+#[serial]
+async fn a_tunnel_ended_by_an_operator_is_counted() {
+    use vauban_web::schema::proxy_sessions as ps;
+    let app = TestApp::spawn().await;
+    let mut conn = app.get_conn().await;
+    let admin = create_simple_admin_user(&mut conn, &unique_name("iacs_count_a")).await;
+    let user = create_simple_user(&mut conn, &unique_name("iacs_count_u")).await;
+    let asset = create_simple_iacs_asset(&mut conn, &unique_name("iacs-count"), admin).await;
+    let (_, session) =
+        create_iacs_test_session_with_uuid(&mut conn, user, asset, "tunnel_active").await;
+    diesel::update(ps::table.filter(ps::uuid.eq(session)))
+        .set((
+            ps::status.eq("terminated"),
+            ps::disconnected_at.eq(diesel::dsl::now),
+        ))
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    let proxy_side = spawn_proxy_pump(app);
+    proxy_side
+        .send(&shared::messages::Message::IacsTunnelClosed {
+            request_id: 1,
+            session_id: session.to_string(),
+            reason: "terminated".to_string(),
+            bytes_in: 1234,
+            bytes_out: 5678,
+            peer_ip: None,
+        })
+        .unwrap();
+    let mut row = (String::new(), 0i64, 0i64);
+    for _ in 0..200 {
+        row = ps::table
+            .filter(ps::uuid.eq(session))
+            .select((ps::status, ps::bytes_received, ps::bytes_sent))
+            .first(&mut conn)
+            .await
+            .unwrap();
+        if row.1 > 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(row, ("terminated".to_string(), 1234, 5678));
+}

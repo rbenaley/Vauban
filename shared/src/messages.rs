@@ -3544,11 +3544,15 @@ pub enum AuditEventType {
     RecordingSealed,
     /// A recording was not what had been sealed when somebody read it.
     RecordingAltered,
+    /// The SFTP or the SQL listener turned connections away: an address no
+    /// access was issued to, too many at once, or a secret that opens nothing.
+    /// One line for an address and a reason, then at most one a minute.
+    MandateRefused,
 }
 
 impl AuditEventType {
     /// Number of variants. Pinned by `audit_event_type_count_is_pinned`.
-    pub const COUNT: usize = 103;
+    pub const COUNT: usize = 104;
 
     /// Every variant, for table-driven tests and drift checks.
     pub const ALL: [AuditEventType; Self::COUNT] = [
@@ -3655,6 +3659,7 @@ impl AuditEventType {
         AuditEventType::DirectoryHoldReleased,
         AuditEventType::RecordingSealed,
         AuditEventType::RecordingAltered,
+        AuditEventType::MandateRefused,
     ];
 
     /// Coarse category, for log pivoting and the drift test. EXHAUSTIVE match
@@ -3690,7 +3695,8 @@ impl AuditEventType {
             | AuditEventType::SessionObservationRevoked
             | AuditEventType::RecordingDeleted
             | AuditEventType::RecordingSealed
-            | AuditEventType::RecordingAltered => "session",
+            | AuditEventType::RecordingAltered
+            | AuditEventType::MandateRefused => "session",
             AuditEventType::UserCreated
             | AuditEventType::UserUpdated
             | AuditEventType::UserDeleted
@@ -6187,7 +6193,7 @@ mod tests {
         // and ALL together when appending a variant (never reorder existing
         // ones -- bincode encodes the index).
         assert_eq!(AuditEventType::ALL.len(), AuditEventType::COUNT);
-        assert_eq!(AuditEventType::COUNT, 103);
+        assert_eq!(AuditEventType::COUNT, 104);
     }
 
     #[test]
@@ -7984,6 +7990,7 @@ mod tests {
         assert_eq!(serialize(&AuditEventType::DirectoryHoldReleased), vec![100]);
         assert_eq!(serialize(&AuditEventType::RecordingSealed), vec![101]);
         assert_eq!(serialize(&AuditEventType::RecordingAltered), vec![102]);
+        assert_eq!(serialize(&AuditEventType::MandateRefused), vec![103]);
         assert_eq!(AuditEventType::DbMandateIssued.category(), "session");
         assert_eq!(AuditEventType::DbMandateRevoked.category(), "session");
     }

@@ -37,6 +37,8 @@ pub struct SessionDetail {
     pub disconnected_at_raw: Option<DateTime<Utc>>,
     /// How an MCP visit ended; `None` while it is open and for the others.
     pub mcp_end: Option<McpEnd>,
+    /// Why a session of another protocol ended, when its row says it.
+    pub ended_why: Option<String>,
 }
 
 /// Why an MCP visit ended, in words, and the decision its user may contest.
@@ -272,6 +274,7 @@ mod tests {
                     .with_timezone(&Utc),
             ),
             mcp_end: None,
+            ended_why: None,
         }
     }
 

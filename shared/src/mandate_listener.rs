@@ -20,11 +20,14 @@
 //!   connection holds. It gives the place back when it is dropped,
 //!   whatever the path that ends the connection.
 //! - [`reset_on_close`]: how a refused connection is ended.
+//! - [`Refusals`]: what is written of the refused ones. The client is told
+//!   nothing; the operator reads who tried, from where, and how many times.
 
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::os::fd::RawFd;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use crate::mandate::{canonical_ip, parse_canonical_ip};
 
@@ -223,6 +226,120 @@ impl Drop for Admission {
     }
 }
 
+/// Why a listener turned a connection away.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Refusal {
+    /// No live mandate was issued to this address.
+    UnknownAddress,
+    /// A bound on connections is reached.
+    TooMany,
+    /// What it presented opens nothing, or nothing any more.
+    Secret,
+}
+
+impl Refusal {
+    /// In the audit log (frozen).
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Refusal::UnknownAddress => "unknown_address",
+            Refusal::TooMany => "too_many_connections",
+            Refusal::Secret => "secret_refused",
+        }
+    }
+}
+
+/// How often one address is written for one reason, at most.
+pub const REFUSAL_EVERY: Duration = Duration::from_secs(60);
+
+/// Addresses followed at once. The attempts of the others are counted
+/// together: a scan from everywhere fills neither the memory nor the log.
+pub const REFUSALS_FOLLOWED: usize = 128;
+
+/// A line to write: `count` connections of `ip` were turned away.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Refused {
+    /// `None`: of addresses that are not followed.
+    pub ip: Option<IpAddr>,
+    pub why: Refusal,
+    pub count: u64,
+}
+
+#[derive(Debug)]
+struct Said {
+    at: Instant,
+    /// Turned away since, and not written yet.
+    more: u64,
+}
+
+/// What was written of the refused connections, and what is still to be.
+#[derive(Debug, Default)]
+pub struct Refusals {
+    said: Mutex<Followed>,
+}
+
+#[derive(Debug, Default)]
+struct Followed {
+    addresses: HashMap<(IpAddr, Refusal), Said>,
+    others: HashMap<Refusal, u64>,
+}
+
+impl Refusals {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Followed> {
+        self.said.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// One more connection of `ip` was turned away. The first is a line at
+    /// once; the next ones wait for [`Refusals::due`].
+    pub fn note(&self, ip: IpAddr, why: Refusal, now: Instant) -> Option<Refused> {
+        let mut followed = self.lock();
+        if let Some(said) = followed.addresses.get_mut(&(ip, why)) {
+            said.more = said.more.saturating_add(1);
+            return None;
+        }
+        if followed.addresses.len() >= REFUSALS_FOLLOWED {
+            let others = followed.others.entry(why).or_default();
+            *others = others.saturating_add(1);
+            return None;
+        }
+        followed
+            .addresses
+            .insert((ip, why), Said { at: now, more: 0 });
+        Some(Refused {
+            ip: Some(ip),
+            why,
+            count: 1,
+        })
+    }
+
+    /// The lines that waited long enough. An address that came no more is
+    /// forgotten. To be asked every now and then.
+    pub fn due(&self, now: Instant) -> Vec<Refused> {
+        let mut followed = self.lock();
+        let mut due = Vec::new();
+        followed.addresses.retain(|(ip, why), said| {
+            if now.duration_since(said.at) < REFUSAL_EVERY {
+                return true;
+            }
+            if said.more == 0 {
+                return false;
+            }
+            due.push(Refused {
+                ip: Some(*ip),
+                why: *why,
+                count: std::mem::take(&mut said.more),
+            });
+            said.at = now;
+            true
+        });
+        due.extend(followed.others.drain().map(|(why, count)| Refused {
+            ip: None,
+            why,
+            count,
+        }));
+        due
+    }
+}
+
 /// Make the next `close` of this socket send a TCP reset.
 ///
 /// `SO_LINGER` with a zero timeout: the kernel drops the connection
@@ -251,6 +368,102 @@ pub fn reset_on_close(fd: RawFd) -> std::io::Result<()> {
         Ok(())
     } else {
         Err(std::io::Error::last_os_error())
+    }
+}
+
+#[cfg(test)]
+mod refusal_tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    fn ip(n: u16) -> IpAddr {
+        std::net::Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, n).into()
+    }
+
+    #[test]
+    fn the_first_is_said_at_once_and_the_next_once_a_minute() {
+        let refusals = Refusals::default();
+        let start = Instant::now();
+        let first = refusals.note(ip(1), Refusal::Secret, start);
+        let said = |count| Refused {
+            ip: Some(ip(1)),
+            why: Refusal::Secret,
+            count,
+        };
+        assert_eq!(first, Some(said(1)));
+        for _ in 0..5 {
+            assert_eq!(refusals.note(ip(1), Refusal::Secret, start), None);
+        }
+        // Another reason is another line.
+        assert!(refusals.note(ip(1), Refusal::TooMany, start).is_some());
+        assert!(refusals.due(start + Duration::from_secs(59)).is_empty());
+        let later = start + REFUSAL_EVERY;
+        assert_eq!(refusals.due(later), [said(5)]);
+        assert!(refusals.due(later + REFUSAL_EVERY).is_empty());
+        // Forgotten: the next one is a first one.
+        assert!(refusals.note(ip(1), Refusal::Secret, later).is_some());
+    }
+
+    /// SECURITY: a scan from more addresses than are followed writes a bounded
+    /// number of lines, and none of its attempts is lost.
+    #[test]
+    fn attack_a_scan_from_everywhere_is_bounded() {
+        let refusals = Refusals::default();
+        let start = Instant::now();
+        let at_once = (0..5_000)
+            .filter_map(|n| refusals.note(ip(n), Refusal::UnknownAddress, start))
+            .count();
+        assert_eq!(at_once, REFUSALS_FOLLOWED);
+        let due = refusals.due(start);
+        assert_eq!(due.len(), 1);
+        assert_eq!((due[0].ip, due[0].count), (None, 5_000 - at_once as u64));
+    }
+
+    proptest! {
+        /// Every refusal ends in exactly one line.
+        #[test]
+        fn prop_each_refusal_is_counted_once(
+            events in proptest::collection::vec((0u16..200, 0u8..3, 0u64..40), 0..400),
+        ) {
+            let reasons = [Refusal::UnknownAddress, Refusal::TooMany, Refusal::Secret];
+            let refusals = Refusals::default();
+            let mut now = Instant::now();
+            let (mut said, all) = (0u64, events.len() as u64);
+            for (n, why, wait) in events {
+                now += Duration::from_secs(wait);
+                let first = refusals.note(ip(n), reasons[why as usize], now);
+                said += first.map_or(0, |r| r.count);
+                said += refusals.due(now).iter().map(|r| r.count).sum::<u64>();
+            }
+            said += refusals.due(now + REFUSAL_EVERY).iter().map(|r| r.count).sum::<u64>();
+            prop_assert_eq!(said, all);
+            prop_assert!(refusals.due(now + REFUSAL_EVERY * 2).is_empty());
+        }
+    }
+
+    #[test]
+    fn battle_refusals_from_many_threads_are_all_counted() {
+        let refusals = Arc::new(Refusals::default());
+        let start = Instant::now();
+        let barrier = Arc::new(std::sync::Barrier::new(8));
+        let threads: Vec<_> = (0..8u16)
+            .map(|t| {
+                let (refusals, barrier) = (Arc::clone(&refusals), Arc::clone(&barrier));
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    (0..1_000u16)
+                        .filter_map(|n| refusals.note(ip((n * t) % 300), Refusal::Secret, start))
+                        .count() as u64
+                })
+            })
+            .collect();
+        let at_once: u64 = threads.into_iter().map(|t| t.join().unwrap()).sum();
+        let later: u64 = refusals
+            .due(start + REFUSAL_EVERY)
+            .iter()
+            .map(|r| r.count)
+            .sum();
+        assert_eq!(at_once + later, 8_000);
     }
 }
 

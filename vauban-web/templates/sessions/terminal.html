@@ -13,9 +13,9 @@
     <div class="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
         <div class="flex items-center gap-3 sm:gap-4 min-w-0">
             <a href="/assets" class="text-gray-500 hover:text-gray-700 dark:text-gray-400 dark:hover:text-gray-200 flex-shrink-0">
-                <svg class="h-5 w-5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                <svg aria-hidden="true" class="h-5 w-5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
                     <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M10 19l-7-7m0 0l7-7m-7 7h18"/>
-                </svg>
+                </svg><span class="sr-only">Assets</span>
             </a>
             <h1 class="text-lg sm:text-xl lg:text-2xl font-semibold text-gray-900 dark:text-white break-words min-w-0">{{ title }}</h1>
         </div>
@@ -35,7 +35,7 @@
             <button @click="toggleFullscreen()" class="px-3 py-1.5 text-sm bg-gray-600 hover:bg-gray-700 text-white rounded-md">
                 Fullscreen
             </button>
-            <button @click="disconnect()" class="px-3 py-1.5 text-sm bg-red-600 hover:bg-red-700 text-white rounded-md">
+            <button @click="disconnect()" x-show="status !== 'disconnected'" class="px-3 py-1.5 text-sm bg-red-600 hover:bg-red-700 text-white rounded-md">
                 Disconnect
             </button>
         </div>
@@ -44,7 +44,7 @@
     <!-- Terminal status bar -->
     <div class="terminal-status">
         <span class="status-indicator" :class="status"></span>
-        <span x-text="statusText"></span>
+        <span x-text="statusText" role="status"></span>
         <span class="ml-auto text-gray-500">Session: {{ session_id|truncate(8) }}</span>
     </div>
 

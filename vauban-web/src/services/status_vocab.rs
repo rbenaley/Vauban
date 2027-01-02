@@ -52,8 +52,8 @@ impl StatusVocab {
     }
 }
 
-/// `/sessions` history list. `pending` and `orphaned` are
-/// structurally excluded by the handler (they belong to the approval
+/// `/sessions` history list: every status it can show. `pending` and
+/// `orphaned` are structurally excluded by the handler (they belong to the approval
 /// queue), so they get no option. The IACS statuses live in
 /// [`SESSION_HISTORY_IACS`] and are appended only when the
 /// industrial kill-switch is on (see [`session_history_options`]).
@@ -61,8 +61,10 @@ pub const SESSION_HISTORY: StatusVocab = StatusVocab {
     entries: &[
         ("active", "Active"),
         ("connecting", "Connecting"),
+        ("suspended", "Suspended"),
         ("disconnected", "Disconnected"),
         ("terminated", "Terminated"),
+        ("failed", "Failed"),
         ("expired", "Expired"),
         ("approved", "Approved"),
         ("rejected", "Rejected"),
@@ -117,7 +119,8 @@ pub const APPROVAL: StatusVocab = StatusVocab {
     ],
 };
 
-/// `/sessions/my-requests` Access tab (self-service JIT lifecycle).
+/// `/sessions/my-requests` Access tab (self-service JIT lifecycle): every
+/// status a request can have. One left out hid the request from its author.
 /// Labels match the row badges of `MyRequestItem::status_label`.
 pub const MY_REQUESTS: StatusVocab = StatusVocab {
     entries: &[
@@ -127,9 +130,16 @@ pub const MY_REQUESTS: StatusVocab = StatusVocab {
         ("revoked", "Revoked"),
         ("cancelled", "Cancelled"),
         ("expired", "Expired"),
+        ("orphaned", "Orphaned"),
+        ("connecting", "Connecting"),
         ("active", "Connected"),
+        ("suspended", "Suspended"),
         ("disconnected", "Completed"),
         ("terminated", "Terminated"),
+        ("failed", "Failed"),
+        ("waiting_client", "Waiting client"),
+        ("ews_connected", "EWS connected"),
+        ("tunnel_active", "Tunnel active"),
     ],
 };
 
@@ -187,6 +197,21 @@ mod tests {
             None
         );
         assert_eq!(session_history_sanitize(Some("pending".to_string())), None);
+    }
+
+    /// Every status is offered where it can be shown: a row nobody can filter
+    /// is a row the counts do not explain.
+    #[test]
+    fn every_status_of_a_list_has_its_option() {
+        use crate::models::session::SessionStatus;
+        for status in SessionStatus::ALL {
+            let status = status.as_str();
+            assert!(MY_REQUESTS.contains(status), "{status}");
+            let in_history =
+                SESSION_HISTORY.contains(status) || SESSION_HISTORY_IACS.contains(status);
+            let of_the_queue = matches!(status, "pending" | "orphaned");
+            assert_ne!(in_history, of_the_queue, "{status}");
+        }
     }
 
     #[test]
