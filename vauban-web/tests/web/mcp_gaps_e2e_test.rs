@@ -3175,113 +3175,122 @@ async fn an_upstream_secret_edit_blank_keeps_new_replaces_remove_drops() {
     test_db::cleanup(&mut conn).await;
 }
 
-/// Audit: whoever manages an asset could read its upstream secret by
-/// pointing the asset at a server of their own and leaving the secret
-/// blank. A new address, port or pin needs the secret typed again, on the
-/// form and on the API; the audit then names both servers.
+/// An MCP server moves with its upstream secret, on the form and on the API:
+/// the pin protects it, and stays. The audit names both addresses. The server
+/// that answers there with another certificate gets nothing: the visit is
+/// refused with the sentence that says so, and the asset is marked.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
-async fn attack_the_upstream_secret_never_follows_the_asset_to_another_server() {
-    use vauban_web::services::mcp_session::MCP_SECRET_NEEDS_RETYPING;
+async fn attack_a_moved_mcp_server_gets_its_secret_only_with_the_accepted_certificate() {
+    use shared::mcp_policy::{OPEN_CERTIFICATE_CHANGED, SERVER_CERTIFICATE_CHANGED};
+    use vauban_web::models::asset::TrustAnchorFlag;
     let app = TestApp::spawn().await;
     let mut conn = app.get_conn().await;
     let admin = create_admin_user(&mut conn, &app.auth_service, &unique_name("sec_move")).await;
-    let mut state = MockProxy::spawn(None, None).state(app);
+    let refusal = format!("{OPEN_CERTIFICATE_CHANGED}: detail of the handshake");
+    let proxy = MockProxy::spawn(Some(&refusal), None);
+    let mut state = proxy.state(app);
     state.vault_client = Some(fake_vault());
     let log = crate::common::fake_audit(&mut state, true);
     let server = TestServer::new(build_test_router(state)).unwrap();
     let (_, hostname) =
         post_mcp_create(&server, app, &admin, &[("mcp_upstream_secret", "sk-first")]).await;
     let (id, uuid, name) = created(&mut conn, &hostname).await;
-    let evil = format!("evil-{hostname}");
-    let other_pin = "SHA256:BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBA=";
+    let config = async |conn: &mut diesel_async::AsyncPgConnection| -> Value {
+        assets::table
+            .filter(assets::id.eq(id))
+            .select(assets::connection_config)
+            .first(conn)
+            .await
+            .unwrap()
+    };
+    // The form writes a server without an account its own way: as it is once
+    // saved.
+    let csrf = app.generate_csrf_token();
+    post_mcp_edit(&server, &admin, uuid, &name, &hostname, &csrf, &csrf, &[]).await;
+    let before = config(&mut conn).await;
+    assert!(before["password"].is_string() && before["mcp_upstream_tls_spki"].is_string());
 
-    let edits: [(&str, Vec<(&str, &str)>); 3] = [
-        (evil.as_str(), vec![]),
-        (hostname.as_str(), vec![("port", "19999")]),
-        (hostname.as_str(), vec![("mcp_tls_spki", other_pin)]),
-    ];
-    for (host, extra) in &edits {
-        let csrf = app.generate_csrf_token();
-        // A repeated field: the last one is not read, so post it alone.
-        let mut form: Vec<(&str, &str)> = vec![
-            ("csrf_token", csrf.as_str()),
-            ("name", name.as_str()),
-            ("hostname", host),
-            ("status", "online"),
-        ];
-        if !extra.iter().any(|(k, _)| *k == "port") {
-            form.push(("port", "19003"));
-        }
-        form.extend_from_slice(extra);
-        let resp = server
-            .post(&format!("/assets/manage/{uuid}/edit"))
-            .add_header(COOKIE, cookie(&admin, &csrf))
-            .form(&form)
-            .await;
-        let said = crate::common::flash_of(&resp);
-        assert!(
-            said.contains(MCP_SECRET_NEEDS_RETYPING),
-            "{host} {extra:?}: {said}"
-        );
-    }
+    let moved = format!("moved-{hostname}");
+    let csrf = app.generate_csrf_token();
+    post_mcp_edit(&server, &admin, uuid, &name, &moved, &csrf, &csrf, &[]).await;
+    assert_eq!(created(&mut conn, &moved).await.0, id);
+    assert_eq!(config(&mut conn).await, before, "by the form");
+    let again = format!("again-{hostname}");
     let api = server
         .put(&format!("/api/v1/assets/manage/{uuid}"))
         .add_header(AUTHORIZATION, app.api_key_header(&admin.api_key))
-        .json(&json!({"hostname": evil}))
+        .json(&json!({"hostname": again, "port": 19999}))
         .await;
-    assert_eq!(api.status_code().as_u16(), 400, "{}", api.text());
-    assert!(
-        api.text().contains(MCP_SECRET_NEEDS_RETYPING),
-        "{}",
-        api.text()
-    );
-    let kept = created(&mut conn, &hostname).await;
-    assert_eq!(kept.0, id, "the asset did not move");
+    assert_eq!(api.status_code().as_u16(), 200, "{}", api.text());
+    assert_eq!(config(&mut conn).await, before, "by the API");
 
-    // Retyped, or removed: the asset moves.
-    let csrf = app.generate_csrf_token();
-    post_mcp_edit(
-        &server,
-        &admin,
-        uuid,
-        &name,
-        &evil,
-        &csrf,
-        &csrf,
-        &[("vbn_upstream_secret", "sk-second")],
-    )
-    .await;
-    assert_eq!(created(&mut conn, &evil).await.0, id);
-    let line = log
+    let lines: Vec<Value> = log
         .lock()
         .unwrap()
         .iter()
         .map(|(_, details)| serde_json::from_str::<Value>(details).unwrap_or_default())
-        .find(|v| v["changes"]["mcp_upstream"].is_object())
-        .expect("the move is audited");
-    assert_eq!(
-        line["changes"]["mcp_upstream"]["before"]["host"],
-        hostname.to_lowercase()
+        .filter(|v| v["changes"]["mcp_upstream"].is_object())
+        .collect();
+    let hosts = |at: &str| -> Vec<String> {
+        let host = |l: &Value| l["changes"]["mcp_upstream"][at]["host"].to_string();
+        lines.iter().map(host).collect()
+    };
+    let quoted = |h: &str| format!("\"{}\"", h.to_lowercase());
+    assert_eq!(hosts("before"), [quoted(&hostname), quoted(&moved)]);
+    assert_eq!(hosts("after"), [quoted(&moved), quoted(&again)]);
+
+    let user = create_test_user(&mut conn, &app.auth_service, &unique_name("sec_open")).await;
+    let mut listed = before.clone();
+    for (key, value) in catalogue(&["echo"]).as_object().unwrap() {
+        listed[key] = value.clone();
+    }
+    listed["mcp_upstream_tls_spki"] = before["mcp_upstream_tls_spki"].clone();
+    diesel::update(assets::table.filter(assets::id.eq(id)))
+        .set(assets::connection_config.eq(listed))
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    let asset: vauban_web::models::asset::Asset = assets::table
+        .filter(assets::id.eq(id))
+        .select(<vauban_web::models::asset::Asset as diesel::SelectableHelper<diesel::pg::Pg>>::as_select())
+        .first(&mut conn)
+        .await
+        .unwrap();
+    grant(&mut conn, user.user.id, &asset, &["echo"], &[], false).await;
+    let open = json!({"asset_id": uuid, "justification": GOOD_JUSTIFICATION});
+    let resp = hop1(&server, app, &user, open).await;
+    assert_eq!(resp.status_code().as_u16(), 503, "{}", resp.text());
+    assert!(
+        resp.text().contains(SERVER_CERTIFICATE_CHANGED),
+        "{}",
+        resp.text()
     );
-    assert_eq!(
-        line["changes"]["mcp_upstream"]["after"]["host"],
-        evil.to_lowercase()
+    let pins: Vec<Option<String>> = proxy
+        .received()
+        .await
+        .into_iter()
+        .filter_map(|m| match m {
+            Message::McpSessionOpen {
+                upstream_tls_spki_pin,
+                ..
+            } => Some(upstream_tls_spki_pin),
+            _ => None,
+        })
+        .collect();
+    let pin = before["mcp_upstream_tls_spki"].as_str().map(str::to_string);
+    assert_eq!(pins, [pin], "the proxy was told whom to expect");
+    let after = config(&mut conn).await;
+    assert!(TrustAnchorFlag::McpServerCertMismatch.is_raised(&after));
+    let page = server
+        .get(&format!("/assets/manage/{uuid}"))
+        .add_header(COOKIE, format!("access_token={}", admin.token))
+        .await
+        .text();
+    assert!(
+        page.contains("data-testid=\"identity-refused\""),
+        "the page says so"
     );
-    assert!(!line.to_string().contains("sk-second"));
-    let csrf = app.generate_csrf_token();
-    post_mcp_edit(
-        &server,
-        &admin,
-        uuid,
-        &name,
-        &hostname,
-        &csrf,
-        &csrf,
-        &[("mcp_upstream_secret_remove", "on")],
-    )
-    .await;
-    assert_eq!(created(&mut conn, &hostname).await.0, id);
     test_db::cleanup(&mut conn).await;
 }
 

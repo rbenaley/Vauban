@@ -998,7 +998,7 @@ async fn serve_channel(request: ChannelRequest) {
         biased;
         _ = closer.closed() => Err(DbSessionEnd::TransportClosed),
         () = until(deadline) => Err(DbSessionEnd::Deadline),
-        opened = sql.routes.open(resolution) => opened.map_err(|_| DbSessionEnd::RouteRefused),
+        opened = sql.routes.open(resolution) => opened.map_err(crate::route::RouteError::end),
     };
     let upstream = match opened {
         Ok(upstream) => upstream,

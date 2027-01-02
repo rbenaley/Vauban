@@ -136,6 +136,15 @@
         </div>
     </div>
 
+    {% if asset.identity_refused %}
+    <div class="rounded-md bg-red-50 dark:bg-red-900/30 p-4" role="alert" data-testid="identity-refused">
+        <h3 class="text-sm font-medium text-red-800 dark:text-red-200">This server did not show the identity accepted for it</h3>
+        <p class="mt-1 text-sm text-red-700 dark:text-red-300">
+            The connection was refused and no secret was sent. Check the server first. If its certificate was replaced on purpose, edit the asset to accept the new one; if the server is right again, {% if asset.sql_route.is_some() %}test the route{% else %}run a tool discovery{% endif %}.
+        </p>
+    </div>
+    {% endif %}
+
     <!-- Connection Details -->
     <div class="bg-white dark:bg-gray-800 shadow rounded-lg overflow-hidden">
         <div class="px-4 py-5 sm:px-6 border-b border-gray-200 dark:border-gray-700">

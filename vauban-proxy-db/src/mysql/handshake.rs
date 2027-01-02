@@ -134,9 +134,15 @@ impl HandshakeError {
         }
     }
 
-    /// True when the failure is the route's (who the engine is).
-    pub const fn is_route(self) -> bool {
-        matches!(self, HandshakeError::TlsRefused | HandshakeError::Tls(_))
+    /// How the connection ends: the failure is the route's (who the
+    /// engine is), or the engine's answer.
+    pub const fn end(self) -> shared::messages::DbSessionEnd {
+        use shared::messages::DbSessionEnd;
+        match self {
+            HandshakeError::Tls(e) => e.end(),
+            HandshakeError::TlsRefused => DbSessionEnd::RouteRefused,
+            _ => DbSessionEnd::EngineRefused,
+        }
     }
 }
 

@@ -261,14 +261,17 @@ async fn attack_target_host_key_mismatch_closes_both_sides() {
     );
 
     let (session_id, cause) = bench.backend.wait_closed().await;
-    assert_eq!(cause, SftpCloseCause::TargetFailed);
+    assert_eq!(cause, SftpCloseCause::HostKeyMismatch);
     // The password of the target was never sent to the impostor.
     assert_eq!(target.state.auth_attempts.load(Ordering::SeqCst), 0);
     assert!(bench.backend.opened().is_empty());
     assert_eq!(bench.listener.connections(), 0);
     // The attempt is on record: a journal with its cause, sealed.
     let journal = bench.backend.journal(&session_id);
-    assert_eq!(journal.lines().last().unwrap()["cause"], "target_failed");
+    assert_eq!(
+        journal.lines().last().unwrap()["cause"],
+        "host_key_mismatch"
+    );
     assert_eq!(bench.backend.recordings.lock().unwrap().len(), 1);
 }
 

@@ -71,11 +71,7 @@ pub async fn get_asset(
     let asset_uuid = Uuid::parse_str(&asset_uuid_str)
         .map_err(|_| AppError::Validation("Invalid UUID format".to_string()))?;
 
-    let mut conn = state
-        .db_pool
-        .get()
-        .await
-        .map_err(|e| AppError::Internal(anyhow::anyhow!("DB error: {}", e)))?;
+    let mut conn = crate::db::get_connection(&state.db_pool).await?;
     let asset = provision_scope::load_asset(&mut conn, asset_uuid, caller).await?;
 
     // Industrial kill-switch (layer 4 of 4): anti-enumeration on
@@ -95,11 +91,13 @@ pub async fn create_asset(
     user: AuthUser,
     perms: PermissionContext,
     caller: ApiCaller,
-    ApiJson(request): ApiJson<CreateAssetRequest>,
+    ApiJson(mut request): ApiJson<CreateAssetRequest>,
 ) -> AppResult<Json<AssetDetail>> {
     if !perms.assets_manage {
         return Err(AppError::forbidden("assets:manage"));
     }
+    // Checked, compared and stored as one and the same text.
+    request.hostname = request.hostname.trim().to_string();
 
     validator::Validate::validate(&request)
         .map_err(|e| AppError::Validation(crate::error::validation_message(&e)))?;
@@ -200,11 +198,7 @@ pub async fn create_asset(
             .map_err(|e| AppError::Validation(e.to_string()))?;
     }
 
-    let mut conn = state
-        .db_pool
-        .get()
-        .await
-        .map_err(|e| AppError::Internal(anyhow::anyhow!("DB error: {}", e)))?;
+    let mut conn = crate::db::get_connection(&state.db_pool).await?;
 
     // Route of a SQL asset: the gateway is looked up and checked, then
     // the route is validated by the service the web form uses. The
@@ -258,17 +252,8 @@ pub async fn create_asset(
         },
     };
 
-    let strip = |s: &str| -> String {
-        ammonia::Builder::new()
-            .tags(std::collections::HashSet::new())
-            .clean(s)
-            .to_string()
-    };
-    let sanitized_name = strip(&request.name);
+    let sanitized_name = stored_name(&request.name).map_err(|e| AppError::Validation(e.into()))?;
     let sanitized_description = request.description.map(|d| strip(&d));
-    if !name_fits(&sanitized_name) {
-        return Err(AppError::Validation(NAME_TOO_LONG.to_string()));
-    }
     if let Some(said) = grown_too_long(
         "Description",
         sanitized_description.as_deref(),
@@ -359,10 +344,18 @@ pub async fn create_asset(
         use crate::schema::asset_groups;
         let groups: Vec<(i32, Uuid)> = asset_groups::table
             .filter(asset_groups::id.eq_any(&group_ids))
+            .filter(asset_groups::is_deleted.eq(false))
             .select((asset_groups::id, asset_groups::uuid))
             .load(&mut conn)
             .await
             .map_err(AppError::Database)?;
+        // A deleted group is as unknown as one that never was.
+        if group_ids
+            .iter()
+            .any(|wanted| !groups.iter().any(|(found, _)| found == wanted))
+        {
+            return Err(AppError::Validation(UNKNOWN_GROUP.to_string()));
+        }
         drop(conn);
         server
             .announce(&state)
@@ -476,12 +469,31 @@ pub async fn create_asset(
     Ok(Json(detail_of(&mut conn, asset).await))
 }
 
-/// Whether an asset's name fits its column as it is stored, where an
-/// escaped character counts for more than one: told before anything is
-/// announced to the audit log.
-fn name_fits(stored: &str) -> bool {
-    stored.chars().count() <= NAME_MAX
+/// Text without any markup, as it is stored.
+fn strip(text: &str) -> String {
+    ammonia::Builder::new()
+        .tags(std::collections::HashSet::new())
+        .clean(text)
+        .to_string()
 }
+
+/// The name of an asset as it is stored: cleaned first, then checked, so that
+/// a name of spaces or of markup alone is not one. Its column counts an
+/// escaped character for more than one: told before anything is announced to
+/// the audit log.
+fn stored_name(typed: &str) -> Result<String, &'static str> {
+    let cleaned = strip(typed.trim());
+    if cleaned.trim().is_empty() {
+        return Err("The name of an asset cannot be empty.");
+    }
+    if cleaned.chars().count() > NAME_MAX {
+        return Err(NAME_TOO_LONG);
+    }
+    Ok(cleaned)
+}
+
+/// The refusal of a group that is not there, or not any more.
+const UNKNOWN_GROUP: &str = "One of the asset groups does not exist.";
 
 /// The refusal of a name that does not.
 const NAME_TOO_LONG: &str =
@@ -537,7 +549,7 @@ pub async fn update_asset(
     caller: ApiCaller,
     headers: HeaderMap,
     Path(asset_uuid_str): Path<String>,
-    ApiJson(request): ApiJson<UpdateAssetRequest>,
+    ApiJson(mut request): ApiJson<UpdateAssetRequest>,
 ) -> Response {
     use crate::error::{htmx_error_response, is_htmx_request};
 
@@ -546,10 +558,29 @@ pub async fn update_asset(
     }
 
     let is_htmx = is_htmx_request(&headers);
+    request.hostname = request.hostname.map(|h| h.trim().to_string());
+
+    // An outage is not the caller's mistake: a script reads 503 and tries
+    // again.
+    macro_rules! unavailable {
+        ($said:expr) => {
+            if is_htmx {
+                return htmx_error_response(StatusCode::SERVICE_UNAVAILABLE, $said).into_response();
+            } else {
+                return AppError::Unavailable {
+                    sentence: $said,
+                    cause: format!("asset not changed: {}", $said),
+                }
+                .into_response();
+            }
+        };
+    }
 
     macro_rules! handle_error {
         ($status:expr, $msg:expr) => {
-            if is_htmx {
+            if $msg == crate::error::NOT_READ {
+                unavailable!(crate::error::NOT_READ);
+            } else if is_htmx {
                 return htmx_error_response($status, $msg).into_response();
             } else if $status == StatusCode::NOT_FOUND {
                 return AppError::NotFound($msg.to_string()).into_response();
@@ -599,7 +630,10 @@ pub async fn update_asset(
 
     let mut conn = match state.db_pool.get().await {
         Ok(c) => c,
-        Err(e) => return AppError::Internal(anyhow::anyhow!("DB error: {}", e)).into_response(),
+        Err(e) => {
+            tracing::error!(error = %e, "asset not updated: no database connection");
+            unavailable!("Database unavailable");
+        }
     };
 
     use crate::schema::assets::dsl::{
@@ -805,25 +839,24 @@ pub async fn update_asset(
         }
     }
 
+    let before = asset_credentials::Destination::of(&existing);
+    let after = asset_credentials::Destination::new(
+        existing.asset_type,
+        &new_hostname,
+        new_port,
+        match &new_route_columns {
+            Some((mode, gateway, tls_name, _)) => (Some(mode.clone()), *gateway, tls_name.clone()),
+            None => (None, None, None),
+        },
+        &new_connection_config,
+    );
+    asset_credentials::forget_refused_sql_server(&before, &after, &mut new_connection_config);
     // A provisioning key cannot send stored credentials elsewhere: they
     // were given for another destination, perhaps by someone else. It
     // replaces or clears every one of them in the same request. The
     // pinned identity of the former address goes with it, so that the
     // key can pin the new one.
     if caller.provision_key().is_some() {
-        use asset_credentials::Destination;
-        let route = match &new_route_columns {
-            Some((mode, gateway, tls_name, _)) => (Some(mode.clone()), *gateway, tls_name.clone()),
-            None => (None, None, None),
-        };
-        let before = Destination::of(&existing);
-        let after = Destination::new(
-            existing.asset_type,
-            &new_hostname,
-            new_port,
-            route,
-            &new_connection_config,
-        );
         if before != after
             && asset_credentials::keeps_a_stored_secret(
                 &existing.connection_config,
@@ -846,6 +879,21 @@ pub async fn update_asset(
             asset_credentials::forget_pins(&mut new_connection_config);
         }
     }
+    // A user moves an asset with its secret: the identity pinned for the
+    // target protects it. Of a SQL server, that identity is a setting: who
+    // changes it says that the secret goes with it.
+    let route_changes = match asset_credentials::confirmed_route_changes(
+        &existing,
+        &after,
+        &new_connection_config,
+        request.confirm_route_change,
+    ) {
+        Ok(changes) => changes,
+        Err(said) if is_htmx => {
+            return htmx_error_response(StatusCode::CONFLICT, said).into_response();
+        }
+        Err(said) => return AppError::Conflict(said.to_string()).into_response(),
+    };
     // Outside any transaction: the vault answers over a pipe.
     if let Err(e) = asset_credentials::seal(
         state.vault_client.as_deref(),
@@ -872,34 +920,13 @@ pub async fn update_asset(
         &new_connection_config,
     );
 
-    // The API takes no upstream secret: the web form retypes it, and
-    // `credentials.clear` removes it.
-    if crate::services::mcp_session::mcp_secret_would_follow(
-        &existing,
-        existing.asset_type,
-        &new_hostname,
-        new_port,
-        &new_connection_config,
-        false,
-    ) {
-        handle_error!(
-            StatusCode::BAD_REQUEST,
-            crate::services::mcp_session::MCP_SECRET_NEEDS_RETYPING
-        );
-    }
-    let strip = |s: &str| -> String {
-        ammonia::Builder::new()
-            .tags(std::collections::HashSet::new())
-            .clean(s)
-            .to_string()
+    let sanitized_name = match request.name.as_deref().map(stored_name) {
+        None => existing.name.clone(),
+        Some(Ok(cleaned)) => cleaned,
+        Some(Err(said)) => {
+            handle_error!(StatusCode::BAD_REQUEST, said);
+        }
     };
-    let sanitized_name = request
-        .name
-        .map(|n| strip(&n))
-        .unwrap_or_else(|| existing.name.clone());
-    if !name_fits(&sanitized_name) {
-        handle_error!(StatusCode::BAD_REQUEST, NAME_TOO_LONG);
-    }
     let sanitized_description = request.description.map(|d| strip(&d));
     if let Some(said) = grown_too_long(
         "Description",
@@ -908,21 +935,6 @@ pub async fn update_asset(
         DESCRIPTION_MAX,
     ) {
         handle_error!(StatusCode::BAD_REQUEST, &said);
-    }
-    // An outage while an MCP server moves is not the caller's mistake: a
-    // script reads 503 and tries again.
-    macro_rules! unavailable {
-        ($said:expr) => {
-            if is_htmx {
-                return htmx_error_response(StatusCode::SERVICE_UNAVAILABLE, $said).into_response();
-            } else {
-                return AppError::Unavailable {
-                    sentence: $said,
-                    cause: format!("asset not changed: {}", $said),
-                }
-                .into_response();
-            }
-        };
     }
     let stamp = Utc::now();
     let change = if mcp_upstream_moved {
@@ -937,6 +949,7 @@ pub async fn update_asset(
         )
     } else {
         RuleChange::server_edited(asset_uuid, (existing.updated_at, stamp), &user.uuid)
+            .route_change_confirmed(&route_changes)
     };
     let change = change.over_the_api(caller.key_uuid);
 
@@ -1093,10 +1106,11 @@ pub async fn update_asset(
             if !is_htmx {
                 return e.into_response();
             }
-            handle_error!(
+            return htmx_error_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                "Database operation failed"
-            );
+                "Database operation failed",
+            )
+            .into_response();
         }
     };
 
@@ -1109,8 +1123,7 @@ pub async fn update_asset(
             crate::services::db_route::bump_dependents_of_gateway(&mut conn, asset.id).await
         {
             tracing::error!(asset = %asset_uuid, error = %e, "route revision of dependent SQL assets not moved");
-            handle_error!(
-                StatusCode::INTERNAL_SERVER_ERROR,
+            unavailable!(
                 "The asset was updated, but the SQL assets that use it as a gateway were not \
                  re-versioned. Save it again."
             );
@@ -1181,17 +1194,14 @@ pub async fn list_asset_groups(
     use crate::schema::asset_groups::dsl as ag;
     use crate::schema::assets::dsl as a;
 
-    let mut conn = state
-        .db_pool
-        .get()
-        .await
-        .map_err(|e| AppError::Internal(anyhow::anyhow!("DB error: {}", e)))?;
+    let mut conn = crate::db::get_connection(&state.db_pool).await?;
 
+    let (rows, from) = crate::services::list_filters::api_page(params.limit, 100, params.offset);
     let groups: Vec<AssetGroup> = ag::asset_groups
         .filter(ag::is_deleted.eq(false))
         .order(ag::name.asc())
-        .limit(params.limit.unwrap_or(100))
-        .offset(params.offset.unwrap_or(0))
+        .limit(rows)
+        .offset(from)
         .load(&mut conn)
         .await?;
 
@@ -1261,11 +1271,7 @@ pub async fn list_group_assets(
     let group_uuid = Uuid::parse_str(&group_uuid_str)
         .map_err(|_| AppError::Validation("Invalid UUID format".to_string()))?;
 
-    let mut conn = state
-        .db_pool
-        .get()
-        .await
-        .map_err(|e| AppError::Internal(anyhow::anyhow!("DB error: {}", e)))?;
+    let mut conn = crate::db::get_connection(&state.db_pool).await?;
 
     let group: AssetGroup = ag::asset_groups
         .filter(ag::uuid.eq(group_uuid))
@@ -1279,14 +1285,15 @@ pub async fn list_group_assets(
             _ => AppError::Database(e),
         })?;
 
+    let (rows, from) = crate::services::list_filters::api_page(params.limit, 100, params.offset);
     let group_assets: Vec<Asset> = a::assets
         .inner_join(aag::asset_asset_groups.on(a::id.eq(aag::asset_id)))
         .filter(aag::asset_group_id.eq(group.id))
         .filter(a::is_deleted.eq(false))
         .order(a::name.asc())
         .select(Asset::as_select())
-        .limit(params.limit.unwrap_or(100))
-        .offset(params.offset.unwrap_or(0))
+        .limit(rows)
+        .offset(from)
         .load(&mut conn)
         .await?;
 
@@ -1425,11 +1432,7 @@ pub async fn test_connection(
     if let Some(seconds) = connection_test::key_must_wait(&state, caller).await? {
         return Ok(connection_test::wait_response(seconds));
     }
-    let mut conn = state
-        .db_pool
-        .get()
-        .await
-        .map_err(|e| AppError::Internal(anyhow::anyhow!("DB error: {}", e)))?;
+    let mut conn = crate::db::get_connection(&state.db_pool).await?;
     let asset = provision_scope::load_asset(&mut conn, asset_uuid, caller).await?;
     // Kill-switch, as for the detail of an asset.
     if !state.config.industrial.enabled && asset.asset_type.is_iacs() {
@@ -1582,11 +1585,7 @@ async fn pin_ssh_host_key(
         .as_ref()
         .ok_or_else(|| AppError::Internal(anyhow::anyhow!("SSH proxy not available")))?;
 
-    let mut conn = state
-        .db_pool
-        .get()
-        .await
-        .map_err(|e| AppError::Internal(anyhow::anyhow!("DB error: {}", e)))?;
+    let mut conn = crate::db::get_connection(&state.db_pool).await?;
 
     let asset: Asset = provision_scope::load_asset(&mut conn, asset_uuid, caller).await?;
     *reached = true;
@@ -1703,11 +1702,7 @@ async fn pin_ssh_host_key(
 
     // Issue #22 — fetching/refreshing the SSH host key mutates
     // `connection_config`, so we re-stamp the audit actor too.
-    let mut conn = state
-        .db_pool
-        .get()
-        .await
-        .map_err(|e| AppError::Internal(anyhow::anyhow!("DB error: {}", e)))?;
+    let mut conn = crate::db::get_connection(&state.db_pool).await?;
     let actor_id = crate::services::audit_authors::resolve_actor_id(&mut conn, &user.uuid).await;
 
     // Three keys, set in place, and only if the pin is still the one
@@ -1794,11 +1789,7 @@ pub async fn get_ssh_host_key_status(
     let asset_uuid = Uuid::parse_str(&asset_uuid_str)
         .map_err(|_| AppError::Validation("Invalid UUID format".to_string()))?;
 
-    let mut conn = state
-        .db_pool
-        .get()
-        .await
-        .map_err(|e| AppError::Internal(anyhow::anyhow!("DB error: {}", e)))?;
+    let mut conn = crate::db::get_connection(&state.db_pool).await?;
 
     let asset: Asset = provision_scope::load_asset(&mut conn, asset_uuid, caller).await?;
 
@@ -1925,11 +1916,7 @@ async fn pin_rdp_server_cert(
         .as_ref()
         .ok_or_else(|| AppError::Internal(anyhow::anyhow!("RDP proxy not available")))?;
 
-    let mut conn = state
-        .db_pool
-        .get()
-        .await
-        .map_err(|e| AppError::Internal(anyhow::anyhow!("DB error: {}", e)))?;
+    let mut conn = crate::db::get_connection(&state.db_pool).await?;
 
     let asset: Asset = provision_scope::load_asset(&mut conn, asset_uuid, caller).await?;
     *reached = true;
@@ -2038,11 +2025,7 @@ async fn pin_rdp_server_cert(
         ));
     }
 
-    let mut conn = state
-        .db_pool
-        .get()
-        .await
-        .map_err(|e| AppError::Internal(anyhow::anyhow!("DB error: {}", e)))?;
+    let mut conn = crate::db::get_connection(&state.db_pool).await?;
     let actor_id = crate::services::audit_authors::resolve_actor_id(&mut conn, &user.uuid).await;
 
     // As for the SSH host key: three keys, in place, conditional on the
@@ -2117,11 +2100,7 @@ pub async fn get_rdp_server_cert_status(
     let asset_uuid = Uuid::parse_str(&asset_uuid_str)
         .map_err(|_| AppError::Validation("Invalid UUID format".to_string()))?;
 
-    let mut conn = state
-        .db_pool
-        .get()
-        .await
-        .map_err(|e| AppError::Internal(anyhow::anyhow!("DB error: {}", e)))?;
+    let mut conn = crate::db::get_connection(&state.db_pool).await?;
 
     let asset: Asset = provision_scope::load_asset(&mut conn, asset_uuid, caller).await?;
 

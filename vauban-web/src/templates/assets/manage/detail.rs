@@ -70,6 +70,9 @@ pub struct ManageAssetDetail {
     /// certificate disagreed with the pinned one
     /// (`connection_config.rdp_server_cert_mismatch`).
     pub rdp_server_cert_mismatch: bool,
+    /// The last connection to an MCP or a SQL server was refused: it did not
+    /// show the accepted certificate.
+    pub identity_refused: bool,
     /// Hop-2 tunnel SPKI pin (`SHA256:<base64>`) the shim learns on
     /// first use. Set for MCP assets only, once the supervisor has
     /// provisioned the leaf identity.

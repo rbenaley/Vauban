@@ -195,9 +195,10 @@ fn sftp_access_response_indices_are_frozen() {
 #[test]
 fn sftp_closed_set_encodings_are_frozen() {
     let causes: Vec<u8> = SftpCloseCause::ALL.iter().map(|c| encode(c)[0]).collect();
-    assert_eq!(causes, (0u8..11).collect::<Vec<_>>());
+    assert_eq!(causes, (0u8..12).collect::<Vec<_>>());
     assert_eq!(SftpCloseCause::ALL[0], SftpCloseCause::ClientClosed);
     assert_eq!(SftpCloseCause::ALL[10], SftpCloseCause::Internal);
+    assert_eq!(SftpCloseCause::ALL[11], SftpCloseCause::HostKeyMismatch);
 
     let denials: Vec<u8> = SftpMandateDenial::ALL
         .iter()

@@ -239,11 +239,7 @@ impl Engine for PostgresEngine {
                     &wire::error_response("FATAL", "08006", &message),
                 )
                 .await;
-                return SessionOutcome::ended(if e.is_route() {
-                    DbSessionEnd::RouteRefused
-                } else {
-                    DbSessionEnd::EngineRefused
-                });
+                return SessionOutcome::ended(e.end());
             }
             Err(_) => {
                 warn!(session_id, "postgres: engine connection timed out");

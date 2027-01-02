@@ -61,11 +61,7 @@ pub async fn list_sessions(
         return Err(AppError::forbidden("sessions:read"));
     }
 
-    let mut conn = state
-        .db_pool
-        .get()
-        .await
-        .map_err(|e| AppError::Internal(anyhow::anyhow!("DB error: {}", e)))?;
+    let mut conn = crate::db::get_connection(&state.db_pool).await?;
 
     let caller_uuid = Uuid::parse_str(&user.uuid)
         .map_err(|_| AppError::Internal(anyhow::anyhow!("invalid caller uuid")))?;
@@ -137,9 +133,10 @@ pub async fn list_sessions(
         q = q.filter(status.eq(s));
     }
 
+    let (rows, from) = crate::services::list_filters::api_page(params.limit, 50, params.offset);
     let sessions_list = q
-        .limit(params.limit.unwrap_or(50))
-        .offset(params.offset.unwrap_or(0))
+        .limit(rows)
+        .offset(from)
         .order(created_at.desc())
         .load::<ProxySession>(&mut conn)
         .await?;
@@ -205,11 +202,7 @@ pub async fn get_session(
         }
     }
 
-    let mut conn = state
-        .db_pool
-        .get()
-        .await
-        .map_err(|e| AppError::Internal(anyhow::anyhow!("DB error: {}", e)))?;
+    let mut conn = crate::db::get_connection(&state.db_pool).await?;
     let session = proxy_sessions
         .filter(uuid.eq(session_uuid))
         .first::<ProxySession>(&mut conn)
@@ -263,11 +256,7 @@ pub async fn create_session(
     validator::Validate::validate(&request)
         .map_err(|e| AppError::Validation(crate::error::validation_message(&e)))?;
 
-    let mut conn = state
-        .db_pool
-        .get()
-        .await
-        .map_err(|e| AppError::Internal(anyhow::anyhow!("DB error: {}", e)))?;
+    let mut conn = crate::db::get_connection(&state.db_pool).await?;
 
     // Resolve the user's internal ID
     let user_uuid_parsed = Uuid::parse_str(&user.uuid)
@@ -461,11 +450,7 @@ pub async fn terminate_session(
     }
 
     let htmx = is_htmx_request(&headers);
-    let mut conn = state
-        .db_pool
-        .get()
-        .await
-        .map_err(|e| AppError::Internal(anyhow::anyhow!("DB error: {}", e)))?;
+    let mut conn = crate::db::get_connection(&state.db_pool).await?;
 
     let session_row: ProxySession = proxy_sessions
         .filter(uuid.eq(session_uuid))
@@ -476,6 +461,11 @@ pub async fn terminate_session(
             _ => AppError::Database(e),
         })?;
     drop(conn);
+    // A request for approval is withdrawn or revoked, which is another
+    // decision: ended here, it would look like a session that ran.
+    if ["pending", "approved"].contains(&session_row.status.as_str()) {
+        return Err(AppError::Conflict(NOT_A_SESSION.to_string()));
+    }
 
     // Shared terminate core: DB update (+ recording fields), hydration
     // enqueue, proxy-side force-close (SSH/RDP/IACS). Same seam as
@@ -490,21 +480,26 @@ pub async fn terminate_session(
     };
     // An MCP visit ends whole even when its caller hangs up
     // (`middleware::run_to_end`).
-    let updated_session = crate::services::session_termination::terminate_live_session(
+    let ended = crate::services::session_termination::end_live_session(
         &state,
         &session_row,
         reason,
         decided_by,
     )
     .await?;
+    let updated_session = ended.row;
 
-    // Cut whatever the audit says: its line is sent again until it is written.
-    crate::services::audit::correct_apart(
-        &state,
-        crate::ipc::AuditEvent::new(shared::messages::AuditEventType::SessionTerminated, "{}")
-            .user(user.uuid.clone())
-            .session(session_uuid.to_string()),
-    );
+    // Cut whatever the audit says: its line is sent again until it is
+    // written. A session that had already ended was not ended by this
+    // request: no line.
+    if ended.now {
+        crate::services::audit::correct_apart(
+            &state,
+            crate::ipc::AuditEvent::new(shared::messages::AuditEventType::SessionTerminated, "{}")
+                .user(user.uuid.clone())
+                .session(session_uuid.to_string()),
+        );
+    }
 
     // Push real-time updates to /sessions and /sessions/active page subscribers
     crate::services::session_termination::broadcast_session_list_updates(&state).await;
@@ -531,7 +526,7 @@ pub async fn terminate_session(
                                 </span>
                             </div>
                             <div class="mt-1 flex items-center text-sm text-gray-500 dark:text-gray-400">
-                                <span>Session disconnected by administrator</span>
+                                <span>This session has ended.</span>
                             </div>
                         </div>
                     </div>
@@ -543,6 +538,10 @@ pub async fn terminate_session(
         Ok(Json(updated_session).into_response())
     }
 }
+
+/// A request to end what is only a request for approval.
+const NOT_A_SESSION: &str =
+    "This is a request for approval, not a session: cancel the request or revoke the approval.";
 
 #[cfg(test)]
 mod tests {
@@ -583,7 +582,7 @@ mod tests {
     fn test_terminate_session_routes_through_shared_core() {
         let body = terminate_session_body();
         assert!(
-            body.contains("session_termination::terminate_live_session"),
+            body.contains("session_termination::end_live_session"),
             "terminate_session must delegate to services::session_termination"
         );
     }

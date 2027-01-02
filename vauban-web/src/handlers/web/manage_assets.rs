@@ -1459,6 +1459,11 @@ pub async fn asset_detail(
         ssh_host_key_mismatch,
         rdp_server_cert_fingerprint,
         rdp_server_cert_mismatch,
+        identity_refused: {
+            use crate::models::asset::TrustAnchorFlag;
+            TrustAnchorFlag::McpServerCertMismatch.is_raised(asset_connection_config)
+                || TrustAnchorFlag::SqlServerCertMismatch.is_raised(asset_connection_config)
+        },
         mcp_tunnel_spki,
         sql_route,
     };
@@ -1887,6 +1892,9 @@ pub struct UpdateAssetForm {
     pub db_tls_ca_pem: Option<String>,
     pub db_tls_cert_pin: Option<String>,
     pub db_database: Option<String>,
+    /// `on`: the stored secret of a SQL asset goes to the server the new
+    /// route names.
+    pub confirm_route_change: Option<String>,
 }
 
 /// Form data for deleting an asset (admin web form).
@@ -1925,10 +1933,13 @@ fn edit_page_version(shown: &ShownAsset<'_>) -> String {
     let mut config = shown.config.clone();
     if let Some(fields) = config.as_object_mut() {
         fields.remove("ssh_pubkey_pushed");
-        for flag in crate::models::asset::TrustAnchorFlag::ALL {
-            for key in [flag.key(), flag.pin_key(), flag.fingerprint_key()] {
-                fields.remove(key);
-            }
+        use crate::models::asset::TrustAnchorFlag;
+        for flag in TrustAnchorFlag::ALL {
+            fields.remove(flag.key());
+        }
+        for flag in TrustAnchorFlag::PINNED_APART {
+            fields.remove(flag.pin_key());
+            fields.remove(flag.fingerprint_key());
         }
     }
     let all = serde_json::json!([shown.texts, shown.port, shown.route, config]);
@@ -2341,20 +2352,6 @@ pub async fn update_asset_web(
         effective_asset_type,
         form.mcp_forward_identity.as_deref(),
     );
-    if crate::services::mcp_session::mcp_secret_would_follow(
-        &existing,
-        effective_asset_type,
-        form.hostname.trim(),
-        form.port,
-        &connection_config,
-        password.is_some(),
-    ) {
-        return htmx_or_flash_redirect(
-            &headers,
-            flash.error(crate::services::mcp_session::MCP_SECRET_NEEDS_RETYPING),
-            &format!("/assets/manage/{asset_uuid}/edit"),
-        );
-    }
     // Route of a SQL asset: the form carries the whole route. Checked
     // by the service the API uses; the revision moves when anything a
     // connection is routed by or trusts has changed.
@@ -2510,6 +2507,30 @@ pub async fn update_asset_web(
             revision,
         ));
     }
+    // The stored secret follows the asset wherever it goes: the identity
+    // pinned for its target protects it. Of a SQL server, that identity is a
+    // setting: who changes it says that the secret goes with it.
+    let route_changes = {
+        use crate::services::asset_credentials as creds;
+        let after = creds::Destination::new(
+            effective_asset_type,
+            form.hostname.trim(),
+            form.port,
+            new_route_columns
+                .clone()
+                .map_or((None, None, None), |(m, g, n, _)| (Some(m), g, n)),
+            &connection_config,
+        );
+        let confirmed = form.confirm_route_change.as_deref() == Some("on");
+        let before = creds::Destination::of(&existing);
+        creds::forget_refused_sql_server(&before, &after, &mut connection_config);
+        match creds::confirmed_route_changes(&existing, &after, &connection_config, confirmed) {
+            Ok(changes) => changes,
+            Err(said) => {
+                return htmx_or_flash_redirect(&headers, flash.error(said), &edit_path);
+            }
+        }
+    };
     // An SSH asset used as a gateway: when its address or its port
     // changes, the SQL assets behind it are re-versioned.
     let gateway_moved = existing.asset_type == AssetType::Ssh
@@ -2551,6 +2572,7 @@ pub async fn update_asset_web(
     } else {
         let stamps = (existing.updated_at, stamp);
         RuleChange::server_edited(asset_uuid, stamps, &auth_user.uuid)
+            .route_change_confirmed(&route_changes)
     };
     {
         drop(conn);

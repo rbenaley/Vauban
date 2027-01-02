@@ -524,3 +524,115 @@ async fn test_htmx_terminate_returns_html_fragment_not_redirect() {
         "HTMX response must NOT be a JSON body"
     );
 }
+
+// =============================================================================
+// A session ends once
+// =============================================================================
+
+/// A session of any protocol that already ended keeps how and when it did:
+/// a later request changes nothing and writes no audit line. A request for
+/// approval is no session.
+#[tokio::test]
+#[serial_test::serial]
+async fn attack_ending_a_session_twice_rewrites_nothing() {
+    use vauban_web::schema::proxy_sessions as ps;
+    let app = TestApp::spawn().await;
+    let mut conn = app.get_conn().await;
+    let mut state = app.app_state.clone();
+    let log = crate::common::fake_audit(&mut state, true);
+    let server = axum_test::TestServer::new(crate::common::build_test_router(state)).unwrap();
+    let admin = create_simple_admin_user(&mut conn, &unique_name("twice")).await;
+    let asset = create_simple_ssh_asset(&mut conn, &unique_name("twice_ast"), admin).await;
+    let (_, key) = create_real_api_key(&mut conn, admin, &[ApiKeyScope::Admin], None).await;
+    let end = async |session: Uuid| {
+        server
+            .post(&format!("/api/v1/sessions/{session}/terminate"))
+            .add_header(header::AUTHORIZATION, app.api_key_header(&key))
+            .await
+            .status_code()
+            .as_u16()
+    };
+    type Seen = (
+        String,
+        Option<chrono::DateTime<chrono::Utc>>,
+        Option<String>,
+    );
+    let seen = async |conn: &mut AsyncPgConnection, session: Uuid| -> Seen {
+        ps::table
+            .filter(ps::uuid.eq(session))
+            .select((ps::status, ps::disconnected_at, ps::recording_path))
+            .first(conn)
+            .await
+            .unwrap()
+    };
+    for protocol in ["ssh", "rdp", "sftp", "mysql", "postgres"] {
+        for status in ["disconnected", "expired", "failed", "terminated"] {
+            let (_, session) =
+                create_test_session_with_uuid(&mut conn, admin, asset, protocol, status).await;
+            let before = seen(&mut conn, session).await;
+            assert_eq!(end(session).await, 200, "{protocol} {status}");
+            assert_eq!(
+                seen(&mut conn, session).await,
+                before,
+                "{protocol} {status}"
+            );
+        }
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    let ended = shared::messages::AuditEventType::SessionTerminated;
+    let count = || {
+        log.lock()
+            .unwrap()
+            .iter()
+            .filter(|(k, _)| *k == ended)
+            .count()
+    };
+    assert_eq!(count(), 0, "nothing was ended");
+
+    let (_, live) = create_test_session_with_uuid(&mut conn, admin, asset, "ssh", "active").await;
+    assert_eq!(end(live).await, 200);
+    let first = seen(&mut conn, live).await;
+    assert_eq!(first.0, "terminated");
+    assert_eq!(end(live).await, 200);
+    assert_eq!(seen(&mut conn, live).await, first, "the first end stays");
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert_eq!(count(), 1, "one end, one line");
+
+    for status in ["pending", "approved"] {
+        let (_, request) =
+            create_test_session_with_uuid(&mut conn, admin, asset, "ssh", status).await;
+        assert_eq!(end(request).await, 409, "{status}");
+        assert_eq!(seen(&mut conn, request).await.0, status);
+    }
+}
+
+/// Ten requests end one session at once: one end, one line.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial]
+async fn battle_concurrent_ends_make_one_end() {
+    let app = TestApp::spawn().await;
+    let mut conn = app.get_conn().await;
+    let admin = create_simple_admin_user(&mut conn, &unique_name("race_end")).await;
+    let asset = create_simple_ssh_asset(&mut conn, &unique_name("race_ast"), admin).await;
+    let (id, _) = create_test_session_with_uuid(&mut conn, admin, asset, "ssh", "active").await;
+    let row: vauban_web::models::session::ProxySession = {
+        use vauban_web::schema::proxy_sessions as ps;
+        ps::table
+            .filter(ps::id.eq(id))
+            .first(&mut conn)
+            .await
+            .unwrap()
+    };
+    let ends = (0..10).map(|_| {
+        vauban_web::services::session_termination::end_live_session(
+            &app.app_state,
+            &row,
+            "user_terminated",
+            Some(admin),
+        )
+    });
+    let made = futures_util::future::join_all(ends).await;
+    let now = made.into_iter().filter(|e| e.as_ref().is_ok_and(|e| e.now));
+    assert_eq!(now.count(), 1);
+    assert_eq!(db_status(&mut conn, id).await, "terminated");
+}

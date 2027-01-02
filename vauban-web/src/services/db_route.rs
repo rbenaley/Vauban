@@ -89,6 +89,8 @@ pub enum DbRouteRefusal {
     GatewayUuidInvalid,
     #[error("the SSH gateway asset does not exist")]
     GatewayUnknown,
+    #[error("{}", crate::error::NOT_READ)]
+    GatewayUnread,
     #[error("the gateway must be an SSH asset")]
     GatewayNotSsh,
     #[error(
@@ -210,8 +212,10 @@ pub async fn load_gateway(
         .first(conn)
         .await
         .optional()
-        .ok()
-        .flatten()
+        .map_err(|e| {
+            tracing::error!(error = %e, "SSH gateway not read");
+            DbRouteRefusal::GatewayUnread
+        })?
         .ok_or(DbRouteRefusal::GatewayUnknown)?;
     GatewayState::of(&asset).usable()
 }

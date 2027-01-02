@@ -163,11 +163,7 @@ pub async fn list_vault_secrets(
     // that is not a verified asset.
     let source_asset = require_provenance(&state, &headers, client_addr, &user).await?;
 
-    let mut conn = state
-        .db_pool
-        .get()
-        .await
-        .map_err(|e| AppError::Internal(anyhow::anyhow!("DB error: {}", e)))?;
+    let mut conn = crate::db::get_connection(&state.db_pool).await?;
 
     let user_internal_id = resolve_user_internal_id(&mut conn, &user.uuid).await?;
 
@@ -212,11 +208,7 @@ async fn load_authorized_secret(
 
     // INV-API-4: existence first. Inactive secrets are hidden
     // everywhere in the product, so they are a 404 too.
-    let mut conn = state
-        .db_pool
-        .get()
-        .await
-        .map_err(|e| AppError::Internal(anyhow::anyhow!("DB error: {}", e)))?;
+    let mut conn = crate::db::get_connection(&state.db_pool).await?;
 
     let secret = vault_secrets::table
         .filter(vault_secrets::uuid.eq(secret_uuid))

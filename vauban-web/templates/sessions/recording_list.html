@@ -188,11 +188,11 @@
         <div class="bg-white dark:bg-gray-800 px-4 py-3 flex items-center justify-between border-t border-gray-200 dark:border-gray-700 sm:px-6">
             <div class="flex-1 flex justify-between sm:hidden">
                 {% if pg.has_previous %}
-                <a href="?page={{ pg.current_page - 1 }}{% if format_filter.is_some() %}&format={{ format_filter.as_ref().unwrap() }}{% endif %}{% if asset_filter.is_some() %}&asset={{ asset_filter.as_ref().unwrap() }}{% endif %}"
+                <a href="?page={{ pg.current_page - 1 }}{% if format_filter.is_some() %}&format={{ format_filter.as_ref().unwrap()|urlencode }}{% endif %}{% if asset_filter.is_some() %}&asset={{ asset_filter.as_ref().unwrap()|urlencode }}{% endif %}"
                    class="relative inline-flex items-center rounded-md border border-gray-300 bg-white px-4 py-2 text-sm font-medium text-gray-700 hover:bg-gray-50 dark:bg-gray-700 dark:border-gray-600 dark:text-gray-300">Previous</a>
                 {% endif %}
                 {% if pg.has_next %}
-                <a href="?page={{ pg.current_page + 1 }}{% if format_filter.is_some() %}&format={{ format_filter.as_ref().unwrap() }}{% endif %}{% if asset_filter.is_some() %}&asset={{ asset_filter.as_ref().unwrap() }}{% endif %}"
+                <a href="?page={{ pg.current_page + 1 }}{% if format_filter.is_some() %}&format={{ format_filter.as_ref().unwrap()|urlencode }}{% endif %}{% if asset_filter.is_some() %}&asset={{ asset_filter.as_ref().unwrap()|urlencode }}{% endif %}"
                    class="relative ml-3 inline-flex items-center rounded-md border border-gray-300 bg-white px-4 py-2 text-sm font-medium text-gray-700 hover:bg-gray-50 dark:bg-gray-700 dark:border-gray-600 dark:text-gray-300">Next</a>
                 {% endif %}
             </div>
@@ -206,11 +206,11 @@
                 <div>
                     <nav class="isolate inline-flex -space-x-px rounded-md shadow-sm" aria-label="Pagination">
                         {% if pg.has_previous %}
-                        <a href="?page=1{% if format_filter.is_some() %}&format={{ format_filter.as_ref().unwrap() }}{% endif %}{% if asset_filter.is_some() %}&asset={{ asset_filter.as_ref().unwrap() }}{% endif %}" class="relative inline-flex items-center rounded-l-md px-2 py-2 text-gray-400 ring-1 ring-inset ring-gray-300 hover:bg-gray-50 focus:z-20 focus:outline-offset-0 dark:ring-gray-600 dark:hover:bg-gray-700" title="First page">
+                        <a href="?page=1{% if format_filter.is_some() %}&format={{ format_filter.as_ref().unwrap()|urlencode }}{% endif %}{% if asset_filter.is_some() %}&asset={{ asset_filter.as_ref().unwrap()|urlencode }}{% endif %}" class="relative inline-flex items-center rounded-l-md px-2 py-2 text-gray-400 ring-1 ring-inset ring-gray-300 hover:bg-gray-50 focus:z-20 focus:outline-offset-0 dark:ring-gray-600 dark:hover:bg-gray-700" title="First page">
                             <span class="sr-only">First</span>
                             <svg class="h-5 w-5" viewBox="0 0 20 20" fill="currentColor"><path fill-rule="evenodd" d="M15.79 14.77a.75.75 0 01-1.06.02l-4.5-4.25a.75.75 0 010-1.08l4.5-4.25a.75.75 0 111.06 1.06L11.832 10l3.938 3.71a.75.75 0 01.02 1.06z" clip-rule="evenodd"/><path fill-rule="evenodd" d="M9.79 14.77a.75.75 0 01-1.06.02l-4.5-4.25a.75.75 0 010-1.08l4.5-4.25a.75.75 0 111.06 1.06L5.832 10l3.938 3.71a.75.75 0 01.02 1.06z" clip-rule="evenodd"/></svg>
                         </a>
-                        <a href="?page={{ pg.current_page - 1 }}{% if format_filter.is_some() %}&format={{ format_filter.as_ref().unwrap() }}{% endif %}{% if asset_filter.is_some() %}&asset={{ asset_filter.as_ref().unwrap() }}{% endif %}" class="relative inline-flex items-center px-2 py-2 text-gray-400 ring-1 ring-inset ring-gray-300 hover:bg-gray-50 focus:z-20 focus:outline-offset-0 dark:ring-gray-600 dark:hover:bg-gray-700" title="Previous page">
+                        <a href="?page={{ pg.current_page - 1 }}{% if format_filter.is_some() %}&format={{ format_filter.as_ref().unwrap()|urlencode }}{% endif %}{% if asset_filter.is_some() %}&asset={{ asset_filter.as_ref().unwrap()|urlencode }}{% endif %}" class="relative inline-flex items-center px-2 py-2 text-gray-400 ring-1 ring-inset ring-gray-300 hover:bg-gray-50 focus:z-20 focus:outline-offset-0 dark:ring-gray-600 dark:hover:bg-gray-700" title="Previous page">
                             <span class="sr-only">Previous</span>
                             <svg class="h-5 w-5" viewBox="0 0 20 20" fill="currentColor"><path fill-rule="evenodd" d="M12.79 5.23a.75.75 0 01-.02 1.06L8.832 10l3.938 3.71a.75.75 0 11-1.04 1.08l-4.5-4.25a.75.75 0 010-1.08l4.5-4.25a.75.75 0 011.06.02z" clip-rule="evenodd"/></svg>
                         </a>
@@ -219,15 +219,15 @@
                         {% if num == pg.current_page %}
                         <span aria-current="page" class="relative z-10 inline-flex items-center bg-vauban-600 px-4 py-2 text-sm font-semibold text-white focus:z-20 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-vauban-600">{{ num }}</span>
                         {% else %}
-                        <a href="?page={{ num }}{% if format_filter.is_some() %}&format={{ format_filter.as_ref().unwrap() }}{% endif %}{% if asset_filter.is_some() %}&asset={{ asset_filter.as_ref().unwrap() }}{% endif %}" class="relative inline-flex items-center px-4 py-2 text-sm font-semibold text-gray-900 ring-1 ring-inset ring-gray-300 hover:bg-gray-50 focus:z-20 focus:outline-offset-0 dark:text-gray-100 dark:ring-gray-600 dark:hover:bg-gray-700">{{ num }}</a>
+                        <a href="?page={{ num }}{% if format_filter.is_some() %}&format={{ format_filter.as_ref().unwrap()|urlencode }}{% endif %}{% if asset_filter.is_some() %}&asset={{ asset_filter.as_ref().unwrap()|urlencode }}{% endif %}" class="relative inline-flex items-center px-4 py-2 text-sm font-semibold text-gray-900 ring-1 ring-inset ring-gray-300 hover:bg-gray-50 focus:z-20 focus:outline-offset-0 dark:text-gray-100 dark:ring-gray-600 dark:hover:bg-gray-700">{{ num }}</a>
                         {% endif %}
                         {% endfor %}
                         {% if pg.has_next %}
-                        <a href="?page={{ pg.current_page + 1 }}{% if format_filter.is_some() %}&format={{ format_filter.as_ref().unwrap() }}{% endif %}{% if asset_filter.is_some() %}&asset={{ asset_filter.as_ref().unwrap() }}{% endif %}" class="relative inline-flex items-center px-2 py-2 text-gray-400 ring-1 ring-inset ring-gray-300 hover:bg-gray-50 focus:z-20 focus:outline-offset-0 dark:ring-gray-600 dark:hover:bg-gray-700" title="Next page">
+                        <a href="?page={{ pg.current_page + 1 }}{% if format_filter.is_some() %}&format={{ format_filter.as_ref().unwrap()|urlencode }}{% endif %}{% if asset_filter.is_some() %}&asset={{ asset_filter.as_ref().unwrap()|urlencode }}{% endif %}" class="relative inline-flex items-center px-2 py-2 text-gray-400 ring-1 ring-inset ring-gray-300 hover:bg-gray-50 focus:z-20 focus:outline-offset-0 dark:ring-gray-600 dark:hover:bg-gray-700" title="Next page">
                             <span class="sr-only">Next</span>
                             <svg class="h-5 w-5" viewBox="0 0 20 20" fill="currentColor"><path fill-rule="evenodd" d="M7.21 14.77a.75.75 0 01.02-1.06L11.168 10 7.23 6.29a.75.75 0 111.04-1.08l4.5 4.25a.75.75 0 010 1.08l-4.5 4.25a.75.75 0 01-1.06-.02z" clip-rule="evenodd"/></svg>
                         </a>
-                        <a href="?page={{ pg.total_pages }}{% if format_filter.is_some() %}&format={{ format_filter.as_ref().unwrap() }}{% endif %}{% if asset_filter.is_some() %}&asset={{ asset_filter.as_ref().unwrap() }}{% endif %}" class="relative inline-flex items-center rounded-r-md px-2 py-2 text-gray-400 ring-1 ring-inset ring-gray-300 hover:bg-gray-50 focus:z-20 focus:outline-offset-0 dark:ring-gray-600 dark:hover:bg-gray-700" title="Last page">
+                        <a href="?page={{ pg.total_pages }}{% if format_filter.is_some() %}&format={{ format_filter.as_ref().unwrap()|urlencode }}{% endif %}{% if asset_filter.is_some() %}&asset={{ asset_filter.as_ref().unwrap()|urlencode }}{% endif %}" class="relative inline-flex items-center rounded-r-md px-2 py-2 text-gray-400 ring-1 ring-inset ring-gray-300 hover:bg-gray-50 focus:z-20 focus:outline-offset-0 dark:ring-gray-600 dark:hover:bg-gray-700" title="Last page">
                             <span class="sr-only">Last</span>
                             <svg class="h-5 w-5" viewBox="0 0 20 20" fill="currentColor"><path fill-rule="evenodd" d="M4.21 5.23a.75.75 0 011.06-.02l4.5 4.25a.75.75 0 010 1.08l-4.5 4.25a.75.75 0 01-1.06-1.06L8.168 10 4.23 6.29a.75.75 0 01-.02-1.06z" clip-rule="evenodd"/><path fill-rule="evenodd" d="M10.21 5.23a.75.75 0 011.06-.02l4.5 4.25a.75.75 0 010 1.08l-4.5 4.25a.75.75 0 01-1.06-1.06L14.168 10 10.23 6.29a.75.75 0 01-.02-1.06z" clip-rule="evenodd"/></svg>
                         </a>

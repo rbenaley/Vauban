@@ -145,11 +145,7 @@ impl Engine for MysqlEngine {
                         e.code()
                     ),
                 ),
-                if e.is_route() {
-                    DbSessionEnd::RouteRefused
-                } else {
-                    DbSessionEnd::EngineRefused
-                },
+                e.end(),
             )
         };
         let timed_out = || {

@@ -59,6 +59,7 @@ fn detail(asset_type: &str, pin: Option<&str>) -> ManageAssetDetail {
         ssh_host_key_mismatch: false,
         rdp_server_cert_fingerprint: None,
         rdp_server_cert_mismatch: false,
+        identity_refused: false,
         mcp_tunnel_spki: pin.map(str::to_string),
         sql_route: None,
     }

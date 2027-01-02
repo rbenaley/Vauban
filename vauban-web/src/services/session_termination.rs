@@ -271,6 +271,27 @@ pub async fn terminate_live_session(
     reason: &str,
     decided_by: Option<i32>,
 ) -> AppResult<ProxySession> {
+    Ok(end_live_session(state, session, reason, decided_by)
+        .await?
+        .row)
+}
+
+/// What asking for the end of a session did.
+pub struct Ended {
+    pub row: ProxySession,
+    /// This request ended it. `false`: it had ended before, and keeps how
+    /// and when it did; its proxy was only told again.
+    pub now: bool,
+}
+
+/// [`terminate_live_session`], which also says whether the session ended by
+/// this request: a second request writes no second line in the audit log.
+pub async fn end_live_session(
+    state: &AppState,
+    session: &ProxySession,
+    reason: &str,
+    decided_by: Option<i32>,
+) -> AppResult<Ended> {
     if session.session_type != SessionType::Mcp {
         return terminate_here(state, session, reason, decided_by).await;
     }
@@ -289,14 +310,11 @@ async fn terminate_here(
     session: &ProxySession,
     reason: &str,
     decided_by: Option<i32>,
-) -> AppResult<ProxySession> {
+) -> AppResult<Ended> {
+    use crate::models::session::SessionStatus;
     use crate::schema::proxy_sessions;
 
-    let mut conn = state
-        .db_pool
-        .get()
-        .await
-        .map_err(|e| AppError::Internal(anyhow::anyhow!("DB error: {}", e)))?;
+    let mut conn = crate::db::get_connection(&state.db_pool).await?;
 
     let now = chrono::Utc::now();
     let is_recording = match session.session_type {
@@ -315,17 +333,14 @@ async fn terminate_here(
         }
     };
 
-    // An MCP visit already ended keeps how and when it ended.
-    let not_an_ended_visit = || {
-        proxy_sessions::session_type
-            .ne(SessionType::Mcp)
-            .or(proxy_sessions::status.ne("terminated"))
-    };
+    // A session already ended keeps how and when it ended, and a request for
+    // approval is no session.
+    let still_open = || proxy_sessions::status.eq_any(SessionStatus::OPEN_AS_STR);
     // The flip and, for an MCP visit, what its decision will say are one
     // transaction: a second cut of the same visit waits on the row until
     // the first one's is written, so the cut that ended the visit is the
     // decision on record (its reason, author and groups).
-    let (updated_session, mcp_cut) = {
+    let (updated_session, now_ended, mcp_cut) = {
         use diesel_async::AsyncConnection;
         let reason = reason.to_string();
         conn.transaction::<_, diesel::result::Error, _>(|c| {
@@ -347,7 +362,7 @@ async fn terminate_here(
                     diesel::update(
                         proxy_sessions::table
                             .filter(proxy_sessions::id.eq(session.id))
-                            .filter(not_an_ended_visit()),
+                            .filter(still_open()),
                     )
                     .set((
                         proxy_sessions::status.eq("terminated"),
@@ -361,7 +376,7 @@ async fn terminate_here(
                     diesel::update(
                         proxy_sessions::table
                             .filter(proxy_sessions::id.eq(session.id))
-                            .filter(not_an_ended_visit()),
+                            .filter(still_open()),
                     )
                     .set((
                         proxy_sessions::status.eq("terminated"),
@@ -378,13 +393,13 @@ async fn terminate_here(
                             .filter(proxy_sessions::id.eq(session.id))
                             .first::<ProxySession>(c)
                             .await?;
-                        return Ok((row, false));
+                        return Ok((row, false, false));
                     }
                     other => other?,
                 };
                 let cut = updated.session_type == SessionType::Mcp
                     && record_mcp_cut(c, &updated, &reason, decided_by).await?;
-                Ok((updated, cut))
+                Ok((updated, true, cut))
             })
         })
         .await
@@ -403,7 +418,7 @@ async fn terminate_here(
     // when the session was not recorded.
     if updated_session.session_type == SessionType::Mcp {
         crate::services::mcp_control::show_recording_of_ended_visit(state, updated_session.id);
-    } else {
+    } else if now_ended {
         std::mem::drop(crate::services::recording_hydrator::enqueue_hydration(
             state,
             updated_session.id,
@@ -414,7 +429,10 @@ async fn terminate_here(
     // A cut nobody asked for on the session itself leaves its own line, sent
     // again until it is written: the session ended whatever the audit said.
     // An MCP visit has its decision (`record_mcp_cut`).
-    if updated_session.session_type != SessionType::Mcp && reason != REASON_USER_TERMINATED {
+    if now_ended
+        && updated_session.session_type != SessionType::Mcp
+        && reason != REASON_USER_TERMINATED
+    {
         audit_cut(state, updated_session.uuid, reason, decided_by.is_none());
     }
 
@@ -523,7 +541,10 @@ async fn terminate_here(
         }
     }
 
-    Ok(updated_session)
+    Ok(Ended {
+        row: updated_session,
+        now: now_ended,
+    })
 }
 
 /// Write what an MCP visit's cut decides (reason, author, groups), inside
@@ -586,11 +607,7 @@ pub async fn terminate_open_sessions_on_asset(
     use crate::models::session::SessionStatus;
     use crate::schema::proxy_sessions;
 
-    let mut conn = state
-        .db_pool
-        .get()
-        .await
-        .map_err(|e| AppError::Internal(anyhow::anyhow!("DB error: {}", e)))?;
+    let mut conn = crate::db::get_connection(&state.db_pool).await?;
     let open: Vec<ProxySession> = proxy_sessions::table
         .filter(proxy_sessions::asset_id.eq(asset_id))
         .filter(proxy_sessions::status.eq_any(SessionStatus::OPEN_AS_STR))

@@ -189,10 +189,26 @@ pub async fn discover_mcp_tools_web(
                 // (a JSON-RPC error message) or by another service: it
                 // goes to the log, the browser gets a constant sentence.
                 tracing::warn!(asset = %uuid_str, error = %e, "MCP tool discovery failed");
+                if discovery_failed_sentence(&e) == shared::mcp_policy::SERVER_CERTIFICATE_CHANGED {
+                    crate::services::target_identity::mark(
+                        &state,
+                        asset.uuid,
+                        crate::models::asset::TrustAnchorFlag::McpServerCertMismatch,
+                        &asset.connection_config,
+                    )
+                    .await;
+                }
                 return flash_redirect(flash.error(discovery_failed_sentence(&e)), &edit_url);
             }
         };
 
+    crate::services::target_identity::seen_again(
+        &state,
+        asset.uuid,
+        crate::models::asset::TrustAnchorFlag::McpServerCertMismatch,
+        &asset.connection_config,
+    )
+    .await;
     let tools = discovered.tools;
     if tools.is_empty() {
         return flash_redirect(

@@ -74,11 +74,7 @@ pub async fn list_group_members(
     let members: Vec<GroupMemberResponse> = if member_ids.is_empty() {
         vec![]
     } else {
-        let mut conn = state
-            .db_pool
-            .get()
-            .await
-            .map_err(|e| AppError::Internal(anyhow::anyhow!("DB error: {}", e)))?;
+        let mut conn = crate::db::get_connection(&state.db_pool).await?;
 
         #[allow(clippy::type_complexity)]
         let members_data: Vec<(

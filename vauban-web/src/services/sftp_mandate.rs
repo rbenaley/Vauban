@@ -915,7 +915,9 @@ pub fn closed_status(cause: SftpCloseCause, was_active: bool) -> &'static str {
         | SftpCloseCause::JournalLost
         | SftpCloseCause::BoundExceeded
         | SftpCloseCause::ProxyShutdown => "terminated",
-        SftpCloseCause::TargetFailed | SftpCloseCause::Internal => "failed",
+        SftpCloseCause::TargetFailed
+        | SftpCloseCause::HostKeyMismatch
+        | SftpCloseCause::Internal => "failed",
     }
 }
 
@@ -937,6 +939,7 @@ pub fn cause_sentence(cause: SftpCloseCause) -> &'static str {
         SftpCloseCause::TargetFailed => "The connection to the target could not be established.",
         SftpCloseCause::ProxyShutdown => "Session closed because the SSH proxy stopped.",
         SftpCloseCause::Internal => "Session closed after an internal error.",
+        SftpCloseCause::HostKeyMismatch => "The target did not present its accepted host key.",
     }
 }
 
@@ -1017,6 +1020,14 @@ pub async fn on_closed(state: &AppState, report: ClosedReport<'_>) {
             .await;
     }
     drop(conn);
+    if report.cause == SftpCloseCause::HostKeyMismatch {
+        crate::services::target_identity::mark_target_of(
+            state,
+            report.session_id,
+            crate::models::asset::TrustAnchorFlag::SshHostKeyMismatch,
+        )
+        .await;
+    }
 
     if recorded {
         std::mem::drop(crate::services::recording_hydrator::enqueue_hydration(

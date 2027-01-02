@@ -280,6 +280,19 @@ open no new connection. A server certificate renewed under the same
 CA and name needs no action; with a pin, the pin must be updated
 first. The operator bundle is read again at each start of the proxy.
 
+**The stored secret when the asset changes.** A new name, hostname,
+address or port keeps the password of the role: the TLS name, the CA
+and the pin stay, and the proxy checks them before it signs in. The
+same holds for the SQL assets behind a gateway that moves: the pinned
+host key of the gateway is checked first. The TLS name, the CA, the
+pin, the route mode and the gateway are what the server is recognized
+by. Changing one of them while a password is stored asks for a
+confirmation: the box of the form, or `confirm_route_change: true` on
+the API (409 without it). The audit line of the change then lists the
+fields in `secret_kept_over`. Sending the password again needs no
+confirmation. A provisioning key never keeps the secret of an asset it
+redirects.
+
 ### 5.1 Testing a route
 
 The page of a SQL asset has a **Test connection** button, for an
@@ -689,6 +702,8 @@ the sentence in the session list):
 | `transport_closed` | The tunnel that carried the connection ended |
 | `journal_lost` | The journal of the connection could not be written |
 | `internal` | The connection ended on an internal error |
+| `gateway_identity_refused` | The gateway did not present its accepted host key: the gateway asset is marked |
+| `engine_identity_refused` | The database did not present the accepted certificate (chain, name or pin): the asset is marked |
 
 **End of a tunnel:** `client_closed`, `idle`, `deadline`,
 `mandate_revoked`, `bound_exceeded`, `proxy_shutdown`, `proxy_gone`,

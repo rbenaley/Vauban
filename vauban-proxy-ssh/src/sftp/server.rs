@@ -104,7 +104,7 @@ pub trait Backend: Send + Sync + 'static {
         &self,
         resolution: &SftpMandateResolution,
         socket: OwnedFd,
-    ) -> Result<TargetHandle, String>;
+    ) -> Result<TargetHandle, NotAuthenticated>;
 
     /// Whether the access rule still grants `sftp` to this user for
     /// this asset.
@@ -115,6 +115,37 @@ pub trait Backend: Send + Sync + 'static {
 
     /// Send the sealed journal's metadata to vauban-audit.
     fn recording_end(&self, message: Message);
+}
+
+/// Why the target was not signed in to, and how the connection ends.
+#[derive(Debug)]
+pub struct NotAuthenticated {
+    pub cause: SftpCloseCause,
+    why: String,
+}
+
+impl std::fmt::Display for NotAuthenticated {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.why)
+    }
+}
+
+impl From<String> for NotAuthenticated {
+    fn from(why: String) -> Self {
+        let cause = SftpCloseCause::TargetFailed;
+        Self { cause, why }
+    }
+}
+
+impl From<crate::error::SessionError> for NotAuthenticated {
+    fn from(e: crate::error::SessionError) -> Self {
+        let cause = match e {
+            crate::error::SessionError::HostKeyMismatch => SftpCloseCause::HostKeyMismatch,
+            _ => SftpCloseCause::TargetFailed,
+        };
+        let why = e.to_string();
+        Self { cause, why }
+    }
 }
 
 /// The russh configuration of the listener.
@@ -645,7 +676,7 @@ impl SftpHandler {
             Ok(target) => Arc::new(target),
             Err(e) => {
                 warn!(session_id = %session_id, error = %e, "sftp: target not authenticated");
-                guard.cause = SftpCloseCause::TargetFailed;
+                guard.cause = e.cause;
                 return Err(());
             }
         };

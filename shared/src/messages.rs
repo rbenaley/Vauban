@@ -688,10 +688,13 @@ pub enum SftpCloseCause {
     ProxyShutdown,
     /// Anything else. Fail closed.
     Internal,
+    /// The target did not present the pinned host key: refused before any
+    /// secret left. Appended at END.
+    HostKeyMismatch,
 }
 
 impl SftpCloseCause {
-    pub const ALL: [SftpCloseCause; 11] = [
+    pub const ALL: [SftpCloseCause; 12] = [
         SftpCloseCause::ClientClosed,
         SftpCloseCause::TargetClosed,
         SftpCloseCause::Deadline,
@@ -703,6 +706,7 @@ impl SftpCloseCause {
         SftpCloseCause::TargetFailed,
         SftpCloseCause::ProxyShutdown,
         SftpCloseCause::Internal,
+        SftpCloseCause::HostKeyMismatch,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -718,6 +722,7 @@ impl SftpCloseCause {
             SftpCloseCause::TargetFailed => "target_failed",
             SftpCloseCause::ProxyShutdown => "proxy_shutdown",
             SftpCloseCause::Internal => "internal",
+            SftpCloseCause::HostKeyMismatch => "host_key_mismatch",
         }
     }
 
@@ -1138,10 +1143,16 @@ pub enum DbSessionEnd {
     JournalLost,
     /// Anything else. Fail closed.
     Internal,
+    /// The gateway did not present its pinned host key: refused before any
+    /// secret left. Appended at END.
+    GatewayIdentityRefused,
+    /// The certificate of the engine is not the one its asset expects
+    /// (chain, name or pin): refused before the sign-in. Appended at END.
+    EngineIdentityRefused,
 }
 
 impl DbSessionEnd {
-    pub const ALL: [DbSessionEnd; 9] = [
+    pub const ALL: [DbSessionEnd; 11] = [
         DbSessionEnd::ClientClosed,
         DbSessionEnd::EngineClosed,
         DbSessionEnd::RouteRefused,
@@ -1151,6 +1162,8 @@ impl DbSessionEnd {
         DbSessionEnd::TransportClosed,
         DbSessionEnd::JournalLost,
         DbSessionEnd::Internal,
+        DbSessionEnd::GatewayIdentityRefused,
+        DbSessionEnd::EngineIdentityRefused,
     ];
 
     /// Stable code, for the row and the logs.
@@ -1165,6 +1178,8 @@ impl DbSessionEnd {
             DbSessionEnd::TransportClosed => "transport_closed",
             DbSessionEnd::JournalLost => "journal_lost",
             DbSessionEnd::Internal => "internal",
+            DbSessionEnd::GatewayIdentityRefused => "gateway_identity_refused",
+            DbSessionEnd::EngineIdentityRefused => "engine_identity_refused",
         }
     }
 
@@ -1178,6 +1193,8 @@ impl DbSessionEnd {
                 | DbSessionEnd::EngineRefused
                 | DbSessionEnd::JournalLost
                 | DbSessionEnd::Internal
+                | DbSessionEnd::GatewayIdentityRefused
+                | DbSessionEnd::EngineIdentityRefused
         )
     }
 }

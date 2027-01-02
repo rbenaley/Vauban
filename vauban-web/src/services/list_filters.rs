@@ -290,9 +290,100 @@ pub fn query_suffix(pairs: &[(&str, &Option<String>)]) -> String {
     out
 }
 
+/// The most rows one answer of the API holds, whatever `limit` asks.
+pub const API_ROWS_MAX: i64 = 500;
+
+/// `limit` and `offset` of an API list as the query takes them: a page is
+/// never larger than [`API_ROWS_MAX`], and a value no page has is brought
+/// back to the nearest one instead of failing in the database.
+#[must_use]
+pub fn api_page(limit: Option<i64>, default: i64, offset: Option<i64>) -> (i64, i64) {
+    (
+        limit.unwrap_or(default).clamp(1, API_ROWS_MAX),
+        offset.unwrap_or(0).max(0),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    proptest::proptest! {
+        #[test]
+        fn an_api_page_is_always_bounded(
+            limit in proptest::option::of(proptest::num::i64::ANY),
+            offset in proptest::option::of(proptest::num::i64::ANY),
+        ) {
+            let (rows, from) = api_page(limit, 50, offset);
+            proptest::prop_assert!((1..=API_ROWS_MAX).contains(&rows));
+            proptest::prop_assert!(from >= 0);
+            if let Some(asked) = limit && (1..=API_ROWS_MAX).contains(&asked) {
+                proptest::prop_assert_eq!(rows, asked);
+            }
+        }
+    }
+
+    /// A page link carries a filter encoded: `a&b` stays one search.
+    #[test]
+    fn every_page_link_encodes_its_filters() {
+        fn walk(dir: &std::path::Path, found: &mut Vec<std::path::PathBuf>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    walk(&path, found);
+                } else if path.extension().is_some_and(|e| e == "html") {
+                    found.push(path);
+                }
+            }
+        }
+        let mut pages = Vec::new();
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("templates");
+        walk(&root, &mut pages);
+        let mut links = 0;
+        for page in pages {
+            let text = std::fs::read_to_string(&page).unwrap();
+            for line in text.lines().filter(|l| l.contains("?page=")) {
+                for (at, _) in line.match_indices("={{ ") {
+                    let value = line[at + 4..].split(" }}").next().unwrap();
+                    let number = [
+                        "pg.",
+                        "pagination.",
+                        "num",
+                        "list.",
+                        "view.prev",
+                        "view.next",
+                    ];
+                    assert!(
+                        value.ends_with("|urlencode")
+                            || number.iter().any(|n| value.starts_with(n)),
+                        "{}: {value}",
+                        page.display()
+                    );
+                    links += 1;
+                }
+            }
+        }
+        assert!(links > 50, "{links}");
+    }
+
+    /// No list of the API hands `limit` to the database as it came.
+    #[test]
+    fn every_api_list_goes_through_the_bounded_page() {
+        for (name, source) in [
+            ("sessions", include_str!("../handlers/api/sessions.rs")),
+            ("assets", include_str!("../handlers/api/assets.rs")),
+            ("accounts", include_str!("../handlers/api/accounts.rs")),
+            (
+                "manage_assets",
+                include_str!("../handlers/api/manage_assets.rs"),
+            ),
+        ] {
+            let code = source.split("#[cfg(test)]").next().unwrap();
+            assert!(!code.contains(".limit(params"), "{name}");
+            assert!(!code.contains(".offset(params"), "{name}");
+            assert!(code.contains("list_filters::api_page("), "{name}");
+        }
+    }
 
     fn params(pairs: &[(&str, &str)]) -> HashMap<String, String> {
         pairs

@@ -497,17 +497,77 @@ impl Destination {
         )
     }
 
+    /// What changes between the two in the route of a SQL asset and in what
+    /// its server is recognized by, in words. A SQL certificate is checked
+    /// against a name and an authority, which are settings of the asset: no
+    /// pinned identity says the server is still the same one.
+    pub fn route_changes(&self, after: &Self) -> Vec<&'static str> {
+        let (old_mode, old_gateway, old_name) = &self.route;
+        let (mode, gateway, name) = &after.route;
+        let mut changed = Vec::new();
+        for (differs, what) in [
+            (old_mode != mode, "route_mode"),
+            (old_gateway != gateway, "gateway"),
+            (old_name != name, "tls_server_name"),
+            (self.anchors[0] != after.anchors[0], "tls_ca"),
+            (self.anchors[1] != after.anchors[1], "tls_pin"),
+        ] {
+            if differs {
+                changed.push(what);
+            }
+        }
+        changed
+    }
+
     /// Whether the two are at one address.
     pub fn same_address(&self, other: &Self) -> bool {
         self.hostname == other.hostname && self.port == other.port
     }
 }
 
+/// A user changed who the server of a SQL asset is, and did not say that the
+/// stored credentials go with it.
+pub const ROUTE_NOT_CONFIRMED: &str = "This asset keeps a stored secret, and its route or the identity of its server changes: the secret would be sent to the server these settings name. Confirm that (confirm_route_change), or send the secret again.";
+
+/// The changes of route of an edit that keeps a stored secret of a SQL
+/// asset; empty when there is nothing to confirm. `Err`: a confirmation is
+/// needed and was not given.
+pub fn confirmed_route_changes(
+    existing: &crate::models::asset::Asset,
+    after: &Destination,
+    config: &Value,
+    confirmed: bool,
+) -> Result<Vec<&'static str>, &'static str> {
+    if !existing.asset_type.is_sql() || !keeps_a_stored_secret(&existing.connection_config, config)
+    {
+        return Ok(Vec::new());
+    }
+    let changed = Destination::of(existing).route_changes(after);
+    if changed.is_empty() || confirmed {
+        Ok(changed)
+    } else {
+        Err(ROUTE_NOT_CONFIRMED)
+    }
+}
+
+/// Drop the mark of a server refused when what the server is recognized by
+/// changes: another one is accepted.
+pub fn forget_refused_sql_server(before: &Destination, after: &Destination, config: &mut Value) {
+    if !before.route_changes(after).is_empty()
+        && let Some(obj) = config.as_object_mut()
+    {
+        obj.remove(TrustAnchorFlag::SqlServerCertMismatch.key());
+    }
+}
+
 /// Remove the pinned SSH host key and RDP certificate, and what was
 /// noted about them: they were the identity of another address.
+///
+/// For a provisioning key only. A user who moves an asset keeps its pins:
+/// they are what stops its secret from reaching another server.
 pub fn forget_pins(config: &mut Value) {
     if let Some(obj) = config.as_object_mut() {
-        for flag in TrustAnchorFlag::ALL {
+        for flag in TrustAnchorFlag::PINNED_APART {
             obj.remove(flag.key());
             obj.remove(flag.pin_key());
             obj.remove(flag.fingerprint_key());
@@ -785,6 +845,11 @@ pub(crate) fn apply_mcp_tls_spki(
         );
     }
     if let Some(obj) = config.as_object_mut() {
+        let flag = TrustAnchorFlag::McpServerCertMismatch;
+        if obj.get(flag.pin_key()).and_then(Value::as_str) != Some(pin) {
+            // Another certificate is accepted: what was refused is past.
+            obj.remove(flag.key());
+        }
         obj.insert(
             "mcp_upstream_tls_spki".to_string(),
             serde_json::Value::String(pin.to_string()),
@@ -1769,6 +1834,39 @@ mod tests {
                     prop_assert!(next.get("private_key").is_none());
                 }
             }
+        }
+    }
+
+    proptest::proptest! {
+        /// A confirmation is asked for what a SQL server is recognized by,
+        /// and for nothing else: never for an address.
+        #[test]
+        fn a_route_change_is_exactly_a_change_of_identity(
+            modes in proptest::array::uniform2(0u8..3),
+            gateways in proptest::array::uniform2(proptest::option::of(1i32..3)),
+            names in proptest::array::uniform2(proptest::option::of("[ab]")),
+            cas in proptest::array::uniform2(proptest::option::of("[ab]")),
+            pins in proptest::array::uniform2(proptest::option::of("[ab]")),
+            hosts in proptest::array::uniform2("[a-z]{1,8}"),
+            ports in proptest::array::uniform2(1i32..65536),
+        ) {
+            let at = |i: usize| {
+                let config = json!({
+                    shared::db_mandate::CONFIG_TLS_CA_PEM: cas[i],
+                    shared::db_mandate::CONFIG_TLS_CERT_PIN: pins[i],
+                });
+                let route = (Some(modes[i].to_string()), gateways[i], names[i].clone());
+                Destination::new(AssetType::Postgres, &hosts[i], ports[i], route, &config)
+            };
+            let changed = at(0).route_changes(&at(1));
+            let differs = [
+                modes[0] != modes[1],
+                gateways[0] != gateways[1],
+                names[0] != names[1],
+                cas[0] != cas[1],
+                pins[0] != pins[1],
+            ];
+            proptest::prop_assert_eq!(changed.len(), differs.iter().filter(|d| **d).count());
         }
     }
 }

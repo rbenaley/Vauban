@@ -37,8 +37,9 @@
 use std::sync::Arc;
 
 use secrecy::SecretString;
-use shared::messages::{DbChannelResolution, DbGatewayAccess, DbRouteMode};
+use shared::messages::{DbChannelResolution, DbGatewayAccess, DbRouteMode, DbSessionEnd};
 use shared::session_token::TokenRoute;
+use shared::ssh_client::HostKeyRefusal;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tracing::{info, warn};
 
@@ -81,6 +82,17 @@ impl RouteError {
             RouteError::Vault(e) => e.code(),
             RouteError::Broker(e) => e.code(),
             RouteError::Gateway(e) => e.code(),
+        }
+    }
+
+    /// How a connection ends when its route is refused. Another host key
+    /// than the pinned one is told apart: the asset is marked.
+    pub const fn end(self) -> DbSessionEnd {
+        match self {
+            RouteError::Gateway(GatewayError::HostKey(HostKeyRefusal::Mismatch)) => {
+                DbSessionEnd::GatewayIdentityRefused
+            }
+            _ => DbSessionEnd::RouteRefused,
         }
     }
 }
@@ -811,6 +823,15 @@ mod tests {
     /// stream, on either routed mode.
     #[tokio::test]
     async fn ssh_host_key_mismatch_is_rejected() {
+        let another = GatewayError::HostKey(HostKeyRefusal::Mismatch);
+        assert_eq!(
+            RouteError::Gateway(another).end(),
+            DbSessionEnd::GatewayIdentityRefused
+        );
+        let none = GatewayError::HostKey(HostKeyRefusal::NoPin);
+        for other in [RouteError::Gateway(none), RouteError::Token] {
+            assert_eq!(other.end(), DbSessionEnd::RouteRefused);
+        }
         for routed in [ssh_tls, ssh_loopback] {
             let (socket, seen) = test_gateway(ed25519(23), |_| {});
             let bench = bench();

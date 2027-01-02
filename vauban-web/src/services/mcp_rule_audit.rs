@@ -226,6 +226,16 @@ impl RuleChange {
         }
     }
 
+    /// The edit keeps a stored secret while the route or the identity of its
+    /// server changes, and the user confirmed it: the line says so.
+    #[must_use]
+    pub fn route_change_confirmed(mut self, changed: &[&str]) -> Self {
+        if !changed.is_empty() {
+            self.details["secret_kept_over"] = serde_json::json!(changed);
+        }
+        self
+    }
+
     /// An MCP server about to be created.
     #[must_use]
     pub fn server_created(asset: uuid::Uuid, name: &str, actor: &str) -> Self {

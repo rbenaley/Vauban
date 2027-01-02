@@ -248,7 +248,7 @@ async fn tls_name_mismatch_is_rejected() {
     assert!(!ok && out.is_empty());
     assert!(err.contains("tls_name_mismatch"), "{err}");
     let outcomes = proxy.wait_outcomes(1).await;
-    assert_eq!(outcomes[0].end, DbSessionEnd::RouteRefused);
+    assert_eq!(outcomes[0].end, DbSessionEnd::EngineIdentityRefused);
     assert_no_login_and_no_clear_attempt(&cluster, &proxy);
 }
 

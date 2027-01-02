@@ -193,9 +193,12 @@ pub async fn sql_route(state: &AppState, user_uuid: &str, asset_uuid: &str) -> R
     match proxy.probe(resolution).await {
         Ok(None) => {
             tracing::info!(asset_uuid, user_uuid, "SQL route test succeeded");
+            crate::services::target_identity::after_route_test(state, asset_uuid, None).await;
             Ok(())
         }
         Ok(Some(code)) => {
+            crate::services::target_identity::after_route_test(state, asset_uuid, Some(&code))
+                .await;
             let code = shown_code(&code).to_string();
             tracing::info!(asset_uuid, user_uuid, code, "SQL route test failed");
             Err(code)

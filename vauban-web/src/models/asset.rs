@@ -838,16 +838,29 @@ pub const CREDENTIAL_FIELDS: [&str; 4] = [
 ];
 
 /// A boolean of `connection_config` that says the identity a target
-/// presented is not the pinned one. While it is set, the connect
-/// pre-flight refuses new sessions and the asset page shows the warning.
+/// presented is not the accepted one. The asset page shows the warning. For
+/// an SSH host key and an RDP certificate the connect pre-flight also
+/// refuses new sessions; for the others each connection is refused by the
+/// proxy, which checks the identity before it sends anything.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrustAnchorFlag {
     SshHostKeyMismatch,
     RdpServerCertMismatch,
+    McpServerCertMismatch,
+    SqlServerCertMismatch,
 }
 
 impl TrustAnchorFlag {
-    pub const ALL: [TrustAnchorFlag; 2] = [
+    pub const ALL: [TrustAnchorFlag; 4] = [
+        TrustAnchorFlag::SshHostKeyMismatch,
+        TrustAnchorFlag::RdpServerCertMismatch,
+        TrustAnchorFlag::McpServerCertMismatch,
+        TrustAnchorFlag::SqlServerCertMismatch,
+    ];
+
+    /// The ones whose pin is fetched from the target and stored by an action
+    /// of its own, apart from the form of the asset.
+    pub const PINNED_APART: [TrustAnchorFlag; 2] = [
         TrustAnchorFlag::SshHostKeyMismatch,
         TrustAnchorFlag::RdpServerCertMismatch,
     ];
@@ -857,6 +870,8 @@ impl TrustAnchorFlag {
         match self {
             TrustAnchorFlag::SshHostKeyMismatch => "ssh_host_key_mismatch",
             TrustAnchorFlag::RdpServerCertMismatch => "rdp_server_cert_mismatch",
+            TrustAnchorFlag::McpServerCertMismatch => "mcp_server_cert_mismatch",
+            TrustAnchorFlag::SqlServerCertMismatch => "db_server_cert_mismatch",
         }
     }
 
@@ -865,15 +880,29 @@ impl TrustAnchorFlag {
         match self {
             TrustAnchorFlag::SshHostKeyMismatch => "ssh_host_key",
             TrustAnchorFlag::RdpServerCertMismatch => "rdp_server_cert_spki",
+            TrustAnchorFlag::McpServerCertMismatch => "mcp_upstream_tls_spki",
+            TrustAnchorFlag::SqlServerCertMismatch => shared::db_mandate::CONFIG_TLS_CERT_PIN,
         }
     }
 
-    /// The key of the fingerprint shown next to that pin.
+    /// The key of the fingerprint shown for that pin. An MCP or a SQL pin is
+    /// its own fingerprint.
     pub const fn fingerprint_key(self) -> &'static str {
         match self {
             TrustAnchorFlag::SshHostKeyMismatch => "ssh_host_key_fingerprint",
             TrustAnchorFlag::RdpServerCertMismatch => "rdp_server_cert_fingerprint",
+            TrustAnchorFlag::McpServerCertMismatch | TrustAnchorFlag::SqlServerCertMismatch => {
+                self.pin_key()
+            }
         }
+    }
+
+    /// Whether a document carries the mark.
+    pub fn is_raised(self, connection_config: &serde_json::Value) -> bool {
+        connection_config
+            .get(self.key())
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false)
     }
 
     /// The pin this flag is about, as a document read earlier holds it.
@@ -1531,6 +1560,10 @@ pub struct UpdateAssetRequest {
     /// Refused on an asset that is not a SQL asset.
     #[serde(flatten)]
     pub db: crate::services::db_route::DbRouteFields,
+    /// SQL assets: `true` says that the stored credentials go to the server
+    /// the new route, or its new TLS identity, names.
+    #[serde(default)]
+    pub confirm_route_change: bool,
     /// Credentials of the asset, sealed by the vault before they are
     /// stored. Write-only.
     #[serde(default)]
@@ -3014,6 +3047,7 @@ mod tests {
             rdp_auth_mode: None,
             rdp_domain: None,
             db: Default::default(),
+            confirm_route_change: false,
         };
 
         let debug_str = format!("{:?}", request);
@@ -3036,6 +3070,7 @@ mod tests {
             rdp_auth_mode: None,
             rdp_domain: None,
             db: Default::default(),
+            confirm_route_change: false,
         };
 
         let cloned = request.clone();

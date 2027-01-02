@@ -22,6 +22,7 @@ use crate::services::access_request::{
 };
 use crate::services::mcp_discover::{catalog_from_asset, tool_constraints_json_for_asset};
 use crate::services::session_limits::LimitDenied;
+use crate::services::target_identity;
 use base64::Engine;
 use chrono::{DateTime, Utc};
 use diesel::OptionalExtension;
@@ -464,39 +465,6 @@ pub fn cap_on_visit(rule_secs: Option<i32>, metadata: &serde_json::Value) -> Opt
         Some(then) if i64::from(now) >= then => None,
         Some(_) => Some(now),
     }
-}
-
-/// Refusal of an edit that would send the stored upstream secret to
-/// another server.
-pub const MCP_SECRET_NEEDS_RETYPING: &str = "The address, port or TLS pin of this MCP server changed: type its upstream secret again, or remove it. The stored one is only for the previous server.";
-
-/// Whether an edit would send the stored upstream secret to a server it was
-/// not typed for (another host, port or TLS pin). Whoever manages an asset
-/// could otherwise read the secret by pointing the asset at a server of
-/// their own. `retyped`: the edit brings a new secret.
-pub fn mcp_secret_would_follow(
-    existing: &Asset,
-    new_type: AssetType,
-    new_hostname: &str,
-    new_port: i32,
-    new_cfg: &serde_json::Value,
-    retyped: bool,
-) -> bool {
-    let keeps_one = new_cfg
-        .get("password")
-        .and_then(|v| v.as_str())
-        .is_some_and(|p| !p.trim().is_empty());
-    if new_type != AssetType::Mcp || retyped || !keeps_one {
-        return false;
-    }
-    let before = McpUpstreamIdentity::of(
-        &existing.hostname,
-        existing.port,
-        &existing.connection_config,
-    );
-    let after = McpUpstreamIdentity::of(new_hostname, new_port, new_cfg);
-    existing.asset_type != AssetType::Mcp
-        || (before.host, before.port, before.pin) != (after.host, after.port, after.pin)
 }
 
 /// A server as the audit log writes it.
@@ -1225,10 +1193,18 @@ async fn open_via_ipc(
         identity_public_key,
     };
 
+    let certificate = crate::models::asset::TrustAnchorFlag::McpServerCertMismatch;
     let sent = open_req.allowed_tools.clone().unwrap_or_default();
     match proxy.open_session(open_req).await {
         Ok(opened) if opened.success => match confirmed(state, session_uuid, &sent).await {
             Ok((end, tools)) => {
+                target_identity::seen_again(
+                    state,
+                    asset.uuid,
+                    certificate,
+                    &asset.connection_config,
+                )
+                .await;
                 let sooner = end.filter(|end| *end < expires_at);
                 if let Some(end) = sooner {
                     crate::services::mcp_recheck::push_end(state, session_uuid, end);
@@ -1258,6 +1234,10 @@ async fn open_via_ipc(
         }
         Ok(opened) => {
             let error = opened.error.unwrap_or_else(|| "unknown".to_string());
+            if error.starts_with(shared::mcp_policy::OPEN_CERTIFICATE_CHANGED) {
+                target_identity::mark(state, asset.uuid, certificate, &asset.connection_config)
+                    .await;
+            }
             let cause = format!("proxy-mcp refused open: {error}");
             match shared::mcp_policy::open_retry_sentence(&error) {
                 Some(sentence) => Err(AppError::Unavailable { sentence, cause }),

@@ -371,11 +371,13 @@ fn db_closed_set_encodings_are_frozen() {
     codes.dedup();
     assert_eq!(codes.len(), DbCloseCause::ALL.len());
 
-    // The ends of a SQL connection: nine, in this order.
+    // The ends of a SQL connection: eleven, in this order.
     let ends: Vec<u8> = DbSessionEnd::ALL.iter().map(index).collect();
-    assert_eq!(ends, (0u8..9).collect::<Vec<_>>());
+    assert_eq!(ends, (0u8..11).collect::<Vec<_>>());
     assert_eq!(DbSessionEnd::ALL[2], DbSessionEnd::RouteRefused);
     assert_eq!(DbSessionEnd::ALL[8], DbSessionEnd::Internal);
+    assert_eq!(DbSessionEnd::ALL[9], DbSessionEnd::GatewayIdentityRefused);
+    assert_eq!(DbSessionEnd::ALL[10], DbSessionEnd::EngineIdentityRefused);
     let mut codes: Vec<&str> = DbSessionEnd::ALL.iter().map(|e| e.as_str()).collect();
     assert!(codes.iter().all(|c| !c.is_empty() && c.len() <= 32));
     codes.sort_unstable();
@@ -392,7 +394,9 @@ fn db_closed_set_encodings_are_frozen() {
             "route_refused",
             "engine_refused",
             "journal_lost",
-            "internal"
+            "internal",
+            "gateway_identity_refused",
+            "engine_identity_refused"
         ]
     );
 

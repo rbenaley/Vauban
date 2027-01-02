@@ -88,6 +88,7 @@ pub mod sftp_mandate;
 pub mod ssh_open_failure;
 pub mod status_vocab;
 pub mod system_health;
+pub mod target_identity;
 pub mod text_limits;
 pub mod user_status;
 pub mod vault_provenance;

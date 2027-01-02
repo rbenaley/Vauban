@@ -180,15 +180,20 @@ fn access_revoked_redirect_is_not_login() {
 /// `services::session_termination` seam.
 #[test]
 fn all_terminate_callers_use_the_shared_core() {
-    for (name, src) in [
+    for (name, src, call) in [
         (
             "handlers/api/sessions.rs (admin terminate)",
             API_SESSIONS_RS,
+            "session_termination::end_live_session",
         ),
-        ("handlers/web/users.rs (deactivate_user)", WEB_USERS_RS),
+        (
+            "handlers/web/users.rs (deactivate_user)",
+            WEB_USERS_RS,
+            "session_termination::terminate_live_session",
+        ),
     ] {
         assert!(
-            src.contains("session_termination::terminate_live_session"),
+            src.contains(call),
             "{name} must terminate through services::session_termination"
         );
     }

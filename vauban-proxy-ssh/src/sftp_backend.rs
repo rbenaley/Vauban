@@ -27,7 +27,7 @@ use vauban_proxy_ssh::session::{
 };
 use vauban_proxy_ssh::sftp::broker::BrokerClient;
 use vauban_proxy_ssh::sftp::journal::Sink;
-use vauban_proxy_ssh::sftp::server::{Backend, TargetHandle};
+use vauban_proxy_ssh::sftp::server::{Backend, NotAuthenticated, TargetHandle};
 
 use crate::session_manager::{RecordingLeaseClient, RecordingLeaseReq};
 use crate::vault::{DOMAIN_CREDENTIALS, VaultDecryptClient};
@@ -117,7 +117,7 @@ impl Backend for SupervisorBackend {
         &self,
         resolution: &SftpMandateResolution,
         socket: OwnedFd,
-    ) -> Result<TargetHandle, String> {
+    ) -> Result<TargetHandle, NotAuthenticated> {
         // After the socket arrived, not before: the clear credential
         // lives for the time of the authentication.
         let credential = self.credential(resolution).await?;
@@ -133,7 +133,7 @@ impl Backend for SupervisorBackend {
             direct_fallback: DirectFallback::Refused,
         })
         .await
-        .map_err(|e| e.to_string())
+        .map_err(NotAuthenticated::from)
     }
 
     async fn still_authorized(&self, user_uuid: &str, asset_uuid: &str) -> bool {

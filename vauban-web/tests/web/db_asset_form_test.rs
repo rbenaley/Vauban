@@ -374,7 +374,7 @@ async fn edit_form_round_trips_the_route_and_moves_the_revision() {
 
     // Through the gateway, the pin removed: one change of route, one
     // step of revision.
-    let moved: Vec<(&str, &str)> = vec![
+    let mut moved: Vec<(&str, &str)> = vec![
         ("name", &name),
         ("hostname", "db01.contoso.com"),
         ("port", "5432"),
@@ -388,8 +388,18 @@ async fn edit_form_round_trips_the_route_and_moves_the_revision() {
         ("db_tls_cert_pin", ""),
         ("db_database", "appdb"),
     ];
+    // The stored secret would go with it: refused until that is confirmed.
+    admin.post(app, &edit_path, &moved).await;
+    let refused = by_name(&mut conn, &name).await.expect("still there");
+    assert_eq!(refused.db_route_mode.as_deref(), Some("direct_tls"));
+    assert_eq!(refused.connection_config, after.connection_config);
+    moved.push(("confirm_route_change", "on"));
     admin.post(app, &edit_path, &moved).await;
     let after = by_name(&mut conn, &name).await.expect("still there");
+    assert_eq!(
+        after.connection_config["password"],
+        created.connection_config["password"]
+    );
     assert_eq!(after.db_route_mode.as_deref(), Some("ssh_tls"));
     assert_eq!(after.ssh_gateway_asset_id, Some(gw.id));
     assert_eq!(after.db_route_revision, Some(2));
@@ -461,6 +471,7 @@ async fn attack_gateway_in_use_cannot_be_deleted() {
                 ("ssh_password", ""),
                 ("db_route_mode", "direct_tls"),
                 ("db_tls_server_name", "db01.contoso.com"),
+                ("confirm_route_change", "on"),
             ],
         )
         .await;

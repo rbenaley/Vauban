@@ -43,11 +43,7 @@ pub async fn list_users(
         return Err(AppError::forbidden("users:read"));
     }
 
-    let mut conn = state
-        .db_pool
-        .get()
-        .await
-        .map_err(|e| AppError::Internal(anyhow::anyhow!("DB error: {}", e)))?;
+    let mut conn = crate::db::get_connection(&state.db_pool).await?;
     let mut query = users.filter(is_deleted.eq(false)).into_boxed();
 
     if let Some(search) = params.search {
@@ -55,9 +51,10 @@ pub async fn list_users(
         query = query.filter(username.ilike(pattern.clone()).or(email.ilike(pattern)));
     }
 
+    let (rows, from) = crate::services::list_filters::api_page(params.limit, 50, params.offset);
     let users_list = query
-        .limit(params.limit.unwrap_or(50))
-        .offset(params.offset.unwrap_or(0))
+        .limit(rows)
+        .offset(from)
         .load::<User>(&mut conn)
         .await?;
 
@@ -79,11 +76,7 @@ pub async fn get_user(
     let user_uuid = Uuid::parse_str(&user_uuid_str)
         .map_err(|_| AppError::Validation("Invalid UUID format".to_string()))?;
 
-    let mut conn = state
-        .db_pool
-        .get()
-        .await
-        .map_err(|e| AppError::Internal(anyhow::anyhow!("DB error: {}", e)))?;
+    let mut conn = crate::db::get_connection(&state.db_pool).await?;
     let user = users
         .filter(uuid.eq(user_uuid))
         .filter(is_deleted.eq(false))
@@ -243,11 +236,7 @@ pub async fn update_user(
     validator::Validate::validate(&request)
         .map_err(|e| AppError::Validation(crate::error::validation_message(&e)))?;
 
-    let mut conn = state
-        .db_pool
-        .get()
-        .await
-        .map_err(|e| AppError::Internal(anyhow::anyhow!("DB error: {}", e)))?;
+    let mut conn = crate::db::get_connection(&state.db_pool).await?;
 
     use crate::models::user::UserUpdate;
     use crate::schema::users::dsl::{users, uuid};

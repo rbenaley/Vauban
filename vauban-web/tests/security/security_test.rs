@@ -7621,7 +7621,7 @@ fn test_sec07_deactivate_user_sets_recording_path() {
 fn test_sec07_terminate_session_sets_recording_path() {
     let sessions_source = include_str!("../../src/handlers/api/sessions.rs");
     assert!(
-        sessions_source.contains("session_termination::terminate_live_session"),
+        sessions_source.contains("session_termination::end_live_session"),
         "SEC-07: terminate_session must route through the shared terminate core"
     );
     let core_source = include_str!("../../src/services/session_termination.rs");

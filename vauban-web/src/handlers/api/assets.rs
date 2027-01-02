@@ -62,11 +62,7 @@ pub async fn list_assets(
         return Err(AppError::forbidden("assets:read"));
     }
 
-    let mut conn = state
-        .db_pool
-        .get()
-        .await
-        .map_err(|e| AppError::Internal(anyhow::anyhow!("DB error: {}", e)))?;
+    let mut conn = crate::db::get_connection(&state.db_pool).await?;
     let mut query = assets.filter(is_deleted.eq(false)).into_boxed();
 
     // Industrial kill-switch (layer 2 of 4): mirrors the web list
@@ -121,9 +117,10 @@ pub async fn list_assets(
         query = query.filter(crate::schema::assets::id.eq_any(sub));
     }
 
+    let (rows, from) = crate::services::list_filters::api_page(params.limit, 50, params.offset);
     let assets_list = query
-        .limit(params.limit.unwrap_or(50))
-        .offset(params.offset.unwrap_or(0))
+        .limit(rows)
+        .offset(from)
         .load::<Asset>(&mut conn)
         .await?;
 

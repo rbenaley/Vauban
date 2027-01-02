@@ -62,6 +62,8 @@ async fn test_raising_a_flag_keeps_every_other_key() {
     let mut expected = before.clone();
     expected["ssh_host_key_mismatch"] = serde_json::Value::Bool(true);
     expected["rdp_server_cert_mismatch"] = serde_json::Value::Bool(true);
+    expected["mcp_server_cert_mismatch"] = serde_json::Value::Bool(true);
+    expected["db_server_cert_mismatch"] = serde_json::Value::Bool(true);
     assert_eq!(stored_config(&mut conn, asset).await, expected);
 
     // Raising it again changes nothing.

@@ -33,6 +33,7 @@ use uuid::Uuid;
 use crate::AppState;
 use crate::ipc::AuditEvent;
 use crate::ipc::access::DbMandateIssue;
+use crate::models::asset::TrustAnchorFlag;
 use crate::models::session::SessionType;
 use crate::services::broadcast::WsChannel;
 
@@ -930,6 +931,8 @@ pub fn closed_status(end: DbSessionEnd, was_active: bool) -> &'static str {
         DbSessionEnd::RouteRefused
         | DbSessionEnd::EngineRefused
         | DbSessionEnd::JournalLost
+        | DbSessionEnd::GatewayIdentityRefused
+        | DbSessionEnd::EngineIdentityRefused
         | DbSessionEnd::Internal => "failed",
     }
 }
@@ -947,6 +950,12 @@ pub fn end_sentence(end: DbSessionEnd) -> &'static str {
         DbSessionEnd::TransportClosed => "The tunnel that carried the connection ended.",
         DbSessionEnd::JournalLost => "The journal of the connection could not be written.",
         DbSessionEnd::Internal => "The connection ended on an internal error.",
+        DbSessionEnd::GatewayIdentityRefused => {
+            "The gateway did not present its accepted host key."
+        }
+        DbSessionEnd::EngineIdentityRefused => {
+            "The database did not present the accepted certificate."
+        }
     }
 }
 
@@ -1131,6 +1140,18 @@ pub async fn session_closed(
         // Already closed (terminated from the web tier, swept), or
         // not a SQL connection: nothing is written.
         tracing::debug!(session_id, "sql: closed connection has no open row");
+        return false;
+    };
+    drop(conn);
+    let refused = match end {
+        DbSessionEnd::GatewayIdentityRefused => Some(TrustAnchorFlag::SshHostKeyMismatch),
+        DbSessionEnd::EngineIdentityRefused => Some(TrustAnchorFlag::SqlServerCertMismatch),
+        _ => None,
+    };
+    if let Some(flag) = refused {
+        crate::services::target_identity::mark_target_of(state, session_id, flag).await;
+    }
+    let Ok(mut conn) = state.db_pool.get().await else {
         return false;
     };
     let was_active = status == "active";

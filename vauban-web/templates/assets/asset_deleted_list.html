@@ -268,13 +268,13 @@
         </div>
         <div class="flex gap-2">
             {% if pg.has_previous %}
-            <a href="?page={{ pg.current_page - 1 }}{% if let Some(s) = search.as_ref() %}&search={{ s }}{% endif %}"
+            <a href="?page={{ pg.current_page - 1 }}{% if let Some(s) = search.as_ref() %}&search={{ s|urlencode }}{% endif %}"
                class="relative inline-flex items-center rounded-md border border-gray-300 dark:border-gray-600 bg-white dark:bg-gray-700 px-3 py-2 text-sm font-medium text-gray-700 dark:text-gray-200 hover:bg-gray-50 dark:hover:bg-gray-600">
                 Previous
             </a>
             {% endif %}
             {% if pg.has_next %}
-            <a href="?page={{ pg.current_page + 1 }}{% if let Some(s) = search.as_ref() %}&search={{ s }}{% endif %}"
+            <a href="?page={{ pg.current_page + 1 }}{% if let Some(s) = search.as_ref() %}&search={{ s|urlencode }}{% endif %}"
                class="relative inline-flex items-center rounded-md border border-gray-300 dark:border-gray-600 bg-white dark:bg-gray-700 px-3 py-2 text-sm font-medium text-gray-700 dark:text-gray-200 hover:bg-gray-50 dark:hover:bg-gray-600">
                 Next
             </a>

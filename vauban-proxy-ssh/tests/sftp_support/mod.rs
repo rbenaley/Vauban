@@ -34,7 +34,7 @@ use vauban_proxy_ssh::session::{
     AuthenticatedConnect, DirectFallback, SshCredential, connect_authenticated,
 };
 use vauban_proxy_ssh::sftp::journal::Sink;
-use vauban_proxy_ssh::sftp::server::{Backend, Listener, TargetHandle};
+use vauban_proxy_ssh::sftp::server::{Backend, Listener, NotAuthenticated, TargetHandle};
 
 pub const TARGET_USER: &str = "deploy";
 pub const TARGET_PASSWORD: &str = "target-password";
@@ -744,7 +744,7 @@ impl Backend for TestBackend {
         &self,
         resolution: &SftpMandateResolution,
         socket: OwnedFd,
-    ) -> Result<TargetHandle, String> {
+    ) -> Result<TargetHandle, NotAuthenticated> {
         self.calls.lock().unwrap().push("authenticate");
         if self.authenticate_stalls.load(Ordering::SeqCst) {
             std::future::pending::<()>().await;
@@ -762,7 +762,7 @@ impl Backend for TestBackend {
             direct_fallback: DirectFallback::Refused,
         })
         .await
-        .map_err(|e| e.to_string())
+        .map_err(NotAuthenticated::from)
     }
 
     async fn still_authorized(&self, _user_uuid: &str, _asset_uuid: &str) -> bool {

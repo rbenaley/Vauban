@@ -75,10 +75,15 @@ impl UpstreamError {
         }
     }
 
-    /// True when the failure is the route's (who the engine is), not
-    /// the engine's answer.
-    pub const fn is_route(self) -> bool {
-        matches!(self, UpstreamError::TlsRefused | UpstreamError::Tls(_))
+    /// How the connection ends: the failure is the route's (who the
+    /// engine is), or the engine's answer.
+    pub const fn end(self) -> shared::messages::DbSessionEnd {
+        use shared::messages::DbSessionEnd;
+        match self {
+            UpstreamError::Tls(e) => e.end(),
+            UpstreamError::TlsRefused => DbSessionEnd::RouteRefused,
+            _ => DbSessionEnd::EngineRefused,
+        }
     }
 }
 

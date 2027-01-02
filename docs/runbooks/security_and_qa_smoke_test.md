@@ -224,6 +224,44 @@ On a staging bastion.
 **Pass:** the first session goes on. The second is refused. No page says that a
 rule or a group was not found.
 
+## 6. Assets, sessions and lists (*security*)
+
+### 6.1 An asset moves with its secret
+
+With an SSH, an RDP, an MCP and a SQL asset that work, each with a stored
+secret. For each of them:
+
+1. Give the same server a second name or address. Edit the asset: change the
+   hostname only, leave the secret blank, save. Open a session.
+2. Change the hostname to another server of the same type. Open a session.
+
+**Pass:** 1 opens without typing the secret again. 2 is refused, and the log of
+the other server shows no sign-in attempt. The asset page says that the server
+did not show the accepted identity. SFTP behaves like SSH.
+
+### 6.2 The identity of a SQL server is confirmed
+
+1. Edit the SQL asset: change the TLS server name, save.
+2. Do it again with *send the stored secret to the server they now name*.
+
+**Pass:** 1 is refused and asks for the confirmation. 2 is saved, and the audit
+line has `secret_kept_over`.
+
+### 6.3 A session ends once
+
+1. End a live SSH session from *Active sessions*. Note its end time.
+2. `POST /api/v1/sessions/<uuid>/terminate` on the same session.
+
+**Pass:** 2 answers 200 with the same end time, and the audit log has one
+`SessionTerminated` line for the session.
+
+### 6.4 Lists
+
+1. Search the assets for `a&b`, then go to the next page if there is one.
+2. `GET /api/v1/sessions?limit=100000`.
+
+**Pass:** the search field still holds `a&b`. 2 answers at most 500 rows.
+
 ## Related
 
 - [Adversarial review](adversarial_review.md)

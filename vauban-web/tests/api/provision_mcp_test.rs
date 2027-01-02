@@ -135,23 +135,29 @@ async fn wire_a_server_moved_by_a_key_is_audited_as_it_will_be() {
     assert_eq!(stored["transport"], "tunnel");
 }
 
-/// An admin key is no provisioning key, and the secret does not follow
-/// the server for it either: not by the host, not by the pin alone.
+/// An admin key is no provisioning key: its server moves with the secret,
+/// which the pin protects. Another pin is another identity accepted: the
+/// line says which, before and after.
 #[tokio::test]
 #[serial]
-async fn attack_an_admin_key_cannot_take_the_upstream_secret_elsewhere() {
+async fn an_admin_key_moves_a_server_with_its_secret_and_names_the_pin_it_accepts() {
     let mut s = scene().await;
     let id = s.key.created(server()).await;
     let before = give_secrets(&mut s.conn, &id).await;
     for change in [
-        json!({ "hostname": "evil.contoso.com" }),
+        json!({ "hostname": "other.contoso.com" }),
         json!({ "port": 8443 }),
-        json!({ "mcp_tls_spki": spki('B') }),
     ] {
         let (status, answer) = s.admin.put(&id, change.clone()).await;
-        assert_eq!(status, 400, "{change}: {answer}");
+        assert_eq!(status, 200, "{change}: {answer}");
         assert_eq!(config_of(&mut s.conn, &id).await, before, "{change}");
     }
+    let (status, answer) = s.admin.put(&id, json!({ "mcp_tls_spki": spki('C') })).await;
+    assert_eq!(status, 200, "{answer}");
+    let lines = moves(&s.admin.owner, &id, 3).await;
+    let told = &lines[2]["changes"]["mcp_upstream"];
+    assert_eq!(told["before"]["tls_pin"], json!(spki('A')));
+    assert_eq!(told["after"]["tls_pin"], json!(spki('C')));
     // Removed in the same request, there is nothing left to follow.
     let (status, answer) = s
         .admin

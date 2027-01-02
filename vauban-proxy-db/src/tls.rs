@@ -92,6 +92,28 @@ impl TlsError {
     }
 }
 
+impl TlsError {
+    /// How a connection ends when its engine is refused. A certificate that
+    /// is not the one the asset expects is told apart: the asset is marked.
+    pub const fn end(self) -> shared::messages::DbSessionEnd {
+        use shared::messages::DbSessionEnd;
+        match self {
+            TlsError::UnknownIssuer
+            | TlsError::NameMismatch
+            | TlsError::PinMismatch
+            | TlsError::CertificateRefused => DbSessionEnd::EngineIdentityRefused,
+            TlsError::InvalidServerName
+            | TlsError::InvalidAssetCa
+            | TlsError::InvalidOperatorBundle
+            | TlsError::InvalidPin
+            | TlsError::Configuration
+            | TlsError::NotValidNow
+            | TlsError::Handshake
+            | TlsError::Timeout => DbSessionEnd::RouteRefused,
+        }
+    }
+}
+
 /// What the route of an asset says about the TLS of its engine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Expectation<'a> {
@@ -493,6 +515,21 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn tls_pin_mismatch_is_rejected() {
+        use shared::messages::DbSessionEnd;
+        for refused in [
+            TlsError::PinMismatch,
+            TlsError::NameMismatch,
+            TlsError::UnknownIssuer,
+        ] {
+            assert_eq!(refused.end(), DbSessionEnd::EngineIdentityRefused);
+        }
+        for failed in [
+            TlsError::Handshake,
+            TlsError::Timeout,
+            TlsError::NotValidNow,
+        ] {
+            assert_eq!(failed.end(), DbSessionEnd::RouteRefused);
+        }
         let ca = Ca::new("Contoso SQL CA");
         let leaf = ca.leaf(&["db01.contoso.com"]);
         let other = ca.leaf(&["db01.contoso.com"]);
