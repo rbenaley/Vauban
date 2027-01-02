@@ -8,6 +8,15 @@ pub const MANIFEST: &str = "meta.json";
 /// The most files one message carries. A longer list is sent in several.
 pub const FILES_PER_MESSAGE: usize = 1000;
 
+/// Whether every file of a recording is well described, and once.
+#[must_use]
+pub fn are_well_formed(files: &[SealedFile]) -> bool {
+    let mut seen = std::collections::HashSet::new();
+    files
+        .iter()
+        .all(|f| is_well_formed(f) && seen.insert(f.name.as_str()))
+}
+
 /// Whether a file is named as the ones of a recording are (`session.cast`,
 /// `001.mp4`, `channels/001.pcap.gz`) and has a BLAKE3 digest. The names come
 /// from a proxy, and end in a path.
@@ -80,5 +89,16 @@ mod tests {
             sealed.blake3 = digest.to_string();
             assert!(!is_well_formed(&sealed), "{digest}");
         }
+    }
+
+    /// SECURITY: a proxy names one file twice, with two digests.
+    #[test]
+    fn attack_a_file_described_twice_is_rejected() {
+        let (first, second) = (file("001.mp4"), file("002.mp4"));
+        assert!(are_well_formed(&[first.clone(), second]));
+        let mut again = first.clone();
+        again.blake3 = "cd".repeat(32);
+        assert!(!are_well_formed(&[first, again]));
+        assert!(!are_well_formed(&[file("../x")]));
     }
 }

@@ -547,6 +547,260 @@ async fn attack_an_alteration_the_audit_does_not_hold_is_rejected_and_said_again
     test_db::cleanup(&mut *app.get_conn().await).await;
 }
 
+/// As an installation of before: web indexed the recording, and nobody kept the
+/// digest of each file.
+async fn forget_seals(app: &TestApp, case: &Case) {
+    diesel::delete(seals::table.filter(seals::session_uuid.eq(case.rig.uuid)))
+        .execute(&mut *app.get_conn().await)
+        .await
+        .unwrap();
+}
+
+/// SECURITY: without a seal, `meta.json` is what ties a file to the digest web
+/// indexed. Removed, or made unreadable, the file is not shown for all that.
+#[tokio::test]
+#[serial]
+async fn attack_a_recording_without_its_description_is_rejected() {
+    let app = TestApp::spawn().await;
+    for kind in KINDS {
+        for (meta, status) in [(None, 404), (Some("{not json"), 409)] {
+            let case = Case::new(app, kind).await;
+            case.rig.hydrate(app).await;
+            forget_seals(app, &case).await;
+            case.write("harmless");
+            let path = case
+                .rig
+                .dir
+                .path()
+                .join(&case.place().dir)
+                .join("meta.json");
+            match meta {
+                Some(text) => std::fs::write(path, text).unwrap(),
+                None => std::fs::remove_file(path).unwrap(),
+            }
+            for reading in case.readings() {
+                let answer = case.get(&reading).await;
+                assert_eq!(answer.status_code(), status, "{reading} {meta:?}");
+                assert!(!answer.text().contains("harmless"), "{reading}");
+            }
+            let page = case.page().await;
+            assert!(!page.contains("no digest was kept"), "{kind:?} {meta:?}");
+            assert_eq!(page.contains(ALTERED_MESSAGE), meta.is_some(), "{kind:?}");
+        }
+    }
+    test_db::cleanup(&mut *app.get_conn().await).await;
+}
+
+/// SECURITY: the first reading finds a folder that is not the one web indexed,
+/// and the audit log refuses the line. The digests it kept then are those of
+/// the forger: no later reading takes them for good.
+#[tokio::test]
+#[serial]
+async fn attack_a_forged_folder_read_while_the_audit_refuses_is_rejected() {
+    let app = TestApp::spawn().await;
+    for kind in KINDS {
+        let mut case = Case::new(app, kind).await;
+        case.rig.hydrate(app).await;
+        forget_seals(app, &case).await;
+        case.write("harmless");
+        let good = case.rig.audit.clone();
+        let state = case.rig.state.clone();
+        fake_audit(&mut case.rig.state, false);
+        case.server = TestServer::new(build_test_router(case.rig.state.clone())).unwrap();
+        for _ in 0..2 {
+            for reading in case.readings() {
+                let answer = case.get(&reading).await;
+                assert_eq!(answer.status_code(), 409, "{reading}");
+            }
+        }
+        // The log answers again: it has its line.
+        case.rig.state = state;
+        case.rig.audit = good;
+        case.server = TestServer::new(build_test_router(case.rig.state.clone())).unwrap();
+        case.is_refused().await;
+    }
+    test_db::cleanup(&mut *app.get_conn().await).await;
+}
+
+/// SECURITY: a new video said old, for web to take the digest of the file it
+/// finds. The digests were kept as the session ended.
+#[tokio::test]
+#[serial]
+async fn attack_a_new_video_said_old_is_rejected() {
+    let app = TestApp::spawn().await;
+    let case = Case::new(app, SessionType::Rdp).await;
+    case.rig.hydrate(app).await;
+    let path = case
+        .rig
+        .dir
+        .path()
+        .join(&case.place().dir)
+        .join("meta.json");
+    let meta = std::fs::read_to_string(&path).unwrap();
+    let old = meta.replace("\"digest_of\":\"file\",", "");
+    assert_ne!(meta, old);
+    std::fs::write(&path, old).unwrap();
+    case.rig.write("001.mp4", "video 1 harmless");
+    case.is_refused().await;
+    test_db::cleanup(&mut *app.get_conn().await).await;
+}
+
+/// The word of the audit on a long recording comes in several messages. Read in
+/// between, the recording is not taken for an altered one.
+#[tokio::test]
+#[serial]
+async fn a_recording_read_while_its_seal_arrives_is_not_altered() {
+    let app = TestApp::spawn().await;
+    for first in [0, 1, 2] {
+        let case = Case::new(app, SessionType::Rdp).await;
+        let mut files: Vec<SealedFile> = files_of(SessionType::Rdp, "drop table")
+            .into_iter()
+            .map(|(name, content)| SealedFile {
+                name,
+                blake3: hex(&content),
+            })
+            .collect();
+        files.rotate_left(first);
+        let id = case.rig.uuid.to_string();
+        for file in files {
+            keep_from_audit(&case.rig.state, &id, "rdp", &[file])
+                .await
+                .unwrap();
+            for reading in case.readings() {
+                let answer = case.get(&reading).await.status_code();
+                assert!(answer == 200 || answer == 404, "{reading}: {answer}");
+            }
+        }
+        case.rig.hydrate(app).await;
+        assert!(case.page().await.contains("Verified: the files"));
+        assert_eq!(case.alterations(), 0);
+    }
+    test_db::cleanup(&mut *app.get_conn().await).await;
+}
+
+/// SECURITY: a proxy says its recording is huge, for the quota to delete those
+/// of the others. What the files take is what counts.
+#[tokio::test]
+#[serial]
+async fn attack_a_forged_size_is_rejected() {
+    let app = TestApp::spawn().await;
+    for kind in KINDS {
+        let case = Case::new(app, kind).await;
+        let path = case
+            .rig
+            .dir
+            .path()
+            .join(&case.place().dir)
+            .join("meta.json");
+        let mut meta: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        for key in ["total_bytes", "duration_ms"] {
+            if meta.get(key).is_some() {
+                meta[key] = json!(u64::MAX);
+            }
+        }
+        if let Some(segments) = meta.get_mut("segments").and_then(|s| s.as_array_mut()) {
+            for segment in segments {
+                segment["file_size"] = json!(u64::MAX);
+                segment["duration_ticks"] = json!(u64::MAX);
+            }
+        }
+        std::fs::write(&path, meta.to_string()).unwrap();
+        let row: ProxySession = case.rig.hydrate(app).await;
+        let real: usize = files_of(kind, "drop table")
+            .iter()
+            .filter(|(name, _)| name != "meta.json")
+            .map(|(_, content)| content.len())
+            .sum();
+        assert_eq!(row.recording_size_bytes, Some(real as i64), "{kind:?}");
+        assert!(
+            row.recording_duration_ms.is_some_and(|ms| ms >= 0),
+            "{kind:?}"
+        );
+    }
+    test_db::cleanup(&mut *app.get_conn().await).await;
+}
+
+/// A capture that could not be compressed has no file: the others are given, and
+/// the recording is said incomplete.
+#[tokio::test]
+#[serial]
+async fn a_capture_without_a_file_does_not_hide_the_others() {
+    let app = TestApp::spawn().await;
+    let case = Case::new(app, SessionType::IacsTunnel).await;
+    let path = case
+        .rig
+        .dir
+        .path()
+        .join(&case.place().dir)
+        .join("meta.json");
+    let mut meta: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    let mut lost = meta["channels"][0].clone();
+    lost["index"] = json!(3);
+    lost["file"] = json!("channels/003.pcap.gz");
+    lost["blake3_hex"] = json!("");
+    let channels = meta["channels"].as_array_mut().unwrap();
+    channels.push(lost);
+    let digests: Vec<String> = channels
+        .iter()
+        .map(|c| c["blake3_hex"].as_str().unwrap().to_string())
+        .collect();
+    meta["blake3_hex"] = json!(aggregate_blake3(digests.iter().map(String::as_str)));
+    std::fs::write(&path, meta.to_string()).unwrap();
+    let row: ProxySession = case.rig.hydrate(app).await;
+    assert!(row.recording_lossy);
+    let archive = case.get(&case.readings()[0]).await;
+    assert_eq!(archive.status_code(), 200);
+    let (_, content) = files_of(SessionType::IacsTunnel, "drop table").remove(1);
+    let got = archive.into_bytes();
+    assert!(got.windows(content.len()).any(|w| w == content));
+    test_db::cleanup(&mut *app.get_conn().await).await;
+}
+
+/// SECURITY: a word that can never be kept holds back no other.
+#[tokio::test]
+#[serial]
+async fn attack_a_malformed_seal_does_not_hold_the_others() {
+    let app = TestApp::spawn().await;
+    let case = Case::new(app, SessionType::Ssh).await;
+    let (tx, seals) = tokio::sync::mpsc::unbounded_channel();
+    let good: Vec<SealedFile> = files_of(SessionType::Ssh, "drop table")
+        .into_iter()
+        .map(|(name, content)| SealedFile {
+            name,
+            blake3: hex(&content),
+        })
+        .collect();
+    let twice = vec![
+        good[0].clone(),
+        SealedFile {
+            name: good[0].name.clone(),
+            blake3: hex(b"other"),
+        },
+    ];
+    for files in [twice, good] {
+        tx.send(vauban_web::ipc::SealedRecording {
+            session_id: case.rig.uuid.to_string(),
+            protocol: "ssh".into(),
+            files,
+        })
+        .unwrap();
+    }
+    drop(tx);
+    let state = case.rig.state.clone();
+    let followed = vauban_web::services::recording_evidence::follow(state, seals);
+    tokio::time::timeout(std::time::Duration::from_secs(4), followed)
+        .await
+        .expect("nothing waits for the bad one");
+    let kept = read(&mut *app.get_conn().await, case.rig.uuid)
+        .await
+        .unwrap();
+    assert_eq!(kept.len(), 2);
+    assert!(kept.iter().all(|s| s.sealed_by == "audit" && !s.disputed));
+    test_db::cleanup(&mut *app.get_conn().await).await;
+}
+
 /// Battle: thirty readers meet the same alteration at once. None gets the
 /// file whole, and the audit log has one line.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

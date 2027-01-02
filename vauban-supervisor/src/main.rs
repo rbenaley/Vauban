@@ -5020,11 +5020,12 @@ fn dispatch_service_message(
                     &session_id,
                     &relative_path,
                     owner.as_deref(),
-                ) {
-                    Some(lease) => {
-                        session_owner::used(&session_id);
-                        RecordingOpen::Write(lease)
-                    }
+                )
+                .filter(|_| {
+                    let dir = file_broker::session_dir(&session_id, &relative_path);
+                    session_owner::records_in(&session_id, dir)
+                }) {
+                    Some(lease) => RecordingOpen::Write(lease),
                     None => {
                         // The path is request data: logged as Debug so a
                         // newline in it cannot forge a log line.
@@ -5084,6 +5085,10 @@ fn dispatch_service_message(
                                 &relative_path,
                             )
                     })
+                    .filter(|_| {
+                        let dir = file_broker::session_dir(&session_id, &relative_path);
+                        session_owner::records_in(&session_id, dir)
+                    })
             });
             let Some(lease) = lease else {
                 warn!(
@@ -5095,7 +5100,6 @@ fn dispatch_service_message(
                 refuse(file_broker::PATH_NOT_ALLOWED);
                 return;
             };
-            session_owner::used(&session_id);
             handle_recording_file_request(
                 request_id,
                 &session_id,
@@ -7146,6 +7150,41 @@ mod tests {
                 b"evidence",
                 "{proxy} {file}: the recording must be intact"
             );
+        }
+    }
+
+    /// SECURITY: a proxy gives a session it served another month, to have a
+    /// second seal written for a recording that is over.
+    #[test]
+    fn attack_a_second_recording_folder_is_rejected() {
+        for (proxy, file, source) in [
+            ("proxy_ssh", "session.cast", Service::ProxySsh),
+            ("proxy_rdp", "001.mp4", Service::ProxyRdp),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let sid = session_served_by(proxy);
+            let (replies, _) = dispatch_with_fd_socket(
+                proxy,
+                write_request(&sid, &format!("2026/11/{sid}/{file}")),
+                dir.path(),
+            );
+            assert!(lease_granted(&replies), "{proxy}");
+            let elsewhere = |file: &str| format!("1999/01/{sid}/{file}");
+            let media = write_request(&sid, &elsewhere(file));
+            let seal = audit_request(&sid, &elsewhere("meta.json"), source);
+            for (service, request) in [(proxy, media), ("audit", seal)] {
+                let (replies, fd) = dispatch_with_fd_socket(service, request, dir.path());
+                assert_eq!(
+                    recording_refusal(&replies).as_deref(),
+                    Some(file_broker::PATH_NOT_ALLOWED),
+                    "{service}"
+                );
+                assert!(fd.is_none());
+            }
+            assert!(!dir.path().join("1999").exists(), "nothing is created");
+            let seal = audit_request(&sid, &format!("2026/11/{sid}/meta.json"), source);
+            let (replies, _) = dispatch_with_fd_socket("audit", seal, dir.path());
+            assert!(lease_granted(&replies), "{proxy}: its own seal");
         }
     }
 

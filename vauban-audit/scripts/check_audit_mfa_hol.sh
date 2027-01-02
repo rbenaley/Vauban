@@ -95,8 +95,8 @@ if [[ -z "${fn_start}" ]]; then
     echo "[lint] ${MAIN}: fn handle_audit_event missing" >&2
     errors=1
 else
-    # Take a window of the function body (next ~120 lines).
-    body="$(sed -n "${fn_start},$((fn_start + 120))p" "${MAIN}")"
+    # The whole function: up to the first brace at the start of a line.
+    body="$(awk -v from="${fn_start}" 'NR >= from { print; if (/^}/) exit }' "${MAIN}")"
     ack_line="$(grep -n 'Message::AuditAck' <<<"${body}" | head -1 | cut -d: -f1 || true)"
     rotate_line="$(grep -n 'rotate_segment(' <<<"${body}" | head -1 | cut -d: -f1 || true)"
     if [[ -z "${ack_line}" || -z "${rotate_line}" ]]; then

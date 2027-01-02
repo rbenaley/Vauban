@@ -117,7 +117,7 @@ impl Integrity {
                 "Unchanged since Vauban first read the files. No seal was received when the session ended: what happened to them before is not known."
             }
             Integrity::CheckedWhenRead => {
-                "Sealed. This recording is large: each file is compared with its seal when it is read."
+                "This recording is large: each file is compared with the digest kept of it when it is read."
             }
             Integrity::ShownInPart => {
                 "Compared whole with its digest. It is too long for this page, which shows its first part: download it for the rest."
@@ -130,11 +130,12 @@ impl Integrity {
 
     pub fn class(self) -> &'static str {
         match self {
-            Integrity::Verified | Integrity::CheckedWhenRead => {
+            Integrity::Verified => {
                 "bg-green-50 text-green-800 dark:bg-green-900/30 dark:text-green-200"
             }
             Integrity::Altered => "bg-red-50 text-red-800 dark:bg-red-900/30 dark:text-red-200",
             Integrity::Unchanged
+            | Integrity::CheckedWhenRead
             | Integrity::ShownInPart
             | Integrity::NotSealed
             | Integrity::Unreadable => {
@@ -155,32 +156,41 @@ pub async fn read(conn: &mut AsyncPgConnection, session: Uuid) -> QueryResult<Ve
 }
 
 /// Keep the digests of a recording of this type. The word of the audit
-/// replaces what web read, and nothing replaces it. `true`: digests already
-/// kept say something else, now or before.
+/// replaces what web read, and nothing replaces it. `whole`: the digest of the
+/// recording as its folder gives it, compared with the one web indexed.
+/// `true`: digests already kept say something else, now or before; that is
+/// written with them, so that no later reading misses it.
 pub async fn keep(
     conn: &mut AsyncPgConnection,
     (session, of_type): (Uuid, SessionType),
     files: &[SealedFile],
     by: SealedBy,
+    whole: Option<&str>,
 ) -> QueryResult<bool> {
     conn.transaction(|conn| {
         Box::pin(async move {
             // One word on a recording at a time. No such session of this
             // type: a proxy spoke of one it does not serve.
-            let known: Option<i32> = proxy_sessions::table
+            let known: Option<Option<String>> = proxy_sessions::table
                 .filter(proxy_sessions::uuid.eq(session))
                 .filter(proxy_sessions::session_type.eq(of_type))
-                .select(proxy_sessions::id)
+                .select(proxy_sessions::recording_blake3)
                 .for_update()
                 .first(conn)
                 .await
                 .optional()?;
-            if known.is_none() {
+            let Some(indexed) = known else {
                 return Ok(false);
-            }
+            };
             let kept = read(conn, session).await?;
+            let before = kept.iter().any(|s| s.disputed);
             let audited = kept.iter().any(|s| s.sealed_by == SealedBy::Audit.as_str());
-            let mut differs = false;
+            // Even come in part, the word of the audit is the one each file is
+            // compared with.
+            if by == SealedBy::File && audited {
+                return Ok(before);
+            }
+            let mut differs = matches!((whole, &indexed), (Some(w), Some(i)) if w != i);
             for file in files {
                 let row = || seals::table.find((session, &file.name));
                 match kept.iter().find(|s| s.file == file.name) {
@@ -197,8 +207,6 @@ pub async fn keep(
                                 .await?;
                         }
                     }
-                    // A file the audit service did not seal.
-                    None if by == SealedBy::File && audited => differs = true,
                     None => {
                         diesel::insert_into(seals::table)
                             .values((
@@ -218,10 +226,19 @@ pub async fn keep(
                     .execute(conn)
                     .await?;
             }
-            Ok(differs || kept.iter().any(|s| s.disputed))
+            Ok(differs || before)
         })
     })
     .await
+}
+
+/// Why the word of the audit service was not kept.
+#[derive(Debug)]
+pub enum NotKept {
+    /// It never will be: it is not well formed.
+    Never(&'static str),
+    /// The database did not take it.
+    Again(String),
 }
 
 /// What vauban-audit says of a recording it just sealed.
@@ -230,19 +247,20 @@ pub async fn keep_from_audit(
     session: &str,
     protocol: &str,
     files: &[SealedFile],
-) -> Result<(), String> {
-    let uuid = Uuid::parse_str(session).map_err(|e| e.to_string())?;
+) -> Result<(), NotKept> {
+    let uuid = Uuid::parse_str(session).map_err(|_| NotKept::Never("not a session"))?;
     let of_type = SessionType::try_parse(protocol)
         .filter(|t| *t != SessionType::Mcp)
-        .ok_or("not a protocol this table is for")?;
-    if !files.iter().all(shared::recording_seal::is_well_formed) {
-        return Err("a name or a digest is not well formed".to_string());
+        .ok_or(NotKept::Never("not a protocol this table is for"))?;
+    if !shared::recording_seal::are_well_formed(files) {
+        return Err(NotKept::Never("a file is not well described"));
     }
+    let again = |e: &dyn std::fmt::Display| NotKept::Again(e.to_string());
     let disputed = {
-        let mut conn = state.db_pool.get().await.map_err(|e| e.to_string())?;
-        keep(&mut conn, (uuid, of_type), files, SealedBy::Audit)
+        let mut conn = state.db_pool.get().await.map_err(|e| again(&e))?;
+        keep(&mut conn, (uuid, of_type), files, SealedBy::Audit, None)
             .await
-            .map_err(|e| e.to_string())?
+            .map_err(|e| again(&e))?
     };
     if disputed {
         note_alteration(&state.db_pool, state.audit_client.clone(), uuid, SEAL).await;
@@ -250,21 +268,40 @@ pub async fn keep_from_audit(
     Ok(())
 }
 
-/// Keep what the audit service says, for as long as web runs. A database that
-/// does not answer is asked again: without its seal, a recording is only
-/// promised to be unchanged since it was first read.
+/// Words of the audit service that wait for the database. Past it one is given
+/// up: that recording is only promised unchanged since it was first read.
+const SEALS_WAITING: usize = 10_000;
+
+/// How often what waits is tried again.
+const SEALS_AGAIN: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Keep what the audit service says, for as long as web runs. What the
+/// database does not take waits apart, and holds no other back.
 pub async fn follow(
     state: AppState,
     mut seals: tokio::sync::mpsc::UnboundedReceiver<crate::ipc::SealedRecording>,
 ) {
-    while let Some(sealed) = seals.recv().await {
-        for attempt in 1..=5u64 {
+    let mut waiting = Vec::new();
+    let mut again = tokio::time::interval(SEALS_AGAIN);
+    again.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        let now = tokio::select! {
+            sealed = seals.recv() => match sealed {
+                Some(sealed) => vec![sealed],
+                None => return,
+            },
+            _ = again.tick() => std::mem::take(&mut waiting),
+        };
+        for sealed in now {
             let id = &sealed.session_id;
             match keep_from_audit(&state, id, &sealed.protocol, &sealed.files).await {
-                Ok(()) => break,
+                Ok(()) => {}
+                Err(NotKept::Again(e)) if waiting.len() < SEALS_WAITING => {
+                    tracing::warn!(session_id = %id, error = %e, "seal of a recording not kept yet");
+                    waiting.push(sealed);
+                }
                 Err(e) => {
-                    tracing::error!(session_id = %id, attempt, error = %e, "seal of a recording not kept");
-                    tokio::time::sleep(std::time::Duration::from_secs(attempt)).await;
+                    tracing::error!(session_id = %id, error = ?e, "seal of a recording given up");
                 }
             }
         }
@@ -428,6 +465,25 @@ fn is_still(file: &mut File, blake3: &str) -> std::io::Result<bool> {
     Ok(same)
 }
 
+/// Files read whole at the same time, whoever asks: a second reader of one that
+/// is being compared waits, and finds it compared.
+static HASHING: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+
+/// Do `work` off the async threads, in its turn.
+async fn hashing<T: Send + 'static>(
+    work: impl FnOnce() -> std::io::Result<T> + Send + 'static,
+) -> AppResult<T> {
+    let turn = HASHING.acquire().await.map_err(internal)?;
+    tokio::task::spawn_blocking(move || {
+        let _turn = turn;
+        work()
+    })
+    .await
+    .map_err(std::io::Error::other)
+    .flatten()
+    .map_err(internal)
+}
+
 fn internal(what: impl std::fmt::Display) -> AppError {
     AppError::Internal(anyhow::anyhow!("recording: {what}"))
 }
@@ -450,6 +506,11 @@ async fn brokered(state: &AppState, place: &Place, name: &str) -> AppResult<Opti
 /// before the session has ended; and the folder must agree with the digest web
 /// indexed then.
 async fn seal_from_folder(state: &AppState, place: &Place) -> AppResult<Vec<Seal>> {
+    // Another reader may have done it while this one waited.
+    let kept = kept(state, place.session).await?;
+    if !kept.is_empty() {
+        return Ok(kept);
+    }
     let indexed: Option<(Option<DateTime<Utc>>, Option<String>)> = {
         let mut conn = crate::db::get_connection(&state.db_pool).await?;
         proxy_sessions::table
@@ -467,14 +528,26 @@ async fn seal_from_folder(state: &AppState, place: &Place) -> AppResult<Vec<Seal
         return Ok(Vec::new());
     };
     let Some(file) = brokered(state, place, MANIFEST).await? else {
-        return Ok(Vec::new());
-    };
-    let Some(raw) = whole(file, META_MAX_BYTES).await? else {
-        return Ok(Vec::new());
+        // Web has read it: a recording that lost it is not shown as one that
+        // never had it.
+        return match indexed {
+            Some(_) => Err(AppError::NotFound("Recording file missing".into())),
+            None => Ok(Vec::new()),
+        };
     };
     let kind = super::recording_hydrator::session_kind_from_session_type(place.of_type);
-    let Ok((digest, named)) = hydrator::sealed_files(kind, &String::from_utf8_lossy(&raw)) else {
-        return Ok(Vec::new());
+    let said = whole(file, META_MAX_BYTES).await?.and_then(|raw| {
+        let said = hydrator::sealed_files(kind, &String::from_utf8_lossy(&raw)).ok()?;
+        Some((raw, said))
+    });
+    let Some((raw, (digest, named))) = said else {
+        if indexed.is_none() {
+            return Ok(Vec::new());
+        }
+        // It was read once, and can be no more.
+        let audit = state.audit_client.clone();
+        note_alteration(&state.db_pool, audit, place.session, MANIFEST).await;
+        return Err(AppError::Conflict(ALTERED_MESSAGE.to_string()));
     };
     let mut files = Vec::with_capacity(named.len() + 1);
     for (name, blake3) in named {
@@ -500,32 +573,49 @@ async fn seal_from_folder(state: &AppState, place: &Place) -> AppResult<Vec<Seal
             (place.session, place.of_type),
             &files,
             SealedBy::File,
+            Some(&digest),
         )
         .await
         .map_err(AppError::Database)?
     };
-    if disputed || indexed.is_some_and(|indexed| indexed != digest) {
+    if disputed {
         let audit = state.audit_client.clone();
         note_alteration(&state.db_pool, audit, place.session, SEAL).await;
         return Err(AppError::Conflict(ALTERED_MESSAGE.to_string()));
     }
+    self::kept(state, place.session).await
+}
+
+/// The digests kept of a recording.
+async fn kept(state: &AppState, session: Uuid) -> AppResult<Vec<Seal>> {
     let mut conn = crate::db::get_connection(&state.db_pool).await?;
-    read(&mut conn, place.session)
-        .await
-        .map_err(AppError::Database)
+    read(&mut conn, session).await.map_err(AppError::Database)
+}
+
+/// One first reading of a recording at a time.
+static FIRST: [tokio::sync::Mutex<()>; 16] = [const { tokio::sync::Mutex::const_new(()) }; 16];
+
+/// [`seal_from_folder`], to its end even when its reader has gone: an old video
+/// may take longer to read than a page waits.
+async fn first_reading(state: &AppState, place: &Place) -> AppResult<Vec<Seal>> {
+    let (state, place) = (state.clone(), place.clone());
+    tokio::spawn(async move {
+        let slot = usize::from(place.session.as_bytes()[15]) % FIRST.len();
+        let _turn = FIRST[slot].lock().await;
+        seal_from_folder(&state, &place).await
+    })
+    .await
+    .map_err(internal)?
 }
 
 /// The digest of a file, read off the async threads.
 async fn digest_of(mut file: File) -> AppResult<String> {
-    tokio::task::spawn_blocking(move || {
+    hashing(move || {
         let mut hasher = blake3::Hasher::new();
         std::io::copy(&mut file, &mut hasher)?;
         Ok(hasher.finalize().to_hex().to_string())
     })
     .await
-    .map_err(std::io::Error::other)
-    .flatten()
-    .map_err(internal)
 }
 
 /// Read a file whole. `None`: it is larger than `most`.
@@ -542,22 +632,24 @@ async fn whole(file: File, most: u64) -> AppResult<Option<Vec<u8>>> {
 
 /// Open one file of a recording and compare it, whole, with its digest.
 pub async fn open(state: &AppState, place: &Place, name: &str) -> AppResult<Opened> {
-    let kept = {
-        let mut conn = crate::db::get_connection(&state.db_pool).await?;
-        read(&mut conn, place.session)
-            .await
-            .map_err(AppError::Database)?
-    };
+    let kept = kept(state, place.session).await?;
     let kept = if kept.is_empty() {
-        match seal_from_folder(state, place).await {
+        match first_reading(state, place).await {
             Ok(kept) => kept,
             Err(AppError::Conflict(_)) => return Ok(Opened::Altered),
+            Err(AppError::NotFound(_)) => return Ok(Opened::Missing),
             Err(e) => return Err(e),
         }
     } else {
         kept
     };
     if kept.iter().any(|s| s.altered_at.is_some()) {
+        return Ok(Opened::Altered);
+    }
+    if kept.iter().any(|s| s.disputed) {
+        // The audit log did not take it: said again, and refused all the same.
+        let audit = state.audit_client.clone();
+        note_alteration(&state.db_pool, audit, place.session, SEAL).await;
         return Ok(Opened::Altered);
     }
     let seal = kept.iter().find(|s| s.file == name).cloned();
@@ -574,11 +666,7 @@ pub async fn open(state: &AppState, place: &Place, name: &str) -> AppResult<Open
     // A video may be long: read off the async threads.
     let digest = seal.blake3.clone();
     let (file, same) =
-        tokio::task::spawn_blocking(move || is_still(&mut file, &digest).map(|same| (file, same)))
-            .await
-            .map_err(std::io::Error::other)
-            .flatten()
-            .map_err(internal)?;
+        hashing(move || is_still(&mut file, &digest).map(|same| (file, same))).await?;
     if same {
         return Ok(Opened::Sealed(file, seal));
     }
@@ -607,34 +695,122 @@ pub async fn file(state: &AppState, place: &Place, name: &str) -> AppResult<(Fil
 
 /// `meta.json`, compared and read whole.
 pub async fn manifest(state: &AppState, place: &Place) -> AppResult<Vec<u8>> {
-    let (meta, _) = file(state, place, MANIFEST).await?;
-    whole(meta, META_MAX_BYTES)
+    let (meta, seal) = file(state, place, MANIFEST).await?;
+    let raw = whole(meta, META_MAX_BYTES)
         .await?
-        .ok_or_else(|| AppError::Conflict("The index of this recording is too large".into()))
+        .ok_or_else(|| AppError::Conflict("The index of this recording is too large".into()))?;
+    // What is used is what was read last.
+    if seal.is_some_and(|seal| blake3::hash(&raw).to_hex().as_str() != seal.blake3) {
+        let audit = state.audit_client.clone();
+        note_alteration(&state.db_pool, audit, place.session, MANIFEST).await;
+        return Err(AppError::Conflict(ALTERED_MESSAGE.into()));
+    }
+    Ok(raw)
+}
+
+/// The start of a file, up to `most` bytes, and whether there is more. Compared
+/// whole before, and not touched since.
+pub async fn start(
+    state: &AppState,
+    place: &Place,
+    name: &str,
+    most: usize,
+) -> AppResult<(Vec<u8>, bool, Option<Seal>)> {
+    use tokio::io::AsyncReadExt as _;
+    let (file, seal) = file(state, place, name).await?;
+    let again = file.try_clone().map_err(internal)?;
+    let most_read = u64::try_from(most).unwrap_or(u64::MAX).saturating_add(1);
+    let mut raw = Vec::new();
+    tokio::fs::File::from_std(file)
+        .take(most_read)
+        .read_to_end(&mut raw)
+        .await
+        .map_err(internal)?;
+    if let Some(seal) = &seal
+        && !is_untouched(again, &seal.blake3).await.map_err(internal)?
+    {
+        let audit = state.audit_client.clone();
+        note_alteration(&state.db_pool, audit, place.session, name).await;
+        return Err(AppError::Conflict(ALTERED_MESSAGE.into()));
+    }
+    let more = raw.len() > most;
+    raw.truncate(most);
+    Ok((raw, more, seal))
+}
+
+/// Whether a file compared before it was read still is what it was.
+async fn is_untouched(mut file: File, blake3: &str) -> std::io::Result<bool> {
+    if Known::of(&file, blake3)?.is_remembered() {
+        return Ok(true);
+    }
+    let digest = blake3.to_string();
+    hashing(move || is_still(&mut file, &digest))
+        .await
+        .map_err(|e| std::io::Error::other(e.to_string()))
+}
+
+type Pieces = futures_util::stream::BoxStream<'static, std::io::Result<axum::body::Bytes>>;
+
+/// What marks a recording that changed while it was sent.
+fn marks(state: &AppState, session: Uuid, name: String) -> impl FnOnce() + Send + 'static {
+    let state = state.clone();
+    move || {
+        std::mem::drop(tokio::spawn(async move {
+            let audit = state.audit_client.clone();
+            note_alteration(&state.db_pool, audit, session, &name).await;
+        }));
+    }
+}
+
+/// `length` bytes of a file compared before, from `from`. The last of them
+/// leave only once the file is known to be untouched since.
+pub async fn piece(
+    state: &AppState,
+    session: Uuid,
+    (file, seal): (File, Option<Seal>),
+    (from, length): (u64, u64),
+) -> AppResult<Pieces> {
+    use futures_util::StreamExt as _;
+    use tokio::io::{AsyncReadExt as _, AsyncSeekExt as _};
+    let again = file.try_clone().map_err(internal)?;
+    let mut file = tokio::fs::File::from_std(file);
+    file.seek(std::io::SeekFrom::Start(from))
+        .await
+        .map_err(internal)?;
+    let read = tokio_util::io::ReaderStream::with_capacity(file.take(length), 64 * 1024);
+    let Some(seal) = seal else {
+        return Ok(read.boxed());
+    };
+    let marks = marks(state, session, seal.file);
+    let sending = Some((read, None, again, seal.blake3, marks));
+    let pieces = futures_util::stream::unfold(sending, |sending| async move {
+        let (mut read, mut held, again, blake3, marks) = sending?;
+        while let Some(next) = read.next().await {
+            if let Some(ready) = held.replace(next) {
+                return Some((ready, Some((read, held, again, blake3, marks))));
+            }
+        }
+        match is_untouched(again, &blake3).await {
+            Ok(true) => held.map(|last| (last, None)),
+            Ok(false) => {
+                marks();
+                Some((Err(std::io::Error::other(ALTERED_MESSAGE)), None))
+            }
+            Err(e) => Some((Err(e), None)),
+        }
+    });
+    Ok(pieces.boxed())
 }
 
 /// The pieces of a file, compared again as they are sent: the last one leaves
 /// only once the whole is known to match.
-pub fn pieces(
-    state: &AppState,
-    session: Uuid,
-    file: File,
-    seal: Option<Seal>,
-) -> futures_util::stream::BoxStream<'static, std::io::Result<axum::body::Bytes>> {
+pub fn pieces(state: &AppState, session: Uuid, file: File, seal: Option<Seal>) -> Pieces {
     use futures_util::StreamExt as _;
     let Some(seal) = seal else {
         let file = tokio::fs::File::from_std(file);
         return tokio_util::io::ReaderStream::with_capacity(file, 64 * 1024).boxed();
     };
-    let state = state.clone();
-    let name = seal.file;
-    let changed = move || {
-        std::mem::drop(tokio::spawn(async move {
-            let audit = state.audit_client.clone();
-            note_alteration(&state.db_pool, audit, session, &name).await;
-        }));
-    };
-    guarded(file, seal.blake3, changed).boxed()
+    guarded(file, seal.blake3, marks(state, session, seal.file)).boxed()
 }
 
 /// One file as the body of an answer.
@@ -649,15 +825,11 @@ pub async fn check(state: &AppState, place: &Place) -> (Integrity, bool) {
     let looked = async {
         match open(state, place, MANIFEST).await? {
             Opened::Altered => return Ok((Integrity::Altered, false)),
-            Opened::Missing | Opened::Unsealed(_) => return Ok((Integrity::NotSealed, false)),
+            Opened::Missing => return Ok((Integrity::Unreadable, false)),
+            Opened::Unsealed(_) => return Ok((Integrity::NotSealed, false)),
             Opened::Sealed(..) => {}
         }
-        let kept = {
-            let mut conn = crate::db::get_connection(&state.db_pool).await?;
-            read(&mut conn, place.session)
-                .await
-                .map_err(AppError::Database)?
-        };
+        let kept = kept(state, place.session).await?;
         let audited = kept.iter().all(|s| s.sealed_by == SealedBy::Audit.as_str());
         let mut size = 0u64;
         for seal in kept.iter().filter(|s| s.file != MANIFEST) {
@@ -774,7 +946,7 @@ mod tests {
             Integrity::Unreadable,
         ] {
             let green = verdict.class().contains("green");
-            let sealed = matches!(verdict, Integrity::Verified | Integrity::CheckedWhenRead);
+            let sealed = matches!(verdict, Integrity::Verified);
             assert_eq!(green, sealed, "{verdict:?}");
             assert!(!verdict.label().is_empty());
         }

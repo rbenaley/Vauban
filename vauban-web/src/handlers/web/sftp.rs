@@ -421,20 +421,10 @@ async fn fetch_sftp_journal(
     state: &AppState,
     place: &recording_evidence::Place,
 ) -> Result<(Vec<u8>, recording_evidence::Integrity), AppError> {
-    use crate::services::sftp_journal::MAX_JOURNAL_BYTES;
-    use tokio::io::AsyncReadExt;
-
-    let (file, seal) =
-        recording_evidence::file(state, place, shared::sftp_mandate::JOURNAL_FILE_NAME).await?;
-    let mut bytes = Vec::new();
-    // One byte past the cap tells a journal at the cap from a larger one.
-    tokio::fs::File::from_std(file)
-        .take(MAX_JOURNAL_BYTES as u64 + 1)
-        .read_to_end(&mut bytes)
-        .await
-        .map_err(|e| AppError::Internal(anyhow::anyhow!("Read journal: {}", e)))?;
-    let truncated = bytes.len() > MAX_JOURNAL_BYTES;
-    bytes.truncate(MAX_JOURNAL_BYTES);
+    let most = crate::services::sftp_journal::MAX_JOURNAL_BYTES;
+    let (bytes, truncated, seal) =
+        recording_evidence::start(state, place, shared::sftp_mandate::JOURNAL_FILE_NAME, most)
+            .await?;
     let integrity = recording_evidence::Integrity::of(seal.as_ref(), truncated);
     Ok((bytes, integrity))
 }

@@ -139,6 +139,7 @@ impl Seal {
             incomplete: true,
             replay_blake3: self.cast_blake3.clone(),
             manifest_blake3: None,
+            files: Vec::new(),
         }
     }
 }

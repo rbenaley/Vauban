@@ -684,6 +684,10 @@ under its own name, and only on a file of its own format:
 | `proxy_mcp` | `session.mcp.jsonl`, `session.cast`, `meta.json` |
 | `proxy_db` | `session.mysql.jsonl`, `session.postgres.jsonl`: created new, never an existing file, for the session it serves |
 
+**One folder per session.** The first lease of a session fixes its
+folder (`YYYY/MM/<session>`). A lease in another one is refused, for the
+proxy and for audit.
+
 **What audit may ask for.** The audit service writes the seal
 (`meta.json`) of an SSH or RDP session and the whole IACS bundle. It
 asks with `AuditRecordingFileRequest`, which names `source`: the proxy

@@ -134,12 +134,15 @@ pub struct IntegrityBundle {
     pub height: i16,
     pub segment_count: Option<i32>,
     pub codec: Option<String>,
-    /// The seal itself says the recording is not whole (MCP only).
+    /// The seal itself says the recording is not whole.
     pub incomplete: bool,
     /// Digest of the replay file next to the journal (MCP only).
     pub replay_blake3: Option<String>,
     /// Digest of the `meta.json` all this was read from.
     pub manifest_blake3: Option<String>,
+    /// The files of the recording and their digests, `meta.json` included, when
+    /// it gives all of them (not of an MCP visit).
+    pub files: Vec<shared::messages::SealedFile>,
 }
 
 /// Outcome of a single tick (used by tests and metrics).
@@ -482,6 +485,29 @@ where
         match parse_meta(session_kind, &json) {
             Ok(mut bundle) => {
                 let digest = blake3::hash(json.as_bytes()).to_hex().to_string();
+                let named = match session_kind {
+                    SessionKind::Mcp => vec![(MCP_JOURNAL.to_string(), None)],
+                    _ => sealed_files(session_kind, &json).map_or_else(|_| Vec::new(), |s| s.1),
+                };
+                // What they take, not what the proxy said: the quota deletes
+                // recordings on that count.
+                let names: Vec<&str> = named.iter().map(|(name, _)| name.as_str()).collect();
+                let dir = meta_relative.strip_suffix("meta.json").unwrap_or_default();
+                match self.meta_fd.size_of(uuid, dir, &names).await {
+                    Ok(Some(size)) => {
+                        bundle.size_bytes = i64::try_from(size).unwrap_or(i64::MAX);
+                    }
+                    Ok(None) => {}
+                    Err(e) => return HydrationOutcome::Error(format!("size: {e}")),
+                }
+                let sealed = |(name, blake3): (String, Option<String>)| {
+                    blake3.map(|blake3| shared::messages::SealedFile { name, blake3 })
+                };
+                let manifest = ("meta.json".to_string(), Some(digest.clone()));
+                if session_kind != SessionKind::Mcp && !named.is_empty() {
+                    let all = named.into_iter().chain([manifest]).map(sealed);
+                    bundle.files = all.collect::<Option<_>>().unwrap_or_default();
+                }
                 bundle.manifest_blake3 = Some(digest);
                 HydrationOutcome::Bundle(bundle)
             }
@@ -536,6 +562,9 @@ enum HydrationOutcome {
     Error(String),
 }
 
+/// The journal of an MCP visit.
+const MCP_JOURNAL: &str = "session.mcp.jsonl";
+
 pub fn recording_dir_for_session(
     storage_path: &str,
     session_uuid: &str,
@@ -587,6 +616,7 @@ pub fn parse_meta(session_kind: SessionKind, buf: &str) -> Result<IntegrityBundl
                 incomplete: false,
                 replay_blake3: None,
                 manifest_blake3: None,
+                files: Vec::new(),
             })
         }
         SessionKind::Rdp => {
@@ -608,9 +638,12 @@ pub fn parse_meta(session_kind: SessionKind, buf: &str) -> Result<IntegrityBundl
                 .segments
                 .iter()
                 .map(|s| i64::try_from(s.file_size).unwrap_or(i64::MAX))
-                .sum();
-            let total_ticks: u64 = meta.segments.iter().map(|s| s.duration_ticks).sum();
-            let duration_ms = (total_ticks as i64 * 1000) / 90_000;
+                .fold(0, i64::saturating_add);
+            let total_ticks = meta
+                .segments
+                .iter()
+                .fold(0u64, |all, s| all.saturating_add(s.duration_ticks));
+            let duration_ms = i64::try_from(total_ticks / 90).unwrap_or(i64::MAX);
             let last = meta
                 .segments
                 .last()
@@ -630,6 +663,7 @@ pub fn parse_meta(session_kind: SessionKind, buf: &str) -> Result<IntegrityBundl
                 incomplete: false,
                 replay_blake3: None,
                 manifest_blake3: None,
+                files: Vec::new(),
             })
         }
         SessionKind::Iacs => {
@@ -646,17 +680,19 @@ pub fn parse_meta(session_kind: SessionKind, buf: &str) -> Result<IntegrityBundl
             }
             Ok(IntegrityBundle {
                 blake3_hex: meta.blake3_hex,
-                size_bytes: meta.total_bytes as i64,
-                duration_ms: meta.duration_ms as i64,
-                event_count: Some(meta.total_packets as i32),
+                size_bytes: i64::try_from(meta.total_bytes).unwrap_or(i64::MAX),
+                duration_ms: i64::try_from(meta.duration_ms).unwrap_or(i64::MAX),
+                event_count: Some(i32::try_from(meta.total_packets).unwrap_or(i32::MAX)),
                 format,
                 width: 0,
                 height: 0,
                 segment_count: Some(meta.channels.len() as i32),
                 codec: None,
-                incomplete: false,
+                // A capture that could not be compressed has no file.
+                incomplete: meta.channels.iter().any(|c| c.blake3_hex.is_empty()),
                 replay_blake3: None,
                 manifest_blake3: None,
+                files: Vec::new(),
             })
         }
         SessionKind::Mcp => {
@@ -684,6 +720,7 @@ pub fn parse_meta(session_kind: SessionKind, buf: &str) -> Result<IntegrityBundl
                     || meta.equivalence_verified == Some(false),
                 replay_blake3: Some(meta.cast_blake3_hex).filter(|h| is_valid_blake3_hex(h)),
                 manifest_blake3: None,
+                files: Vec::new(),
             })
         }
         SessionKind::Sftp => {
@@ -710,6 +747,7 @@ pub fn parse_meta(session_kind: SessionKind, buf: &str) -> Result<IntegrityBundl
                 incomplete: false,
                 replay_blake3: None,
                 manifest_blake3: None,
+                files: Vec::new(),
             })
         }
         SessionKind::Mysql | SessionKind::Postgres => {
@@ -741,6 +779,7 @@ pub fn parse_meta(session_kind: SessionKind, buf: &str) -> Result<IntegrityBundl
                 incomplete: false,
                 replay_blake3: None,
                 manifest_blake3: None,
+                files: Vec::new(),
             })
         }
     }
@@ -1512,6 +1551,7 @@ mod unsealed_tests {
             incomplete: true,
             replay_blake3: None,
             manifest_blake3: None,
+            files: Vec::new(),
         }
     }
 

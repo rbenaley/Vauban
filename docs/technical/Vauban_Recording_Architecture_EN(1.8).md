@@ -668,24 +668,35 @@ Every reading goes through `services/recording_evidence.rs`: page, player,
 download, ZIP, journals, Inspect Capture. The file is hashed whole and compared
 before the first byte leaves, and again while it is sent, so that one changed in
 between never arrives complete. A piece of a video (`Range`) is given once its
-whole segment was compared; a segment compared is remembered by its inode, its
-size and its status change time, which who writes in a file cannot set.
+whole segment was compared, and ends only if the segment was not touched
+meanwhile; a segment compared is remembered by its inode, its size and its
+status change time, which who writes in a file cannot set.
 
 | What is found | What is done |
 |---|---|
 | The file is what was sealed | Shown. *Verified* |
 | The file or `meta.json` differs, or two seals disagree | Nothing of the recording is shown (409), a critical `RecordingAltered` line is written once, and the recording stays marked even when the file is put back |
-| The audit log refuses that line | Refused all the same; nothing is marked, and the next reading says it again |
+| The audit log refuses that line | Refused all the same, by every later reading, each of which says it again until the log has it |
 | A file that is not in the seal | 404 |
-| No word of the audit (older recording, service stopped for long) | The digests of the folder are kept the first time it is read, if they agree with the one indexed when the session ended: *Unchanged since Vauban first read the files*, and no more than that |
+| No word of the audit (service stopped for long) | The digests of the folder, kept as the recording is indexed, seconds after the session ended: *Unchanged since Vauban first read the files*, and no more than that |
+| A recording of before `recording_seals` | The same, kept the first time it is read, if they agree with the digest indexed when the session ended. Indexed and without a readable `meta.json`, it is refused |
 | No `meta.json` and no seal | Shown as *Not verified*: its proxy did not close it |
 
 MCP visits keep a table of their own (`mcp_recording_seals`), filled by the MCP
 proxy. Answers that carry a part of a recording are `no-store`.
 
+A session has one folder: the supervisor leases its files only in the one of its
+first lease. A proxy cannot have a second seal written, under another month, for
+a recording that is over.
+
+The size that counts for the quota is the one the files take, not the one the
+proxy said.
+
 **What this does not stop.** Who can write in the database changes the seals
 too; the audit log still has them, and `vauban-audit verify` checks it with the
-key the operator keeps.
+key the operator keeps. Who runs as `root` on the host can change a file while it
+is read, through a shared memory map, without its dates telling it at once: the
+next whole reading sees it.
 
 ---
 

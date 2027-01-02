@@ -105,6 +105,8 @@ struct SealedRecording {
     files: Vec<shared::messages::SealedFile>,
     /// Its line is in the log.
     logged: bool,
+    /// How many of its files web was told.
+    told: usize,
 }
 
 /// `producer` of the lines this service writes for itself.
@@ -153,11 +155,8 @@ fn note_sealed(
         .collect();
     // From a proxy: a digest that is none would be refused by web, and a name
     // that is none is not written in the log.
-    if let Some(bad) = files
-        .iter()
-        .find(|f| !shared::recording_seal::is_well_formed(f))
-    {
-        error!(session_id = ?session_id, file = ?bad.name, "recording not sealed: a file is not well described");
+    if !shared::recording_seal::are_well_formed(&files) {
+        error!(session_id = ?session_id, files = files.len(), "recording not sealed: a file is not well described");
         state.requests_failed += 1;
         return;
     }
@@ -171,11 +170,13 @@ fn note_sealed(
         protocol: protocol.to_string(),
         files,
         logged: false,
+        told: 0,
     });
 }
 
-/// Write the line of each recording that waits, then tell web. A line the log
-/// refuses is tried again later, and web is not told before.
+/// Write the line of each recording that waits, then tell web: the log does not
+/// wait for a web that reads nothing. A line the log refuses is tried again
+/// later, and web is not told before.
 fn say_sealed(
     supervisor_channel: &IpcChannel,
     fd_passing_socket: Option<RawFd>,
@@ -188,45 +189,64 @@ fn say_sealed(
     {
         return;
     }
-    while let Some(mut sealed) = state.sealed.pop_front() {
-        if !sealed.logged {
-            let before = state.events_persisted;
-            let written = handle_audit_event(
-                &NoReply,
-                supervisor_channel,
-                fd_passing_socket,
-                state,
-                now_millis(),
-                AuditEventType::RecordingSealed,
-                None,
-                Some(sealed.session_id.clone()),
-                None,
-                seal_details(&sealed),
-                SEALER,
-            );
-            sealed.logged = written.is_ok() && state.events_persisted > before;
+    let mut again = false;
+    for at in 0..state.sealed.len() {
+        let Some(sealed) = state.sealed.get(at).filter(|s| !s.logged) else {
+            continue;
+        };
+        let (session_id, details) = (sealed.session_id.clone(), seal_details(sealed));
+        let before = state.events_persisted;
+        let written = handle_audit_event(
+            &NoReply,
+            supervisor_channel,
+            fd_passing_socket,
+            state,
+            now_millis(),
+            AuditEventType::RecordingSealed,
+            None,
+            Some(session_id),
+            None,
+            details,
+            SEALER,
+        );
+        if written.is_err() || state.events_persisted == before {
+            again = true;
+            break;
         }
-        let told = sealed.logged
-            && web_channel.is_none_or(|web| {
-                sealed
-                    .files
-                    .chunks(shared::recording_seal::FILES_PER_MESSAGE)
-                    .all(|files| {
-                        web.answer(&Message::RecordingSealed {
-                            session_id: sealed.session_id.clone(),
-                            protocol: sealed.protocol.clone(),
-                            files: files.to_vec(),
-                        })
-                        .is_ok()
-                    })
-            });
-        if !told {
-            state.sealed.push_front(sealed);
-            state.seal_refused_at = Some(Instant::now());
-            return;
+        if let Some(sealed) = state.sealed.get_mut(at) {
+            sealed.logged = true;
         }
     }
-    state.seal_refused_at = None;
+    while let Some(sealed) = state.sealed.front_mut().filter(|s| s.logged) {
+        if !tell_web(web_channel, sealed) {
+            again = true;
+            break;
+        }
+        state.sealed.pop_front();
+    }
+    state.seal_refused_at = again.then(Instant::now);
+}
+
+/// Tell web the files of a recording it was not told yet. `false`: it does not
+/// read, and the rest waits.
+fn tell_web(web_channel: Option<&dyn Peer>, sealed: &mut SealedRecording) -> bool {
+    let Some(web) = web_channel else {
+        return true;
+    };
+    while sealed.told < sealed.files.len() {
+        let next =
+            (sealed.told + shared::recording_seal::FILES_PER_MESSAGE).min(sealed.files.len());
+        let message = Message::RecordingSealed {
+            session_id: sealed.session_id.clone(),
+            protocol: sealed.protocol.clone(),
+            files: sealed.files[sealed.told..next].to_vec(),
+        };
+        if web.answer(&message).is_err() {
+            return false;
+        }
+        sealed.told = next;
+    }
+    true
 }
 
 /// The line of a recording: each digest when they are few, and always the
@@ -1356,6 +1376,8 @@ fn close_log(
     state: &mut ServiceState,
 ) {
     drain_web_audit_channel(web_channel, supervisor_channel, fd_passing_socket, state);
+    // Now or never.
+    state.seal_refused_at = None;
     say_sealed(supervisor_channel, fd_passing_socket, web_channel, state);
     seal_now(state, "exit");
     if let Some(web) = web_channel {
@@ -1646,8 +1668,13 @@ fn handle_audit_event(
 
     // What this service says of its own work: from another, a recording
     // nobody sealed would have its line.
-    let of_ours = event_type == AuditEventType::RecordingSealed && producer != SEALER;
-    if of_ours || !audit_event_type_allowed(event_type) {
+    // Only web compares a recording with its seal.
+    let of_another = match event_type {
+        AuditEventType::RecordingSealed => producer != SEALER,
+        AuditEventType::RecordingAltered => producer != "web",
+        _ => false,
+    };
+    if of_another || !audit_event_type_allowed(event_type) {
         state.events_failed += 1;
         state.requests_failed += 1;
         warn!(
@@ -3022,12 +3049,17 @@ mod tests {
         let producer = Producer::of("t-mute", Some(mute_side)).unwrap().unwrap();
         let mut state = logging_to(tempfile::tempfile().unwrap());
         let begun = Instant::now();
-        // Far more answers than a pipe holds.
+        // Far more answers than a pipe holds. They are refusals: nothing is
+        // written, so that the disk does not set the pace of the test.
         for n in 0..6000 {
-            let _ = route_audit_event(&producer, &broker, None, &mut state, event(n), "proxy_ssh");
+            let mut refused = event(n);
+            if let Message::AuditEvent { event_type, .. } = &mut refused {
+                *event_type = AuditEventType::RecordingSealed;
+            }
+            let _ = route_audit_event(&producer, &broker, None, &mut state, refused, "proxy_ssh");
             assert!(producer.answers.held() <= ANSWERS_WAITING);
         }
-        assert_eq!(state.events_persisted, 6000);
+        assert_eq!(state.events_failed, 6000);
         assert!(
             begun.elapsed() < Duration::from_secs(60),
             "the audit waited"
@@ -3785,8 +3817,52 @@ mod tests {
         );
     }
 
+    /// SECURITY: a web that reads nothing holds no line back, and what it was
+    /// told already is not told again.
+    #[test]
+    fn attack_a_web_that_does_not_read_holds_no_line_back() {
+        let (_supervisor, broker) = IpcChannel::pair().unwrap();
+        struct Deaf(std::cell::Cell<usize>, std::cell::RefCell<Vec<usize>>);
+        impl Peer for Deaf {
+            fn read_fd(&self) -> RawFd {
+                -1
+            }
+            fn recv(&self) -> shared::ipc::Result<Message> {
+                Err(shared::ipc::IpcError::ConnectionClosed)
+            }
+            fn answer(&self, message: &Message) -> Result<()> {
+                let left = self.0.get();
+                if left == 0 {
+                    anyhow::bail!("full");
+                }
+                self.0.set(left - 1);
+                if let Message::RecordingSealed { files, .. } = message {
+                    self.1.borrow_mut().push(files.len());
+                }
+                Ok(())
+            }
+        }
+        let path = tempfile::NamedTempFile::new().unwrap();
+        let mut state = logging_to(std::fs::File::create(path.path()).unwrap());
+        let most = shared::recording_seal::FILES_PER_MESSAGE;
+        note(&mut state, "long", 2 * most);
+        note(&mut state, "next", 1);
+        let web = Deaf(1.into(), Vec::new().into());
+        say_sealed(&broker, None, Some(&web), &mut state);
+        let log = std::fs::read_to_string(path.path()).unwrap();
+        assert_eq!(log.matches("recording_sealed").count(), 2, "{log}");
+        assert_eq!(state.sealed.len(), 2, "both wait for web");
+        web.0.set(10);
+        state.seal_refused_at = None;
+        say_sealed(&broker, None, Some(&web), &mut state);
+        assert!(state.sealed.is_empty());
+        assert_eq!(*web.1.borrow(), [most, most, 1, 2]);
+        assert_eq!(state.events_persisted, 2, "one line each");
+    }
+
     /// SECURITY: nobody else says that a recording was sealed, and a name or a
-    /// digest that is none seals nothing.
+    /// digest that is none seals nothing. Nor does a proxy say that one was
+    /// altered.
     #[test]
     fn forged_seals_are_rejected() {
         let (_supervisor, broker) = IpcChannel::pair().unwrap();
@@ -3800,26 +3876,33 @@ mod tests {
         ] {
             let (ours, theirs) = IpcChannel::pair().unwrap();
             let mut state = logging_to(tempfile::tempfile().unwrap());
-            let forged = Message::AuditEvent {
-                timestamp: 1,
-                event_type: AuditEventType::RecordingSealed,
-                user_id: None,
-                session_id: Some("s".into()),
-                source_ip: None,
-                details: "{}".into(),
-            };
-            route_audit_event(&theirs, &broker, None, &mut state, forged, producer).unwrap();
-            assert!(
-                matches!(ours.recv().unwrap(), Message::AuditNack { .. }),
-                "{producer}"
-            );
-            assert_eq!(state.events_persisted, 0);
+            for event_type in [
+                AuditEventType::RecordingSealed,
+                AuditEventType::RecordingAltered,
+            ] {
+                let forged = Message::AuditEvent {
+                    timestamp: 1,
+                    event_type,
+                    user_id: None,
+                    session_id: Some("s".into()),
+                    source_ip: None,
+                    details: "{}".into(),
+                };
+                route_audit_event(&theirs, &broker, None, &mut state, forged, producer).unwrap();
+                let taken = matches!(ours.recv().unwrap(), Message::AuditAck { .. });
+                let web_found_it =
+                    producer == "web" && event_type == AuditEventType::RecordingAltered;
+                assert_eq!(taken, web_found_it, "{producer} {event_type:?}");
+            }
+            assert_eq!(state.events_persisted, u64::from(producer == "web"));
         }
         let mut state = ServiceState::default();
         for (name, digest) in [("../x", "ab".repeat(32)), ("001.mp4", "AB".repeat(32))] {
             let file = (name.to_string(), digest);
             note_sealed(&mut state, ("s", "rdp"), [file], "{}");
         }
+        let twice = ["ab", "cd"].map(|d| ("001.mp4".to_string(), d.repeat(32)));
+        note_sealed(&mut state, ("s", "rdp"), twice, "{}");
         assert!(state.sealed.is_empty());
         for n in 0..SEALS_WAITING + 5 {
             note(&mut state, &n.to_string(), 0);

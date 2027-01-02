@@ -18,7 +18,11 @@
 //!   evicted first (an accepted token and a granted lease count as a
 //!   use, a refused request does not); a lease on an evicted or unknown
 //!   session is refused (fail closed).
-//! - **INV-3** nothing but an accepted token writes to the table.
+//! - **INV-3** nothing but an accepted token adds a session to the table.
+//! - **INV-4** a session has one folder: the one of its first lease. A
+//!   service that gives its session another month later would otherwise get
+//!   a second, empty, folder for a recording that is over, and a second seal
+//!   for it.
 //!
 //! The table lives in memory. The services, and with them every session,
 //! do not outlive the supervisor, so nothing is lost that is still used.
@@ -32,9 +36,17 @@ use std::sync::{Mutex, OnceLock};
 pub const MAX_SESSIONS: usize = 262_144;
 
 #[derive(Debug)]
+struct Owner {
+    service: String,
+    /// Of its last use.
+    stamp: u64,
+    /// The folder of its recording, once a lease was granted in it.
+    dir: Option<String>,
+}
+
+#[derive(Debug)]
 pub struct SessionOwners {
-    /// Session -> (service, stamp of its last use).
-    owners: HashMap<String, (String, u64)>,
+    owners: HashMap<String, Owner>,
     /// Uses in order, oldest first. An entry whose stamp is no longer
     /// the session's current one is stale and skipped.
     order: VecDeque<(String, u64)>,
@@ -54,11 +66,11 @@ impl SessionOwners {
 
     /// Mark `session_id` as just used, so it is the last to be evicted.
     fn touch(&mut self, session_id: &str) {
-        let Some((_, stamp)) = self.owners.get_mut(session_id) else {
+        let Some(owner) = self.owners.get_mut(session_id) else {
             return;
         };
         self.next_stamp += 1;
-        *stamp = self.next_stamp;
+        owner.stamp = self.next_stamp;
         self.order
             .push_back((session_id.to_string(), self.next_stamp));
         // Stale entries pile up with every use; drop them once they
@@ -66,18 +78,14 @@ impl SessionOwners {
         if self.order.len() > self.capacity.saturating_mul(2).saturating_add(16) {
             let owners = &self.owners;
             self.order
-                .retain(|(id, stamp)| owners.get(id).is_some_and(|(_, current)| current == stamp));
+                .retain(|(id, stamp)| owners.get(id).is_some_and(|o| o.stamp == *stamp));
         }
     }
 
     /// Drop the least recently used session.
     fn evict_one(&mut self) {
         while let Some((id, stamp)) = self.order.pop_front() {
-            if self
-                .owners
-                .get(&id)
-                .is_some_and(|(_, current)| *current == stamp)
-            {
+            if self.owners.get(&id).is_some_and(|o| o.stamp == stamp) {
                 self.owners.remove(&id);
                 return;
             }
@@ -90,8 +98,8 @@ impl SessionOwners {
     /// recorded for another service (INV-1). Recording the same pair
     /// again is accepted: IACS and MCP present one token many times.
     pub fn record(&mut self, session_id: &str, service_key: &str) -> bool {
-        if let Some((owner, _)) = self.owners.get(session_id) {
-            let same = owner == service_key;
+        if let Some(owner) = self.owners.get(session_id) {
+            let same = owner.service == service_key;
             if same {
                 self.touch(session_id);
             }
@@ -104,8 +112,12 @@ impl SessionOwners {
                 break;
             }
         }
-        self.owners
-            .insert(session_id.to_string(), (service_key.to_string(), 0));
+        let owner = Owner {
+            service: service_key.to_string(),
+            stamp: 0,
+            dir: None,
+        };
+        self.owners.insert(session_id.to_string(), owner);
         self.touch(session_id);
         true
     }
@@ -117,14 +129,20 @@ impl SessionOwners {
     pub fn owner(&self, session_id: &str) -> Option<&str> {
         self.owners
             .get(session_id)
-            .map(|(service, _)| service.as_str())
+            .map(|owner| owner.service.as_str())
     }
 
-    /// Mark `session_id` as used: a lease on it was granted. A session
-    /// that keeps obtaining files is not the one evicted when the table
-    /// is full.
-    pub fn used(&mut self, session_id: &str) {
-        self.touch(session_id);
+    /// A lease on a file of `dir` is about to be granted. `false` when the
+    /// session already has another folder (INV-4), or is not known.
+    pub fn records_in(&mut self, session_id: &str, dir: &str) -> bool {
+        let Some(owner) = self.owners.get_mut(session_id) else {
+            return false;
+        };
+        let same = *owner.dir.get_or_insert_with(|| dir.to_string()) == dir;
+        if same {
+            self.touch(session_id);
+        }
+        same
     }
 
     #[cfg(test)]
@@ -157,11 +175,14 @@ pub fn owner(session_id: &str) -> Option<String> {
         .and_then(|owners| owners.owner(session_id).map(str::to_string))
 }
 
-/// A lease on `session_id` was granted: keep it among the last evicted.
-pub fn used(session_id: &str) {
-    if let Ok(mut owners) = table().lock() {
-        owners.used(session_id);
-    }
+/// Whether a lease in `dir` may be granted for `session_id`: its folder is the
+/// one of its first lease. The session is then among the last evicted.
+pub fn records_in(session_id: &str, dir: Option<String>) -> bool {
+    dir.is_some_and(|dir| {
+        table()
+            .lock()
+            .is_ok_and(|mut owners| owners.records_in(session_id, &dir))
+    })
 }
 
 #[cfg(test)]
@@ -219,7 +240,7 @@ mod tests {
         for n in 0..50 {
             // The long session leases a segment between newer sessions.
             assert_eq!(owners.owner("long"), Some("proxy_rdp"), "round {n}");
-            owners.used("long");
+            assert!(owners.records_in("long", "2026/11/long"));
             assert!(owners.record(&format!("new-{n}"), "proxy_ssh"));
             assert_eq!(owners.len(), 3);
         }
@@ -238,13 +259,28 @@ mod tests {
             // What a refused request does: it looks the session up.
             assert_eq!(owners.owner("hoarded"), Some("proxy_ssh"));
         }
-        owners.used("victim");
+        assert!(owners.records_in("victim", "2026/11/victim"));
         assert!(owners.record("new", "proxy_mcp"));
         assert_eq!(owners.owner("hoarded"), None, "the idle one is evicted");
         assert_eq!(owners.owner("victim"), Some("proxy_rdp"));
         // A use of a session that is not there changes nothing.
-        owners.used("never-seen");
+        assert!(!owners.records_in("never-seen", "2026/11/never-seen"));
         assert_eq!(owners.len(), 2);
+    }
+
+    /// SECURITY: a recording that is over gets no second folder, whoever
+    /// serves its session and whenever it asks.
+    #[test]
+    fn attack_a_second_folder_for_a_session_is_rejected() {
+        let mut owners = SessionOwners::with_capacity(2);
+        assert!(owners.record("s", "proxy_ssh"));
+        assert!(owners.records_in("s", "2026/11/s"));
+        for other in ["1999/01/s", "2026/12/s", ""] {
+            assert!(!owners.records_in("s", other), "{other}");
+            // Its token shown again changes nothing.
+            assert!(owners.record("s", "proxy_ssh"));
+        }
+        assert!(owners.records_in("s", "2026/11/s"));
     }
 
     #[test]
@@ -253,7 +289,7 @@ mod tests {
         assert!(owners.record("s", "proxy_iacs"));
         for _ in 0..10_000 {
             assert!(owners.record("s", "proxy_iacs"));
-            owners.used("s");
+            assert!(owners.records_in("s", "2026/11/s"));
         }
         assert!(
             owners.order.len() <= 4 * 2 + 16 + 1,
@@ -287,7 +323,7 @@ mod tests {
             for (session, service) in ops {
                 let session = format!("s{session}");
                 let service = services[service as usize];
-                let before = owners.owners.get(&session).map(|(service, _)| service.clone());
+                let before = owners.owners.get(&session).map(|o| o.service.clone());
                 let accepted = owners.record(&session, service);
                 match before {
                     Some(owner) => {

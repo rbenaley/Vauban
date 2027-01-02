@@ -3481,7 +3481,6 @@ async fn video_answer(
 ) -> Result<axum::response::Response, AppError> {
     use axum::body::Body;
     use axum::http::{StatusCode, header};
-    use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
     let unreadable = |e| AppError::Internal(anyhow::anyhow!("recording not read: {e}"));
     let file_size = file.metadata().map_err(unreadable)?.len();
@@ -3501,11 +3500,8 @@ async fn video_answer(
     let (answer, body) = match range {
         Some((start, end)) => {
             let length = end - start + 1;
-            let mut file = tokio::fs::File::from_std(file);
-            file.seek(std::io::SeekFrom::Start(start))
-                .await
-                .map_err(unreadable)?;
-            let piece = tokio_util::io::ReaderStream::with_capacity(file.take(length), 64 * 1024);
+            let opened = (file, seal);
+            let piece = recording_evidence::piece(state, session, opened, (start, length)).await?;
             let answer = answer
                 .status(StatusCode::PARTIAL_CONTENT)
                 .header(header::CONTENT_LENGTH, length)
@@ -4157,6 +4153,9 @@ async fn stream_iacs_pcap_zip(
     #[derive(serde::Deserialize)]
     struct IacsChannelFile {
         file: String,
+        /// Empty: it could not be compressed, and has no file.
+        #[serde(default)]
+        blake3_hex: String,
     }
     #[derive(serde::Deserialize)]
     struct IacsPcapBundleMeta {
@@ -4167,6 +4166,9 @@ async fn stream_iacs_pcap_zip(
 
     let mut channels = Vec::with_capacity(meta.channels.len());
     for ch in meta.channels {
+        if ch.blake3_hex.is_empty() {
+            continue;
+        }
         let (file, seal) = recording_evidence::file(state, place, &ch.file).await?;
         let pieces = recording_evidence::pieces(state, place.session, file, seal);
         channels.push((ch.file, pieces));
@@ -4339,6 +4341,10 @@ async fn fetch_inspect_meta(
     serde_json::from_slice(&raw).map_err(|_| AppError::NotFound("Not found".to_string()))
 }
 
+/// The largest capture read in memory for its page, and the most it becomes once
+/// decompressed.
+const INSPECTED_AT_MOST: usize = 256 * 1024 * 1024;
+
 /// Fetch the gzipped PCAP for one channel and return the decompressed
 /// raw bytes ready for `analyze_channel_bytes` / `analyze_packet_bytes`.
 async fn fetch_inspect_channel_pcap(
@@ -4347,16 +4353,24 @@ async fn fetch_inspect_channel_pcap(
     channel_file: &str,
 ) -> Result<Vec<u8>, AppError> {
     use std::io::Read as _;
-    // Compared whole by `file`, then read from the same open file.
-    let (mut file, _) = recording_evidence::file(state, place, channel_file).await?;
+    let too_large =
+        || AppError::Conflict("This capture is too large to be shown here: download it.".into());
+    let most = INSPECTED_AT_MOST;
+    let (gz, more, _) = recording_evidence::start(state, place, channel_file, most).await?;
+    if more {
+        return Err(too_large());
+    }
     let unreadable = |e| AppError::Internal(anyhow::anyhow!("Read pcap.gz: {e}"));
     tokio::task::spawn_blocking(move || {
-        let mut gz = Vec::new();
-        file.read_to_end(&mut gz).map_err(unreadable)?;
         let mut decompressed = Vec::new();
+        // Whoever wrote it chose how large it becomes.
         flate2::read::GzDecoder::new(&gz[..])
+            .take(most as u64 + 1)
             .read_to_end(&mut decompressed)
             .map_err(|_| AppError::NotFound("Not found".to_string()))?;
+        if decompressed.len() > most {
+            return Err(too_large());
+        }
         Ok(decompressed)
     })
     .await

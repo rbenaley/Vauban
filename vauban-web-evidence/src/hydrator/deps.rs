@@ -80,6 +80,17 @@ pub trait MetaFd: Send + Sync {
         most_bytes: u64,
     ) -> Result<MetaFdOutcome, String>;
 
+    /// The bytes these files of a recording take, `dir` being its folder. One
+    /// that is not there takes none. `None`: this reader cannot tell.
+    async fn size_of(
+        &self,
+        _session_uuid: &Uuid,
+        _dir: &str,
+        _names: &[&str],
+    ) -> Result<Option<u64>, String> {
+        Ok(None)
+    }
+
     /// The visit has no seal and none will come (its proxy died): seal
     /// what its journal holds, as incomplete. `None`: no journal to seal.
     async fn seal_journal(

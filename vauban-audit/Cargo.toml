@@ -12,7 +12,7 @@ workspace = true
 
 [dependencies]
 # `db-mandate`: the engines and the format of the seal of a SQL journal.
-shared = { workspace = true, features = ["db-mandate"] }
+shared = { workspace = true, features = ["db-mandate", "sftp-mandate"] }
 libc.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true

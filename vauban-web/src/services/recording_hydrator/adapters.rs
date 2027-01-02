@@ -62,15 +62,26 @@ impl DieselHydratorDb {
         bundle: &IntegrityBundle,
     ) -> Result<String, String> {
         use crate::schema::proxy_sessions::dsl;
-        use crate::services::recording_evidence::{SEAL, note_alteration, sealed_digest};
+        use crate::services::recording_evidence::{
+            SEAL, SealedBy, keep, note_alteration, sealed_digest,
+        };
         let (session, digest, differs) = {
             let mut conn = self.pool.get().await.map_err(|e| format!("pool: {e}"))?;
-            let session: Uuid = dsl::proxy_sessions
+            let (session, of_type): (Uuid, SessionType) = dsl::proxy_sessions
                 .find(session_id)
-                .select(dsl::uuid)
+                .select((dsl::uuid, dsl::session_type))
                 .first(&mut conn)
                 .await
                 .map_err(|e| format!("select uuid: {e}"))?;
+            // Before the word of the audit, or without it: the folder is read
+            // seconds after its session ended, not when somebody asks for it.
+            if !bundle.files.is_empty() {
+                let whole = Some(bundle.blake3_hex.as_str());
+                let by = SealedBy::File;
+                keep(&mut conn, (session, of_type), &bundle.files, by, whole)
+                    .await
+                    .map_err(|e| format!("keep seal: {e}"))?;
+            }
             let folder = (
                 bundle.blake3_hex.as_str(),
                 bundle.manifest_blake3.as_deref(),
@@ -433,6 +444,26 @@ impl MetaFd for SupervisorMetaFd {
         };
 
         bounded_meta(tokio::fs::File::from_std(std_file), most_bytes).await
+    }
+
+    async fn size_of(
+        &self,
+        session_uuid: &Uuid,
+        dir: &str,
+        names: &[&str],
+    ) -> Result<Option<u64>, String> {
+        let mut size = 0u64;
+        for name in names {
+            let answer = self
+                .supervisor
+                .request_recording_file(&session_uuid.to_string(), &format!("{dir}{name}"))
+                .await
+                .map_err(|e| format!("supervisor: {e}"))?;
+            if let Some(file) = answer.file_if_any()? {
+                size = size.saturating_add(file.metadata().map_err(|e| e.to_string())?.len());
+            }
+        }
+        Ok(Some(size))
     }
 
     async fn seal_journal(
