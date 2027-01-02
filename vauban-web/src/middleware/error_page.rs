@@ -29,6 +29,7 @@ fn wants_a_page(headers: &HeaderMap, path: &str) -> bool {
         .is_some_and(|accept| accept.contains("text/html"));
     accepts
         && !headers.contains_key("HX-Request")
+        && path != "/api"
         && !NOT_PAGES.iter().any(|begin| path.starts_with(begin))
 }
 
@@ -102,7 +103,13 @@ mod tests {
     fn only_a_person_gets_a_page() {
         assert!(wants_a_page(&browser(), "/sessions"));
         assert!(!wants_a_page(&HeaderMap::new(), "/sessions"));
-        for path in ["/api/v1/assets", "/ws/dashboard", "/mcp", "/static/x.js"] {
+        for path in [
+            "/api",
+            "/api/v1/assets",
+            "/ws/dashboard",
+            "/mcp",
+            "/static/x.js",
+        ] {
             assert!(!wants_a_page(&browser(), path), "{path}");
         }
         let mut fragment = browser();

@@ -460,7 +460,9 @@ impl MetaFd for SupervisorMetaFd {
                 .await
                 .map_err(|e| format!("supervisor: {e}"))?;
             if let Some(file) = answer.file_if_any()? {
-                size = size.saturating_add(file.metadata().map_err(|e| e.to_string())?.len());
+                let written =
+                    shared::recording_open::written_size(&file).map_err(|e| e.to_string())?;
+                size = size.saturating_add(written);
             }
         }
         Ok(Some(size))

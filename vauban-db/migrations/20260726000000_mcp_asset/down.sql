@@ -1,7 +1,11 @@
--- Revert MCP asset / session type (fails if mcp rows still exist).
+-- Revert the MCP asset and session type, and the four industrial types this
+-- migration allows too. Their assets have no type to go back to: they are
+-- deleted, and their sessions with them. Take a backup before.
 
 DELETE FROM proxy_sessions WHERE session_type = 'mcp';
-DELETE FROM assets WHERE asset_type = 'mcp';
+DELETE FROM assets WHERE asset_type IN (
+    'mcp', 'iacs_enip', 'iacs_bacnet_sc', 'iacs_dnp3', 'iacs_iec61850'
+);
 
 ALTER TABLE assets DROP CONSTRAINT IF EXISTS assets_asset_type_chk;
 ALTER TABLE assets ADD CONSTRAINT assets_asset_type_chk CHECK (asset_type IN (

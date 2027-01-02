@@ -576,4 +576,30 @@ async fn a_tunnel_ended_by_an_operator_is_counted() {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     assert_eq!(row, ("terminated".to_string(), 1234, 5678));
+    // SECURITY: counted once. Said again later, the numbers stay.
+    let mut closed = app
+        .broadcast
+        .subscribe(&WsChannel::SessionLive(session.to_string()))
+        .await;
+    proxy_side
+        .send(&shared::messages::Message::IacsTunnelClosed {
+            request_id: 2,
+            session_id: session.to_string(),
+            reason: "terminated".to_string(),
+            bytes_in: 1,
+            bytes_out: 1,
+            peer_ip: None,
+        })
+        .unwrap();
+    timeout(Duration::from_secs(3), closed.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let again: (i64, i64) = ps::table
+        .filter(ps::uuid.eq(session))
+        .select((ps::bytes_received, ps::bytes_sent))
+        .first(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(again, (1234, 5678));
 }

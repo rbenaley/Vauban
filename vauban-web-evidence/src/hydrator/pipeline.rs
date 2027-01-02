@@ -487,7 +487,12 @@ where
                 let digest = blake3::hash(json.as_bytes()).to_hex().to_string();
                 let named = match session_kind {
                     SessionKind::Mcp => vec![(MCP_JOURNAL.to_string(), None)],
-                    _ => sealed_files(session_kind, &json).map_or_else(|_| Vec::new(), |s| s.1),
+                    _ => match sealed_files(session_kind, &json) {
+                        Ok((_, named)) => named,
+                        // Two files of one name, or none that is one: what it
+                        // says of the recording cannot be held to.
+                        Err(reason) => return HydrationOutcome::CorruptMeta(reason),
+                    },
                 };
                 // What they take, not what the proxy said: the quota deletes
                 // recordings on that count.
@@ -820,14 +825,16 @@ pub fn sealed_files(kind: SessionKind, json: &str) -> Result<SealedFiles, String
         }
         SessionKind::Mcp => return Err("an MCP visit has its own seal".to_string()),
     };
-    let well_formed = |(name, digest): &(String, Option<String>)| {
-        let none = || "0".repeat(64);
-        shared::recording_seal::is_well_formed(&shared::messages::SealedFile {
-            name: name.clone(),
-            blake3: digest.clone().unwrap_or_else(none),
-        })
-    };
-    if !files.iter().all(well_formed) {
+    let described: Vec<_> = files
+        .iter()
+        .map(
+            |(name, digest): &(String, Option<String>)| shared::messages::SealedFile {
+                name: name.clone(),
+                blake3: digest.clone().unwrap_or_else(|| "0".repeat(64)),
+            },
+        )
+        .collect();
+    if !shared::recording_seal::are_well_formed(&described) {
         return Err("a file of the recording is not well described".to_string());
     }
     Ok((bundle.blake3_hex, files))

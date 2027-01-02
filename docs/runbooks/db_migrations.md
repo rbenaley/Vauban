@@ -218,7 +218,8 @@ they had no recording and were counted as hydrating. The digests of older
 recordings are kept the first time each is read. Reverting the migration
 drops the digests.
 
-Reverting `20260817000000_iacs_protocol_profiles` deletes the assets of
-type EtherNet/IP, BACnet/SC, DNP3 and IEC 61850, with their sessions:
-they have no type to go back to. Before, it failed as soon as there was
-one, and it forgot the type `mcp`.
+Reverting `20260817000000_iacs_protocol_profiles` keeps every asset: the
+migration before it allows the same types. It used to fail as soon as
+there was an EtherNet/IP, BACnet/SC, DNP3, IEC 61850 or MCP asset.
+Reverting `20260726000000_mcp_asset` too deletes the assets of these five
+types, with their sessions: they have no type to go back to.

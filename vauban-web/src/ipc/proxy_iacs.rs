@@ -925,7 +925,7 @@ pub async fn persist_tunnel_closed(
 async fn count_tunnel(pool: &DbPool, session_id: &str, bytes_in: u64, bytes_out: u64) {
     use crate::models::session::SessionType;
     use crate::schema::proxy_sessions::dsl as ps;
-    use diesel::ExpressionMethods as _;
+    use diesel::{BoolExpressionMethods as _, ExpressionMethods as _};
     use diesel_async::RunQueryDsl as _;
     let counted = async {
         let session = uuid::Uuid::parse_str(session_id).map_err(|e| e.to_string())?;
@@ -933,6 +933,12 @@ async fn count_tunnel(pool: &DbPool, session_id: &str, bytes_in: u64, bytes_out:
         diesel::update(ps::proxy_sessions)
             .filter(ps::uuid.eq(session))
             .filter(ps::session_type.eq(SessionType::IacsTunnel))
+            // Once: a proxy does not rewrite what a tunnel of before carried.
+            .filter(
+                ps::status
+                    .eq_any(SessionStatus::IACS_OPEN_AS_STR)
+                    .or(ps::bytes_received.eq(0).and(ps::bytes_sent.eq(0))),
+            )
             .set((
                 ps::bytes_received.eq(i64::try_from(bytes_in).unwrap_or(i64::MAX)),
                 ps::bytes_sent.eq(i64::try_from(bytes_out).unwrap_or(i64::MAX)),

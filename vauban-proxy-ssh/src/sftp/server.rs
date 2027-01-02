@@ -389,7 +389,10 @@ impl Listener {
             "count": line.count,
         });
         self.backend.recording_end(Message::AuditEvent {
-            timestamp: u64::try_from(unix_now()).unwrap_or(0),
+            // Milliseconds, as every line of the audit log.
+            timestamp: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |now| u64::try_from(now.as_millis()).unwrap_or(u64::MAX)),
             event_type: AuditEventType::MandateRefused,
             user_id: None,
             session_id: None,

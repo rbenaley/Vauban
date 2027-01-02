@@ -103,8 +103,10 @@ impl Double {
                 event_type: shared::messages::AuditEventType::MandateRefused,
                 source_ip,
                 details,
+                timestamp,
                 ..
             } => {
+                assert!(*timestamp > 1_700_000_000_000, "in milliseconds");
                 let said: serde_json::Value = serde_json::from_str(details).unwrap();
                 assert_eq!(
                     (&said["listener"], &said["count"]),

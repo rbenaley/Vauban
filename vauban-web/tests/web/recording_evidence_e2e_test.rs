@@ -544,6 +544,11 @@ async fn attack_an_alteration_the_audit_does_not_hold_is_rejected_and_said_again
         assert_eq!(case.alterations(), said);
         assert_eq!(marked().await, 0);
     }
+    // Put back before the log answers: what was seen is not forgotten.
+    case.write("drop table");
+    case.rig.audit = fake_audit(&mut case.rig.state, true);
+    case.server = TestServer::new(build_test_router(case.rig.state.clone())).unwrap();
+    case.is_refused().await;
     test_db::cleanup(&mut *app.get_conn().await).await;
 }
 
@@ -586,6 +591,11 @@ async fn attack_a_recording_without_its_description_is_rejected() {
             let page = case.page().await;
             assert!(!page.contains("no digest was kept"), "{kind:?} {meta:?}");
             assert_eq!(page.contains(ALTERED_MESSAGE), meta.is_some(), "{kind:?}");
+            if meta.is_some() {
+                // Said once, and put back it stays refused.
+                case.write("drop table");
+                case.is_refused().await;
+            }
         }
     }
     test_db::cleanup(&mut *app.get_conn().await).await;
@@ -717,6 +727,46 @@ async fn attack_a_forged_size_is_rejected() {
             row.recording_duration_ms.is_some_and(|ms| ms >= 0),
             "{kind:?}"
         );
+    }
+    test_db::cleanup(&mut *app.get_conn().await).await;
+}
+
+/// SECURITY: a proxy describes one file twice, or makes it huge without writing
+/// it. The recording leaves the list of those that wait, and weighs what it
+/// holds.
+#[tokio::test]
+#[serial]
+async fn attack_a_file_described_twice_or_hollow_is_rejected() {
+    let app = TestApp::spawn().await;
+    let case = Case::new(app, SessionType::Rdp).await;
+    let dir = case.rig.dir.path().join(&case.place().dir);
+    let path = dir.join("meta.json");
+    let mut meta: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    meta["segments"][1]["index"] = json!(1);
+    std::fs::write(&path, meta.to_string()).unwrap();
+    let row: ProxySession = case.rig.hydrate(app).await;
+    assert!(row.recording_finalized_at.is_some() && row.recording_blake3.is_none());
+
+    let case = Case::new(app, SessionType::Ssh).await;
+    let cast = case
+        .rig
+        .dir
+        .path()
+        .join(&case.place().dir)
+        .join("session.cast");
+    let huge = std::fs::OpenOptions::new().write(true).open(cast).unwrap();
+    huge.set_len(1 << 42).unwrap();
+    let row: ProxySession = case.rig.hydrate(app).await;
+    assert!(
+        row.recording_size_bytes
+            .is_some_and(|size| size < 2_000_000)
+    );
+    // Nobody reads it whole to find out that it is not what was sealed.
+    for reading in case.readings() {
+        let begun = std::time::Instant::now();
+        assert_eq!(case.get(&reading).await.status_code(), 409, "{reading}");
+        assert!(begun.elapsed() < std::time::Duration::from_secs(2));
     }
     test_db::cleanup(&mut *app.get_conn().await).await;
 }

@@ -8,11 +8,11 @@ use vauban_web::schema::assets;
 use crate::common::TestApp;
 use crate::fixtures::{create_simple_admin_user, create_simple_ssh_asset, unique_name};
 
-/// `20260817000000` brought four industrial types: taken back, their assets go
-/// and the others stay, MCP included. Everything is undone at the end.
+/// `20260817000000` is taken back without losing an asset: the migration before
+/// it allows the same types. Everything is undone at the end.
 #[tokio::test]
 #[serial]
-async fn e2e_the_industrial_profiles_can_be_taken_back_with_their_assets() {
+async fn e2e_the_industrial_profiles_can_be_taken_back_and_no_asset_goes() {
     let app = TestApp::spawn().await;
     let mut conn = app.get_conn().await;
     let admin = create_simple_admin_user(&mut conn, &unique_name("down")).await;
@@ -53,6 +53,23 @@ async fn e2e_the_industrial_profiles_can_be_taken_back_with_their_assets() {
                     .await?;
                 left.sort();
                 conn.batch_execute(UP).await?;
+                // The one before it takes the types away, and their assets.
+                sql_query(
+                    "DELETE FROM proxy_sessions WHERE session_type NOT IN ('ssh', 'rdp', 'iacs_tunnel', 'mcp')",
+                )
+                .execute(conn)
+                .await?;
+                const DOWN_MCP: &str =
+                    include_str!("../../../vauban-db/migrations/20260726000000_mcp_asset/down.sql");
+                conn.batch_execute(DOWN_MCP).await?;
+                let mut then: Vec<String> = assets::table
+                    .filter(assets::id.eq_any(&made))
+                    .select(diesel::dsl::sql::<diesel::sql_types::Text>("asset_type"))
+                    .load(conn)
+                    .await?;
+                then.sort();
+                left.push("then".into());
+                left.extend(then);
                 // Nothing of this is kept.
                 Err::<Vec<String>, _>(diesel::result::Error::QueryBuilderError(
                     left.join(",").into(),
@@ -61,5 +78,7 @@ async fn e2e_the_industrial_profiles_can_be_taken_back_with_their_assets() {
         })
         .await;
     let said = left.expect_err("rolled back").to_string();
-    assert!(said.ends_with("iacs_modbus,mcp,ssh"), "{said}");
+    let all = "iacs_bacnet_sc,iacs_dnp3,iacs_enip,iacs_iec61850,iacs_modbus,mcp,ssh,\
+               then,iacs_modbus,ssh";
+    assert!(said.ends_with(all), "{said}");
 }

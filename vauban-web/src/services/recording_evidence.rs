@@ -330,8 +330,9 @@ impl Drop for Marking {
 }
 
 /// Mark a recording as changed, to the end even when its reader has gone.
-/// The audit line comes first; when the audit log refuses it nothing is
-/// marked, and the next reading says it again. `true` once it is on record.
+/// It is in dispute at once. The audit line comes next; when the audit log
+/// refuses it, the recording stays in dispute: every reading is refused and
+/// says it again. `true` once it is on record.
 pub async fn note_alteration(
     pool: &DbPool,
     audit: Option<Arc<AuditClient>>,
@@ -354,6 +355,20 @@ pub async fn note_alteration(
             let look = tokio::time::timeout(std::time::Duration::from_secs(2), already).await;
             if look.ok().flatten() == Some(true) {
                 return Ok(0);
+            }
+            // Before the audit answers, or refuses: the files may be put back
+            // by then, and what was seen must not be forgotten.
+            let disputed = async {
+                let mut conn = pool.get().await.map_err(|e| e.to_string())?;
+                diesel::update(seals::table.filter(seals::session_uuid.eq(session)))
+                    .set(seals::disputed.eq(true))
+                    .execute(&mut conn)
+                    .await
+                    .map_err(|e| e.to_string())
+            };
+            let wait = std::time::Duration::from_secs(2);
+            if let Ok(Err(e)) = tokio::time::timeout(wait, disputed).await {
+                tracing::error!(session_id = %session, error = %e, "alteration not noted yet");
             }
             match audit {
                 Some(audit) => {
@@ -465,8 +480,16 @@ fn is_still(file: &mut File, blake3: &str) -> std::io::Result<bool> {
     Ok(same)
 }
 
-/// Files read whole at the same time, whoever asks: a second reader of one that
-/// is being compared waits, and finds it compared.
+/// The largest file web reads to compare it (64 GiB): no recorder writes one as
+/// long, and reading it holds one of the places of [`HASHING`]. Past it the file
+/// is not shown.
+const COMPARED_AT_MOST: u64 = 64 << 30;
+
+/// One reader at a time for each file: the next one waits, and finds it
+/// compared.
+static SAME_FILE: [tokio::sync::Mutex<()>; 16] = [const { tokio::sync::Mutex::const_new(()) }; 16];
+
+/// Files read whole at the same time, whoever asks.
 static HASHING: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
 
 /// Do `work` off the async threads, in its turn.
@@ -544,7 +567,19 @@ async fn seal_from_folder(state: &AppState, place: &Place) -> AppResult<Vec<Seal
         if indexed.is_none() {
             return Ok(Vec::new());
         }
-        // It was read once, and can be no more.
+        // It was read once, and can be no more. Kept as it is, in dispute: put
+        // back, it is refused all the same.
+        let unreadable = [SealedFile {
+            name: MANIFEST.to_string(),
+            blake3: blake3::hash(b"").to_hex().to_string(),
+        }];
+        {
+            let mut conn = crate::db::get_connection(&state.db_pool).await?;
+            let of = (place.session, place.of_type);
+            keep(&mut conn, of, &unreadable, SealedBy::File, Some(""))
+                .await
+                .map_err(AppError::Database)?;
+        }
         let audit = state.audit_client.clone();
         note_alteration(&state.db_pool, audit, place.session, MANIFEST).await;
         return Err(AppError::Conflict(ALTERED_MESSAGE.to_string()));
@@ -663,6 +698,14 @@ pub async fn open(state: &AppState, place: &Place, name: &str) -> AppResult<Open
     let Some(seal) = seal else {
         return Ok(Opened::Unsealed(file));
     };
+    let meta = file.metadata().map_err(internal)?;
+    if meta.len() > COMPARED_AT_MOST {
+        return Err(AppError::Conflict(
+            "This file is too large to be compared with its seal, and is not shown.".into(),
+        ));
+    }
+    let slot = usize::try_from(meta.ino()).unwrap_or(0) % SAME_FILE.len();
+    let _turn = SAME_FILE[slot].lock().await;
     // A video may be long: read off the async threads.
     let digest = seal.blake3.clone();
     let (file, same) =

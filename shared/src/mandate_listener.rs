@@ -251,7 +251,7 @@ impl Refusal {
 /// How often one address is written for one reason, at most.
 pub const REFUSAL_EVERY: Duration = Duration::from_secs(60);
 
-/// Addresses followed at once. The attempts of the others are counted
+/// Addresses followed at once, for each reason. The attempts of the others are counted
 /// together: a scan from everywhere fills neither the memory nor the log.
 pub const REFUSALS_FOLLOWED: usize = 128;
 
@@ -296,7 +296,10 @@ impl Refusals {
             said.more = said.more.saturating_add(1);
             return None;
         }
-        if followed.addresses.len() >= REFUSALS_FOLLOWED {
+        // A place for each reason: a scan does not take those of the secrets
+        // that are tried.
+        let of_this = followed.addresses.keys().filter(|(_, w)| *w == why);
+        if of_this.count() >= REFUSALS_FOLLOWED {
             let others = followed.others.entry(why).or_default();
             *others = others.saturating_add(1);
             return None;
@@ -417,6 +420,9 @@ mod refusal_tests {
         let due = refusals.due(start);
         assert_eq!(due.len(), 1);
         assert_eq!((due[0].ip, due[0].count), (None, 5_000 - at_once as u64));
+        // And it hides no address that tries secrets.
+        let tried = refusals.note(ip(9_999), Refusal::Secret, start);
+        assert_eq!(tried.and_then(|r| r.ip), Some(ip(9_999)));
     }
 
     proptest! {

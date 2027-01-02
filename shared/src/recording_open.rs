@@ -194,6 +194,24 @@ pub fn open_for_read(storage_base: &Path, relative_path: &str) -> io::Result<Fil
     Ok(File::from(fd))
 }
 
+/// The bytes of a file up to its first hole: what was written from its start. A
+/// recorder only appends, and leaves no hole; a file made huge without writing
+/// anything in it counts for what it holds.
+pub fn written_size(file: &File) -> io::Result<u64> {
+    let apparent = file.metadata()?.len();
+    #[cfg(any(target_os = "freebsd", target_os = "linux", target_os = "macos"))]
+    {
+        use std::os::fd::AsRawFd as _;
+        // SAFETY: `file` is open for the duration of the call; the position it
+        // leaves is the one of a descriptor the caller reads from the start.
+        let hole = unsafe { libc::lseek(file.as_raw_fd(), 0, libc::SEEK_HOLE) };
+        if let Ok(hole) = u64::try_from(hole) {
+            return Ok(hole.min(apparent));
+        }
+    }
+    Ok(apparent)
+}
+
 /// Unlink `relative_path` under `storage_base`.
 ///
 /// Returns `false` when the file, or a directory on the way, does not
@@ -436,5 +454,18 @@ mod tests {
         assert!(unlink(base.path(), REL).unwrap());
         assert!(link.symlink_metadata().is_err());
         assert_eq!(std::fs::read(&target).unwrap(), b"kept");
+    }
+
+    /// SECURITY: a proxy makes its recording huge without writing it.
+    #[test]
+    fn forged_length_without_content_does_not_count() {
+        use std::io::Write as _;
+        let mut file = tempfile::tempfile().unwrap();
+        file.write_all(&[7; 200_000]).unwrap();
+        assert_eq!(written_size(&file).unwrap(), 200_000);
+        file.set_len(1 << 40).unwrap();
+        let said = written_size(&file).unwrap();
+        // Up to the end of the block where the hole begins.
+        assert!((200_000..2_000_000).contains(&said), "{said}");
     }
 }
