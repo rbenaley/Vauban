@@ -21,7 +21,7 @@ fn assert_enforce_before_insert(name: &str, src: &str) {
         panic!("{name}: must call enforce_session_creation (VAU-012, INV-12-1)")
     });
     let insert = src
-        .find("diesel::insert_into(proxy_sessions::table)")
+        .find("session_limits::insert_admitted(")
         .unwrap_or_else(|| panic!("{name}: expected a proxy_sessions INSERT to anchor the pin"));
     assert!(
         enforce < insert,
@@ -156,4 +156,34 @@ fn each_control_is_skipped_when_threshold_is_zero() {
             "session_limits.rs must guard each control with `{guard}` (INV-12-3)"
         );
     }
+}
+
+/// No handler inserts an open session by itself: the quotas are counted with
+/// the insertion, under a lock.
+#[test]
+fn every_open_session_is_inserted_with_its_quotas() {
+    for (name, src) in [
+        ("ssh", SSH_SRC),
+        ("rdp", RDP_SRC),
+        ("iacs", IACS_SRC),
+        ("mcp", include_str!("../../src/handlers/web/mcp.rs")),
+        (
+            "mcp api",
+            include_str!("../../src/handlers/api/mcp_sessions.rs"),
+        ),
+        (
+            "mcp service",
+            include_str!("../../src/services/mcp_session.rs"),
+        ),
+    ] {
+        let prod = src.split("#[cfg(test)]").next().unwrap_or(src);
+        assert!(!prod.contains("insert_into(proxy_sessions"), "{name}");
+    }
+    let admitted = LIMITS_SRC
+        .split("pub async fn insert_admitted(")
+        .nth(1)
+        .expect("insert_admitted");
+    let at = |what: &str| admitted.find(what).unwrap_or_else(|| panic!("{what}"));
+    assert!(at("pg_advisory_xact_lock") < at(".count()"));
+    assert!(at(".count()") < at("insert_into("));
 }

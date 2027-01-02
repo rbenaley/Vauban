@@ -210,9 +210,9 @@ pub async fn asset_group_detail(
         // IPC path: get group via Access, assets via local SQL
         let group_info = match client.get_asset_group(&uuid_str).await {
             Ok(info) => info,
-            Err(_) => {
+            Err(e) => {
                 return flash_redirect(
-                    flash.error("Asset group not found"),
+                    flash.error(crate::error::gone_or_unread(&e, "Asset group not found")),
                     "/assets/manage/groups",
                 );
             }
@@ -400,10 +400,13 @@ pub async fn asset_group_add_asset_form(
 
     let client = &state.access_client;
     let (group, target_group_id): (GroupSummary, i32) = {
-        let group_info = client
-            .get_asset_group(&uuid_str)
-            .await
-            .map_err(|_| AppError::NotFound("Asset group not found".to_string()))?;
+        let group_info =
+            client.get_asset_group(&uuid_str).await.map_err(
+                |e| match crate::error::gone_or_unread(&e, "Asset group not found") {
+                    crate::error::NOT_READ => e,
+                    gone => AppError::NotFound(gone.to_string()),
+                },
+            )?;
         let group = GroupSummary {
             uuid: group_info.uuid,
             name: group_info.name,
@@ -698,9 +701,9 @@ pub async fn asset_group_add_asset(
         // IPC path: get group id
         let group_info = match client.get_asset_group(&uuid_str).await {
             Ok(info) => info,
-            Err(_) => {
+            Err(e) => {
                 return flash_redirect(
-                    flash.error("Asset group not found"),
+                    flash.error(crate::error::gone_or_unread(&e, "Asset group not found")),
                     "/assets/manage/groups",
                 );
             }
@@ -1153,9 +1156,9 @@ pub async fn asset_group_edit(
     let group = {
         let group_info = match client.get_asset_group(&uuid_str).await {
             Ok(info) => info,
-            Err(_) => {
+            Err(e) => {
                 return flash_redirect(
-                    flash.error("Asset group not found"),
+                    flash.error(crate::error::gone_or_unread(&e, "Asset group not found")),
                     "/assets/manage/groups",
                 );
             }
@@ -1651,10 +1654,10 @@ pub async fn delete_asset_group_web(
         // and rules without their tools.
         let group_info = match client.get_asset_group(&uuid_str).await {
             Ok(info) => info,
-            Err(_) => {
+            Err(e) => {
                 return htmx_or_flash_redirect(
                     &headers,
-                    flash.error("Asset group not found"),
+                    flash.error(crate::error::gone_or_unread(&e, "Asset group not found")),
                     "/assets/manage/groups",
                 );
             }

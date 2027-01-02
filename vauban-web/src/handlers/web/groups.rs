@@ -158,8 +158,11 @@ pub async fn group_detail(
     let group = {
         let group_info = match client.get_vauban_group(&uuid_str).await {
             Ok(g) => g,
-            Err(_) => {
-                return flash_redirect(flash.error("Group not found"), "/accounts/groups");
+            Err(e) => {
+                return flash_redirect(
+                    flash.error(crate::error::gone_or_unread(&e, "Group not found")),
+                    "/accounts/groups",
+                );
             }
         };
         let member_ids = client
@@ -831,8 +834,11 @@ pub async fn add_group_member_web(
     let client = &state.access_client;
     let group_info = match client.get_vauban_group(&uuid_str).await {
         Ok(g) => g,
-        Err(_) => {
-            return flash_redirect(flash.error("Group not found"), "/accounts/groups");
+        Err(e) => {
+            return flash_redirect(
+                flash.error(crate::error::gone_or_unread(&e, "Group not found")),
+                "/accounts/groups",
+            );
         }
     };
 
@@ -846,22 +852,26 @@ pub async fn add_group_member_web(
         }
     };
     use crate::schema::users::dsl as u;
-    let user_id: Option<i32> = u::users
+    let user_id: diesel::QueryResult<Option<i32>> = u::users
         .filter(u::uuid.eq(user_uuid))
         .filter(u::is_deleted.eq(false))
         .select(u::id)
         .first(&mut conn)
         .await
-        .optional()
-        .unwrap_or(None);
+        .optional();
     // What follows takes connections of its own.
     drop(conn);
 
     let user_id = match user_id {
-        Some(id) => id,
-        None => {
+        Ok(Some(id)) => id,
+        other => {
+            let said = if other.is_ok() {
+                "User not found"
+            } else {
+                crate::error::NOT_READ
+            };
             return flash_redirect(
-                flash.error("User not found"),
+                flash.error(said),
                 &format!("/accounts/groups/{}/members/add", uuid_str),
             );
         }
@@ -1014,10 +1024,10 @@ pub async fn remove_group_member_web(
     let client = &state.access_client;
     let group_info = match client.get_vauban_group(&group_uuid_str).await {
         Ok(g) => g,
-        Err(_) => {
+        Err(e) => {
             return htmx_or_flash_redirect(
                 &headers,
-                flash.error("Group not found"),
+                flash.error(crate::error::gone_or_unread(&e, "Group not found")),
                 "/accounts/groups",
             );
         }
@@ -1034,22 +1044,26 @@ pub async fn remove_group_member_web(
         }
     };
     use crate::schema::users::dsl as u;
-    let user_id: Option<i32> = u::users
+    let user_id: diesel::QueryResult<Option<i32>> = u::users
         .filter(u::uuid.eq(user_uuid))
         .select(u::id)
         .first(&mut conn)
         .await
-        .optional()
-        .unwrap_or(None);
+        .optional();
     // What follows takes connections of its own.
     drop(conn);
 
     let user_id = match user_id {
-        Some(id) => id,
-        None => {
+        Ok(Some(id)) => id,
+        other => {
+            let said = if other.is_ok() {
+                "User not found"
+            } else {
+                crate::error::NOT_READ
+            };
             return htmx_or_flash_redirect(
                 &headers,
-                flash.error("User not found"),
+                flash.error(said),
                 &format!("/accounts/groups/{}", group_uuid_str),
             );
         }

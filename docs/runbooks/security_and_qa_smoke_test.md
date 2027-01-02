@@ -182,6 +182,48 @@ password. 4 makes a new account. The audit log holds one
 
 **Pass:** all are answered within a few seconds.
 
+## 5. Approvals and their sessions (*security*)
+
+With a rule that requires an approval and allows 10 minutes.
+
+### 5.1 Nobody grants more than the rule
+
+1. Request access, then approve it as an administrator with 30 minutes.
+2. Approve it with 5 minutes.
+
+**Pass:** 1 is refused, *longer than the access rule allows*. 2 is accepted.
+
+### 5.2 A session ends with its approval
+
+1. Wait 4 minutes, then open the SSH session.
+
+**Pass:** it ends about one minute later, 5 minutes after the approval.
+
+### 5.3 Revoking ends what was opened
+
+1. Approve an SSH request and an SFTP one on the same asset. Open both.
+2. Revoke the SSH grant.
+
+**Pass:** the SSH session ends within seconds. The SFTP connection stays.
+
+### 5.4 A cancelled request
+
+1. *My requests*: *Cancel* a pending request, and confirm.
+
+**Pass:** *Request cancelled*, and the request reads *Cancelled*, for its author
+and in the approvals.
+
+### 5.5 Rules that cannot be read cut nobody at once
+
+On a staging bastion.
+
+1. Open an SSH session.
+2. In `psql`: `BEGIN; LOCK TABLE access_rules; SELECT pg_sleep(40); ROLLBACK;`
+3. Meanwhile, try to open a second session.
+
+**Pass:** the first session goes on. The second is refused. No page says that a
+rule or a group was not found.
+
 ## Related
 
 - [Adversarial review](adversarial_review.md)

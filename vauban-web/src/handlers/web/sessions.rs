@@ -9,7 +9,13 @@ use crate::services::mcp_evidence;
 /// Kept in lock-step with `status_vocab::APPROVAL` (the select-option
 /// source of truth) by `approval_statuses_match_status_vocab`.
 const APPROVAL_STATUSES: &[&str] = &[
-    "pending", "approved", "rejected", "revoked", "expired", "orphaned",
+    "pending",
+    "approved",
+    "rejected",
+    "revoked",
+    "cancelled",
+    "expired",
+    "orphaned",
 ];
 
 /// Session list page (admin-only).
@@ -1545,7 +1551,10 @@ pub async fn submit_access_request(
         .await
     {
         Ok(asset) => asset,
-        Err(_) => return htmx_or_redirect(is_htmx, "Asset not found", "/assets"),
+        Err(e) => {
+            let said = crate::error::row_gone_or_unread(&e, "Asset not found");
+            return htmx_or_redirect(is_htmx, said, "/assets");
+        }
     };
 
     let user_uuid = match ::uuid::Uuid::parse_str(&auth_user.uuid) {
@@ -1560,7 +1569,10 @@ pub async fn submit_access_request(
         .await
     {
         Ok(id) => id,
-        Err(_) => return htmx_or_redirect(is_htmx, "User not found", "/assets"),
+        Err(e) => {
+            let said = crate::error::row_gone_or_unread(&e, "User not found");
+            return htmx_or_redirect(is_htmx, said, "/assets");
+        }
     };
 
     // Justification is always required for JIT access requests
@@ -2037,26 +2049,18 @@ pub async fn revoke_access_request(
     )
     .await?;
 
-    // Layer 2: the grant is durably `revoked`; now cut every live
-    // session of the (requester, asset) couple. Best-effort per
-    // session -- layer 3 (WS probe) and the IACS watchdog backstop
-    // any failure here.
-    // MCP visits have neither probe: they are cut with the decision itself.
-    let mut said = "Access grant revoked; live sessions terminated";
-    if let ApprovalOutcome::Recorded {
-        session_uuid,
-        mcp_done,
-        ..
-    } = &outcome
-    {
-        let decided_by =
-            crate::services::session_termination::decided_by(&state, &auth_user.uuid).await;
-        cascade_terminate_grant_sessions(&state, *session_uuid, decided_by).await;
-        if !mcp_done {
-            said = "Access grant revoked. The database did not answer: open MCP visits \
-                    end as soon as it does.";
+    // The grant is durably `revoked`, and every session opened under it was
+    // cut with the decision itself, or is asked for again in the background.
+    let said = match &outcome {
+        ApprovalOutcome::Recorded {
+            sessions_done: false,
+            ..
+        } => {
+            "Access grant revoked. The database did not answer: the open sessions \
+             end as soon as it does."
         }
-    }
+        _ => "Access grant revoked; live sessions terminated",
+    };
 
     Ok(approval_outcome_to_response(
         flash, &uuid_str, outcome, said,
@@ -2128,160 +2132,27 @@ pub async fn update_access_duration(
     )
     .await?;
 
-    // Clamp live sessions to the new horizon (reduction only).
-    let mut said = "Access grant duration updated";
-    if let ApprovalOutcome::Recorded {
-        session_uuid,
-        mcp_done,
-        ..
-    } = &outcome
-    {
-        clamp_grant_live_sessions(&state, *session_uuid).await;
-        if !mcp_done {
-            said = "Access grant duration updated. The database did not answer: open MCP \
-                    visits follow as soon as it does.";
+    // The sessions opened under it were brought to the new horizon with the
+    // decision itself (reduction only).
+    let said = match &outcome {
+        ApprovalOutcome::Recorded {
+            sessions_done: false,
+            ..
+        } => {
+            "Access grant duration updated. The database did not answer: the open \
+             sessions follow as soon as it does."
         }
-    }
+        _ => "Access grant duration updated",
+    };
 
     Ok(approval_outcome_to_response(
         flash, &uuid_str, outcome, said,
     ))
 }
 
-/// Terminate every open (live or suspended) proxy session of the (requester, asset) couple
-/// of a just-revoked grant, MCP visits excepted
-/// (`rule_revoke::revoke_visits_of_grant`). Best-effort: each failure is
-/// logged; the WS revalidation probe and the IACS watchdog backstop leftovers.
-async fn cascade_terminate_grant_sessions(
-    state: &AppState,
-    grant_uuid: ::uuid::Uuid,
-    decided_by: Option<i32>,
-) {
-    use crate::models::session::ProxySession;
-
-    let mut conn = match state.db_pool.get().await {
-        Ok(c) => c,
-        Err(e) => {
-            tracing::error!(
-                grant_uuid = %grant_uuid,
-                error = %e,
-                "revoke cascade: DB pool unavailable; WS probe will backstop"
-            );
-            return;
-        }
-    };
-
-    let grant: Option<(i32, i32)> = proxy_sessions::table
-        .filter(proxy_sessions::uuid.eq(grant_uuid))
-        .select((proxy_sessions::user_id, proxy_sessions::asset_id))
-        .first(&mut conn)
-        .await
-        .ok();
-    let Some((grant_user_id, grant_asset_id)) = grant else {
-        return;
-    };
-
-    let live_sessions: Vec<ProxySession> = proxy_sessions::table
-        .filter(proxy_sessions::user_id.eq(grant_user_id))
-        .filter(proxy_sessions::asset_id.eq(grant_asset_id))
-        .filter(proxy_sessions::session_type.ne(SessionType::Mcp.as_str()))
-        .filter(proxy_sessions::status.eq_any(SessionStatus::OPEN_AS_STR))
-        .load(&mut conn)
-        .await
-        .unwrap_or_default();
-    drop(conn);
-
-    for session in &live_sessions {
-        if let Err(e) = crate::services::session_termination::terminate_live_session(
-            state,
-            session,
-            "access_revoked",
-            decided_by,
-        )
-        .await
-        {
-            tracing::warn!(
-                grant_uuid = %grant_uuid,
-                session_uuid = %session.uuid,
-                error = %e,
-                "revoke cascade: failed to terminate live session; WS probe will backstop"
-            );
-        }
-    }
-
-    if !live_sessions.is_empty() {
-        tracing::info!(
-            grant_uuid = %grant_uuid,
-            terminated = live_sessions.len(),
-            "revoke cascade: live sessions terminated"
-        );
-        crate::services::session_termination::broadcast_session_list_updates(state).await;
-    }
-}
-
-/// Clamp `expires_at` of every open (live or suspended) session of the grant's
-/// (requester, asset) couple to the grant's new horizon. NULL
-/// `expires_at` counts as "unbounded" and is clamped too; later
-/// horizons are reduced; earlier ones are left as-is (a duration
-/// update NEVER extends an in-flight session). MCP visits have their own
-/// (`rule_revoke::shorten_visits_of_grant`).
-async fn clamp_grant_live_sessions(state: &AppState, grant_uuid: ::uuid::Uuid) {
-    let mut conn = match state.db_pool.get().await {
-        Ok(c) => c,
-        Err(e) => {
-            tracing::error!(
-                grant_uuid = %grant_uuid,
-                error = %e,
-                "duration clamp: DB pool unavailable; WS probe will backstop"
-            );
-            return;
-        }
-    };
-
-    type GrantRow = (i32, i32, Option<chrono::DateTime<chrono::Utc>>);
-    let grant: Option<GrantRow> = proxy_sessions::table
-        .filter(proxy_sessions::uuid.eq(grant_uuid))
-        .select((
-            proxy_sessions::user_id,
-            proxy_sessions::asset_id,
-            proxy_sessions::expires_at,
-        ))
-        .first(&mut conn)
-        .await
-        .ok();
-    let Some((grant_user_id, grant_asset_id, Some(new_horizon))) = grant else {
-        return;
-    };
-
-    let clamped = diesel::update(
-        proxy_sessions::table
-            .filter(proxy_sessions::user_id.eq(grant_user_id))
-            .filter(proxy_sessions::asset_id.eq(grant_asset_id))
-            .filter(proxy_sessions::session_type.ne(SessionType::Mcp.as_str()))
-            .filter(proxy_sessions::status.eq_any(SessionStatus::OPEN_AS_STR))
-            .filter(
-                proxy_sessions::expires_at
-                    .is_null()
-                    .or(proxy_sessions::expires_at.gt(new_horizon)),
-            ),
-    )
-    .set((
-        proxy_sessions::expires_at.eq(Some(new_horizon)),
-        proxy_sessions::updated_at.eq(chrono::Utc::now()),
-    ))
-    .execute(&mut conn)
-    .await
-    .unwrap_or(0);
-
-    if clamped > 0 {
-        tracing::info!(
-            grant_uuid = %grant_uuid,
-            clamped = clamped,
-            new_horizon = %new_horizon,
-            "duration update: live sessions clamped to the new horizon"
-        );
-    }
-}
+/// Shown when the answer to a decision was lost.
+const DECISION_UNKNOWN: &str = "The access service did not answer: the decision may have been \
+     made. Look at the request before you try again.";
 
 /// Outcome from `dispatch_approval_decision`, returned to keep the
 /// HTTP-shape mapping in a single place (`approval_outcome_to_response`).
@@ -2297,8 +2168,8 @@ enum ApprovalOutcome {
         requester_id: Option<i32>,
         session_uuid: ::uuid::Uuid,
         decision: shared::messages::ApprovalDecisionKind,
-        /// Every open MCP visit of the grant has followed.
-        mcp_done: bool,
+        /// Every open session of the grant has followed.
+        sessions_done: bool,
     },
     Denied(shared::messages::ApprovalDenyReason),
 }
@@ -2376,8 +2247,6 @@ async fn dispatch_approval_decision(
 
     match &outcome {
         Ok(Ok(_)) => announced.done(),
-        // Access says "not found" of a database that failed it, too.
-        Ok(Err(shared::messages::ApprovalDenyReason::SessionNotFound)) => drop(announced),
         Ok(Err(_)) => announced.not_done(),
         Err(e) => announced.failed(e),
     }
@@ -2385,13 +2254,9 @@ async fn dispatch_approval_decision(
     // Before the mail, which may be slow. Whatever access
     // answered: a revocation whose answer was lost is made all the same, and
     // cannot be asked twice.
-    // Access says "not found" of a database that failed it, too.
-    let lost = matches!(
-        outcome,
-        Err(_) | Ok(Err(shared::messages::ApprovalDenyReason::SessionNotFound))
-    );
+    let lost = outcome.is_err();
     let author = || crate::services::session_termination::decided_by(state, &auth_user.uuid);
-    let mcp_done = match decision {
+    let sessions_done = match decision {
         shared::messages::ApprovalDecisionKind::Revoke => {
             let decided_by = author().await;
             if lost {
@@ -2414,7 +2279,11 @@ async fn dispatch_approval_decision(
         _ => true,
     };
 
-    match outcome? {
+    let outcome = outcome.map_err(|e| AppError::Unavailable {
+        sentence: DECISION_UNKNOWN,
+        cause: format!("approval decision: {e}"),
+    })?;
+    match outcome {
         Ok(audit_log_id) => {
             // Resolve the requester for the WS notification (best-effort,
             // does not block the response).
@@ -2510,7 +2379,7 @@ async fn dispatch_approval_decision(
                 requester_id,
                 session_uuid,
                 decision,
-                mcp_done,
+                sessions_done,
             })
         }
         Err(reason) => {
@@ -2909,7 +2778,9 @@ fn htmx_or_redirect(is_htmx: bool, message: &str, redirect_to: &str) -> Response
 pub async fn cancel_access_request(
     State(state): State<AppState>,
     auth_user: WebAuthUser,
+    incoming_flash: IncomingFlash,
     jar: CookieJar,
+    headers: axum::http::HeaderMap,
     axum::extract::Path(uuid_str): axum::extract::Path<String>,
     Form(form): Form<CsrfOnlyForm>,
 ) -> AppResult<Response> {
@@ -2940,7 +2811,9 @@ pub async fn cancel_access_request(
         .select(crate::schema::users::id)
         .first(&mut conn)
         .await
-        .map_err(|_| AppError::NotFound("User not found".to_string()))?;
+        .map_err(crate::error::missing_row(AppError::NotFound(
+            "User not found".to_string(),
+        )))?;
 
     let updated = diesel::update(
         proxy_sessions::table
@@ -2949,16 +2822,21 @@ pub async fn cancel_access_request(
             .filter(proxy_sessions::status.eq("pending")),
     )
     .set((
-        proxy_sessions::status.eq("expired"),
+        proxy_sessions::status.eq("cancelled"),
         proxy_sessions::updated_at.eq(chrono::Utc::now()),
     ))
     .execute(&mut conn)
     .await
     .map_err(AppError::Database)?;
+    // What follows takes connections of its own.
+    drop(conn);
+    let flash = incoming_flash.flash();
 
     if updated == 0 {
-        return Err(AppError::NotFound(
-            "Request not found or cannot be cancelled".to_string(),
+        return Ok(htmx_or_flash_redirect(
+            &headers,
+            flash.error("This request is no longer pending: nothing was cancelled"),
+            "/sessions/my-requests",
         ));
     }
 
@@ -2992,7 +2870,11 @@ pub async fn cancel_access_request(
 
     broadcast_approval_badge(&state).await;
 
-    Ok(Redirect::to("/sessions/my-requests").into_response())
+    Ok(htmx_or_flash_redirect(
+        &headers,
+        flash.success("Request cancelled"),
+        "/sessions/my-requests",
+    ))
 }
 
 /// My access requests page (user self-service).
@@ -3032,7 +2914,9 @@ pub async fn my_requests(
         .select(crate::schema::users::id)
         .first(&mut conn)
         .await
-        .map_err(|_| AppError::NotFound("User not found".to_string()))?;
+        .map_err(crate::error::missing_row(AppError::NotFound(
+            "User not found".to_string(),
+        )))?;
 
     use crate::schema::users;
     use crate::services::list_filters::{

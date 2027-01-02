@@ -47,7 +47,7 @@ use tracing::{info, warn};
 use uuid::Uuid;
 
 use crate::db::{DbConnection, DbPool};
-use crate::mandate_grant::Grant;
+use crate::mandate_grant::{Grant, NotGranted};
 use crate::schema::{assets, proxy_sessions, sftp_mandates, users};
 
 /// Environment variable set by the supervisor from
@@ -187,7 +187,7 @@ async fn load_target(
 }
 
 /// The grant of the rule for `sftp`, with the approval when one is
-/// required. `Err(true)` = an approval is missing; `Err(false)` = no rule.
+/// required.
 async fn evaluate_grant(
     conn: &mut DbConnection,
     user_id: i32,
@@ -195,7 +195,7 @@ async fn evaluate_grant(
     asset_id: i32,
     asset_uuid: &str,
     now: DateTime<Utc>,
-) -> Result<Grant, bool> {
+) -> Result<Grant, NotGranted> {
     crate::mandate_grant::evaluate(
         conn,
         user_id,
@@ -288,8 +288,9 @@ pub async fn handle_issue(
     .await
     {
         Ok(g) => g,
-        Err(true) => return denied(SftpMandateDenial::ApprovalRequired),
-        Err(false) => return denied(SftpMandateDenial::NotAllowed),
+        Err(NotGranted::NeedsApproval) => return denied(SftpMandateDenial::ApprovalRequired),
+        Err(NotGranted::NoRule) => return denied(SftpMandateDenial::NotAllowed),
+        Err(NotGranted::Unread) => return denied(SftpMandateDenial::Internal),
     };
 
     let Some(window_ends_at) = opening_window_end(now, max_minutes, grant.approval_expires_at)
@@ -513,12 +514,10 @@ pub(crate) async fn resolve(
         now,
     )
     .await
-    .map_err(|missing_approval| {
-        if missing_approval {
-            "approval no longer valid"
-        } else {
-            "access rule no longer grants sftp"
-        }
+    .map_err(|why| match why {
+        NotGranted::NeedsApproval => "approval no longer valid",
+        NotGranted::NoRule => "access rule no longer grants sftp",
+        NotGranted::Unread => "access could not be read",
     })?;
 
     let deadline = connection_deadline(now, grant.max_session_duration, grant.approval_expires_at);
@@ -530,6 +529,7 @@ pub(crate) async fn resolve(
     let client_ip = IpNetwork::from(peer);
     let username = target.username.clone();
     let max_session_duration = grant.max_session_duration;
+    let notes = grant.notes;
     conn.transaction(|c| {
         async move {
             diesel::insert_into(proxy_sessions::table)
@@ -546,7 +546,7 @@ pub(crate) async fn resolve(
                     proxy_sessions::bytes_sent.eq(0i64),
                     proxy_sessions::bytes_received.eq(0i64),
                     proxy_sessions::commands_count.eq(0i32),
-                    proxy_sessions::metadata.eq(serde_json::json!({})),
+                    proxy_sessions::metadata.eq(notes),
                     proxy_sessions::max_session_duration.eq(max_session_duration),
                     proxy_sessions::expires_at.eq(deadline),
                     proxy_sessions::sftp_mandate_id.eq(Some(mandate_id)),

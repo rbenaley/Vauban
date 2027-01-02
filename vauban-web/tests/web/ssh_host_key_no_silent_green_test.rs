@@ -170,12 +170,10 @@ fn connect_ssh_pre_flight_runs_before_session_creation() {
     // INSERT into `proxy_sessions`. The literal `proxy_sessions::table`
     // appears at every diesel call site; the very first one in the
     // file is the one we want.
-    let first_session_insert = SSH_HANDLER
-        .find("insert_into(proxy_sessions::table)")
-        .expect(
-            "ssh.rs must still INSERT into proxy_sessions::table \
+    let first_session_insert = SSH_HANDLER.find("session_limits::insert_admitted(").expect(
+        "ssh.rs must still INSERT into proxy_sessions::table \
              somewhere -- otherwise the connect flow is broken",
-        );
+    );
     assert!(
         no_key < first_session_insert,
         "the \"No SSH host key pinned\" refusal must sit BEFORE \

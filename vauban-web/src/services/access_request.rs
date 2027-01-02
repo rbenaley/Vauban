@@ -64,7 +64,69 @@ pub struct ApprovedGrant {
     pub max_session_duration: Option<i32>,
     /// Who approved the request.
     pub approved_by_id: Option<i32>,
+    /// When the approval ends: no session opened under it lasts longer.
+    pub expires_at: Option<chrono::DateTime<chrono::Utc>>,
 }
+
+impl ApprovedGrant {
+    /// What a session opened `from` then lasts at most, in seconds: the
+    /// duration that was granted, and never past the end of the approval.
+    #[must_use]
+    pub fn session_secs(&self, from: chrono::DateTime<chrono::Utc>) -> Option<i32> {
+        let left = self
+            .expires_at
+            .map(|end| i32::try_from((end - from).num_seconds().max(0)).unwrap_or(i32::MAX));
+        shared::opening_notes::shortest(self.max_session_duration, left)
+    }
+}
+
+/// What a session about to open takes from its approval, or from its rule
+/// alone.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Opening {
+    /// The justification the approver read.
+    pub justification: Option<String>,
+    /// How long it lasts at most, in seconds.
+    pub max_session_duration: Option<i32>,
+    /// When its approval ends.
+    pub ends_at: Option<chrono::DateTime<chrono::Utc>>,
+    /// Written on it, for the recheck ([`shared::opening_notes`]).
+    pub notes: serde_json::Value,
+}
+
+/// See [`Opening`]. `asks`: whether the rule asks for a second factor and for
+/// an approval. `rule_cap`: the longest session it allows.
+#[must_use]
+pub fn opening(
+    grant: Option<&ApprovedGrant>,
+    asks: (bool, bool),
+    rule_cap: Option<i32>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Opening {
+    use shared::opening_notes::opening_notes;
+    match grant {
+        None => Opening {
+            justification: None,
+            max_session_duration: rule_cap,
+            ends_at: None,
+            notes: opening_notes(asks, None, None),
+        },
+        Some(grant) => Opening {
+            justification: grant.justification.clone(),
+            max_session_duration: grant.session_secs(now).or(rule_cap),
+            ends_at: grant.expires_at,
+            notes: opening_notes(
+                asks,
+                grant.max_session_duration.map(|_| rule_cap),
+                Some((&grant.uuid.to_string(), grant.max_session_duration)),
+            ),
+        },
+    }
+}
+
+/// Shown when the database could not say whether an approval is held.
+pub const APPROVAL_UNREAD: &str =
+    "The database did not answer: your approval could not be read. Please try again.";
 
 /// Decision of the approval step of a session open.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -102,17 +164,25 @@ type Conn = diesel_async::pooled_connection::deadpool::Object<diesel_async::Asyn
 /// terminal (`ssh`) and file transfer (`sftp`); an approver who read a
 /// request for one did not approve the other.
 ///
-/// A database error is no grant (fail-closed).
+/// A database error opens nothing, and is not said to be a missing approval:
+/// the caller would file a second request.
 pub async fn find_approved_grant(
     conn: &mut Conn,
     user_id: i32,
     asset_id: i32,
     session_type: crate::models::session::SessionType,
     now: chrono::DateTime<chrono::Utc>,
-) -> Option<ApprovedGrant> {
+) -> diesel::QueryResult<Option<ApprovedGrant>> {
     use crate::schema::proxy_sessions;
     use diesel::prelude::*;
     use diesel_async::RunQueryDsl;
+    type Row = (
+        uuid::Uuid,
+        Option<String>,
+        Option<i32>,
+        Option<i32>,
+        Option<chrono::DateTime<chrono::Utc>>,
+    );
 
     proxy_sessions::table
         .filter(proxy_sessions::user_id.eq(user_id))
@@ -129,18 +199,26 @@ pub async fn find_approved_grant(
             proxy_sessions::justification,
             proxy_sessions::max_session_duration,
             proxy_sessions::approved_by_id,
+            proxy_sessions::expires_at,
         ))
-        .first::<(uuid::Uuid, Option<String>, Option<i32>, Option<i32>)>(conn)
+        // Of two, the one that lasts longer.
+        .order(proxy_sessions::expires_at.desc().nulls_first())
+        .first::<Row>(conn)
         .await
-        .ok()
-        .map(
-            |(uuid, justification, max_session_duration, approved_by_id)| ApprovedGrant {
-                uuid,
-                justification,
-                max_session_duration,
-                approved_by_id,
-            },
-        )
+        .optional()
+        .map(|found| {
+            found.map(
+                |(uuid, justification, max_session_duration, approved_by_id, expires_at)| {
+                    ApprovedGrant {
+                        uuid,
+                        justification,
+                        max_session_duration,
+                        approved_by_id,
+                        expires_at,
+                    }
+                },
+            )
+        })
 }
 
 /// Refusal when an industrial request is filed without a workstation.
@@ -303,7 +381,40 @@ mod tests {
             justification: Some("planned maintenance".to_string()),
             max_session_duration: Some(600),
             approved_by_id: Some(1),
+            expires_at: None,
         }
+    }
+
+    /// Opened late in its approval, a session has what is left of it.
+    #[test]
+    fn attack_a_session_past_the_end_of_its_approval_is_rejected() {
+        let now = chrono::Utc::now();
+        let ends = |secs: i64| Some(now + chrono::Duration::seconds(secs));
+        for (granted, end, want) in [
+            (Some(600), ends(10), Some(10)),
+            (Some(600), ends(3_600), Some(600)),
+            (None, ends(10), Some(10)),
+            (Some(600), ends(-5), Some(0)),
+            (Some(600), None, Some(600)),
+            (None, None, None),
+        ] {
+            let grant = ApprovedGrant {
+                max_session_duration: granted,
+                expires_at: end,
+                ..grant()
+            };
+            assert_eq!(grant.session_secs(now), want, "{granted:?} {end:?}");
+            let opened = opening(Some(&grant), (true, true), Some(900), now);
+            assert_eq!(opened.max_session_duration, want.or(Some(900)));
+            assert_eq!(opened.ends_at, end);
+            assert_eq!(
+                opened.notes["mcp_grant"]["secs"],
+                serde_json::json!(granted)
+            );
+        }
+        let plain = opening(None, (false, false), Some(900), now);
+        assert_eq!(plain.max_session_duration, Some(900));
+        assert!(plain.notes.get("mcp_grant").is_none());
     }
 
     #[test]
@@ -431,6 +542,7 @@ mod tests {
                     justification,
                     max_session_duration,
                     approved_by_id: None,
+                    expires_at: None,
                 });
                 let gate = approval_gate(require_approval, held.clone());
                 match gate {

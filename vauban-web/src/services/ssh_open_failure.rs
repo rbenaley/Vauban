@@ -205,6 +205,8 @@ mod tests {
                     || arg.starts_with("crate::services::ssh_open_failure::")
                     || arg.starts_with("crate::models::asset::PIN_CHANGED_MESSAGE)")
                     || arg.starts_with("crate::services::announced::AUDIT_REFUSED)")
+                    // One of two constant sentences.
+                    || arg.starts_with("crate::error::row_gone_or_unread(")
                     // Constant sentences held in a local.
                     || arg.starts_with("&msg)")
                     || arg.starts_with("msg)")

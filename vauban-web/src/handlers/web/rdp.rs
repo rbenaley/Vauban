@@ -209,7 +209,10 @@ pub async fn connect_rdp(
                 }
                 Err(e) => {
                     tracing::error!("Failed to resolve user ID: {}", e);
-                    return htmx_error_response("User not found");
+                    return htmx_error_response(crate::error::row_gone_or_unread(
+                        &e,
+                        "User not found",
+                    ));
                 }
             },
             Err(_) => return htmx_error_response("Invalid user identifier"),
@@ -233,8 +236,7 @@ pub async fn connect_rdp(
     // Operational consequence: the bootstrap superuser MUST create at least
     // one access_rule for itself before opening any RDP session. See
     // docs/runbooks/ipc_topology_debugging.md.
-    let jit_justification: Option<String>;
-    let jit_max_duration: Option<i32>;
+    let opened: crate::services::access_request::Opening;
     let session_token_bytes: Vec<u8>;
     // No connection is held while another service answers.
     drop(conn);
@@ -275,34 +277,34 @@ pub async fn connect_rdp(
                     return htmx_error_response("Database error");
                 }
             };
-            let approved_session: Option<(::uuid::Uuid, Option<String>, Option<i32>)> =
-                proxy_sessions::table
-                    .filter(proxy_sessions::user_id.eq(user_id))
-                    .filter(proxy_sessions::asset_id.eq(asset_id))
-                    // The approval of this protocol, not of another one
-                    // the same asset serves.
-                    .filter(
-                        proxy_sessions::session_type.eq(crate::models::session::SessionType::Rdp),
-                    )
-                    .filter(proxy_sessions::status.eq("approved"))
-                    .filter(
-                        proxy_sessions::expires_at
-                            .is_null()
-                            .or(proxy_sessions::expires_at.gt(now)),
-                    )
-                    .select((
-                        proxy_sessions::uuid,
-                        proxy_sessions::justification,
-                        proxy_sessions::max_session_duration,
-                    ))
-                    .first(&mut conn)
-                    .await
-                    .ok();
+            // The approval of this protocol, not of another one the same
+            // asset serves.
+            let grant = match crate::services::access_request::find_approved_grant(
+                &mut conn,
+                user_id,
+                asset_id,
+                crate::models::session::SessionType::Rdp,
+                now,
+            )
+            .await
+            {
+                Ok(grant) => grant,
+                Err(e) => {
+                    tracing::error!(session_id = %session_id, error = %e, "approval not read");
+                    let msg = crate::services::access_request::APPROVAL_UNREAD;
+                    return htmx_error_response(msg);
+                }
+            };
+            drop(conn);
 
-            match approved_session {
-                Some((_approved_uuid, justification, max_dur)) => {
-                    jit_justification = justification;
-                    jit_max_duration = max_dur.or(issued.max_session_duration);
+            match grant {
+                Some(grant) => {
+                    opened = crate::services::access_request::opening(
+                        Some(&grant),
+                        (issued.require_mfa, true),
+                        issued.max_session_duration,
+                        now,
+                    );
                 }
                 None => {
                     // Issue #34: the user-zone /assets/{uuid} detail
@@ -358,8 +360,12 @@ pub async fn connect_rdp(
                     return htmx_error_response(msg);
                 }
             }
-            jit_justification = None;
-            jit_max_duration = issued.max_session_duration;
+            opened = crate::services::access_request::opening(
+                None,
+                (issued.require_mfa, false),
+                issued.max_session_duration,
+                chrono::Utc::now(),
+            );
         }
     }
 
@@ -503,22 +509,29 @@ pub async fn connect_rdp(
                 .and_then(|v| v.to_str().ok())
                 .map(String::from),
             proxy_instance: None,
-            justification: jit_justification.clone().or(form_justification.clone()),
+            justification: opened.justification.clone().or(form_justification.clone()),
             is_recorded: true,
-            metadata: serde_json::json!({}),
-            max_session_duration: jit_max_duration,
+            metadata: opened.notes.clone(),
+            max_session_duration: opened.max_session_duration,
             industrial_protocol: None,
             ews_uuid: None,
             tunnel_target_addr: None,
-            expires_at: None,
+            // Never past its approval; its own duration counts from the
+            // moment it connects.
+            expires_at: opened.ends_at,
             connected_at: None,
         };
 
-        if let Err(e) = diesel::insert_into(proxy_sessions::table)
-            .values(&new_session)
-            .execute(&mut conn)
-            .await
-        {
+        let inserted =
+            crate::services::session_limits::insert_admitted(&state, &mut conn, &new_session, None)
+                .await;
+        if let Ok(Err(denied)) = &inserted {
+            return crate::services::session_limits::connect_limit_response(
+                &headers,
+                &denied.message,
+            );
+        }
+        if let Err(e) = inserted {
             tracing::error!(session_id = %session_id, error = %e, "Failed to record RDP proxy session");
             return htmx_error_response("Failed to create session record");
         }
@@ -1065,7 +1078,9 @@ pub async fn verify_rdp_server_cert(
         .await
     {
         Ok(a) => a,
-        Err(_) => return htmx_error_response("Asset not found"),
+        Err(e) => {
+            return htmx_error_response(crate::error::row_gone_or_unread(&e, "Asset not found"));
+        }
     };
 
     if asset.asset_type != AssetType::Rdp {

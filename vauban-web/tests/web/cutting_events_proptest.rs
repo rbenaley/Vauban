@@ -33,7 +33,7 @@ use vauban_web::services::session_termination::{
     REASON_ASSET_DELETED, REASON_ASSET_RECONFIGURED, terminate_open_sessions_on_asset,
 };
 
-const STATUSES: [&str; 10] = [
+const STATUSES: [&str; 11] = [
     "connecting",
     "active",
     "waiting_client",
@@ -44,6 +44,7 @@ const STATUSES: [&str; 10] = [
     "disconnected",
     "failed",
     "orphaned",
+    "cancelled",
 ];
 
 #[derive(Debug, Clone)]

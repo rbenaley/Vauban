@@ -21,6 +21,7 @@ const WEBSOCKET_RS: &str = include_str!("../../src/handlers/websocket.rs");
 const JS: &str = include_str!("../../static/js/vauban-components.js");
 const API_SESSIONS_RS: &str = include_str!("../../src/handlers/api/sessions.rs");
 const WEB_SESSIONS_RS: &str = include_str!("../../src/handlers/web/sessions.rs");
+const RULE_REVOKE_RS: &str = include_str!("../../src/services/rule_revoke.rs");
 const WEB_USERS_RS: &str = include_str!("../../src/handlers/web/users.rs");
 const WEB_MANAGE_ASSETS_RS: &str = include_str!("../../src/handlers/web/manage_assets.rs");
 const SESSION_ACTIVITY_RS: &str = include_str!("../../src/services/session_activity.rs");
@@ -185,13 +186,17 @@ fn all_terminate_callers_use_the_shared_core() {
             API_SESSIONS_RS,
         ),
         ("handlers/web/users.rs (deactivate_user)", WEB_USERS_RS),
-        ("handlers/web/sessions.rs (revoke cascade)", WEB_SESSIONS_RS),
     ] {
         assert!(
             src.contains("session_termination::terminate_live_session"),
             "{name} must terminate through services::session_termination"
         );
     }
+    assert!(
+        WEB_SESSIONS_RS.contains("rule_revoke::revoke_visits_of_grant")
+            && RULE_REVOKE_RS.contains("terminate_live_session(state, session, reason"),
+        "revoking a grant must terminate through services::session_termination"
+    );
     assert!(
         WEB_MANAGE_ASSETS_RS.contains("session_termination::terminate_open_sessions_on_asset"),
         "handlers/web/manage_assets.rs (asset delete) must terminate through \
@@ -223,12 +228,14 @@ fn no_caller_reimplements_the_terminated_update() {
 /// was the historical deactivate_user gap, and a suspended MCP session.
 #[test]
 fn cascade_covers_iacs_live_statuses() {
-    // Whitespace-collapsed so rustfmt line-splitting of the array
-    // literal cannot break the pin.
-    let collapsed: String = WEB_SESSIONS_RS.split_whitespace().collect();
+    let of_grant = RULE_REVOKE_RS
+        .split("async fn visits_of_grant(")
+        .nth(1)
+        .and_then(|rest| rest.split("\n}\n").next())
+        .expect("visits_of_grant");
     assert!(
-        collapsed.contains("SessionStatus::OPEN_AS_STR")
-            && !collapsed.contains("SessionStatus::LIVE_AS_STR"),
+        of_grant.contains("SessionStatus::OPEN_AS_STR")
+            && !of_grant.contains("SessionStatus::LIVE_AS_STR"),
         "revocation cascade must terminate via SessionStatus::OPEN_AS_STR \
          (IACS open lifecycle statuses and suspended MCP sessions)"
     );

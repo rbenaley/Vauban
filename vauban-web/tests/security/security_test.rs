@@ -8362,7 +8362,7 @@ fn test_ssh_handler_mints_token_before_session_open() {
         "vauban-web SSH handler MUST mint a session token via \
          AccessIpcClient::issue_session_token before opening a session.",
     );
-    let insert_idx = source.find("insert_into(proxy_sessions").expect(
+    let insert_idx = source.find("session_limits::insert_admitted(").expect(
         "vauban-web SSH handler MUST insert into proxy_sessions on the \
          connect path",
     );
@@ -8400,7 +8400,7 @@ fn test_rdp_handler_mints_token_before_session_open() {
         "vauban-web RDP handler MUST mint a session token via \
          AccessIpcClient::issue_session_token before opening a session.",
     );
-    let insert_idx = source.find("insert_into(proxy_sessions").expect(
+    let insert_idx = source.find("session_limits::insert_admitted(").expect(
         "vauban-web RDP handler MUST insert into proxy_sessions on the \
          connect path",
     );

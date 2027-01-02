@@ -259,7 +259,17 @@ pub async fn connect_mcp(
         }
     };
     // "Require approval" on the rule: read before any row or token.
-    let gate = approval(&mut conn, user_id, asset.id, access_result.require_approval).await;
+    let gate = match approval(&mut conn, user_id, asset.id, access_result.require_approval).await {
+        Ok(gate) => gate,
+        Err(e) => {
+            tracing::error!(error = %e, "connect_mcp: approval not read");
+            return fail_connect(
+                is_htmx,
+                flash,
+                crate::services::access_request::APPROVAL_UNREAD,
+            );
+        }
+    };
     if gate == ApprovalGate::RequestNeeded {
         tracing::info!(user = %auth_user.username, asset = %asset.name, "connect_mcp: approval required and no live approved request");
         return if is_htmx {
@@ -386,9 +396,18 @@ pub async fn connect_mcp(
         connected_at: Some(connected_at),
     };
 
-    if let Err(e) = insert_opening_visit(&state, &mut conn, &new_session, granted_by).await {
-        tracing::error!(error = %e, "insert MCP proxy_session failed");
-        return fail_connect(is_htmx, flash, "Failed to create session");
+    match insert_opening_visit(&state, &mut conn, &new_session, granted_by).await {
+        Ok(Ok(())) => {}
+        Ok(Err(denied)) => {
+            return crate::services::session_limits::connect_limit_response(
+                &headers,
+                &denied.message,
+            );
+        }
+        Err(e) => {
+            tracing::error!(error = %e, "insert MCP proxy_session failed");
+            return fail_connect(is_htmx, flash, "Failed to create session");
+        }
     }
     // Given back before the proxy opens the visit (see `open_on_proxy`).
     drop(conn);

@@ -105,7 +105,7 @@ impl PolicyFlagTracker {
         }
     }
 
-    /// What the rule asked for when the visit opened, for a visit no pass saw
+    /// What the rule asked for when the session opened, for one no pass saw
     /// yet: a change made before the first pass, or while vauban-web
     /// restarted, is one too.
     fn opened_with(&mut self, id: Uuid, asks: PolicyFlags) {
@@ -278,15 +278,6 @@ pub(crate) async fn run_once(
                     tracing::warn!(session_uuid = %sid, error = %e, "policy_recheck: soft-fill failed");
                 }
             }
-            // Re-load horizon for this tick: treat as newly set.
-            if now >= new_exp {
-                if terminate(state, failures, &session, "expired").await {
-                    failures.forget(sid);
-                    policy_flags.forget(sid);
-                    cut += 1;
-                }
-                continue;
-            }
         } else if let Some(exp) = session.expires_at
             && now >= exp
         {
@@ -316,17 +307,45 @@ pub(crate) async fn run_once(
         {
             Ok(result) if result.allowed => {
                 failures.record_ok(sid);
+                // What its own approval has become: revoked, or shortened.
+                // The decision ends its sessions itself; this is for the one
+                // it missed. MCP visits are looked at by their own recheck.
+                if session.session_type != SessionType::Mcp {
+                    use crate::services::mcp_recheck::{GrantNow, grant_of};
+                    let over = match grant_of(state, &session.metadata).await {
+                        Ok(GrantNow::Holds) => None,
+                        Ok(GrantNow::Revoked) => Some("access_revoked"),
+                        Ok(GrantNow::Over) => Some("duration_reduced"),
+                        Ok(GrantNow::Shorter(grant)) => {
+                            crate::services::rule_revoke::shorten_visits_of_grant(
+                                state, grant, None,
+                            )
+                            .await;
+                            None
+                        }
+                        Err(e) => {
+                            // The next pass reads it again.
+                            tracing::warn!(session_uuid = %sid, error = %e, "policy_recheck: access grant not read");
+                            None
+                        }
+                    };
+                    if let Some(reason) = over {
+                        if terminate(state, failures, &session, reason).await {
+                            failures.forget(sid);
+                            policy_flags.forget(sid);
+                            cut += 1;
+                        }
+                        continue;
+                    }
+                }
                 // Tighten expires_at if rule duration shrank (L0-8).
-                // An MCP visit keeps the duration its approver granted, and a
-                // zero limit is none.
-                let rule_secs = if session.session_type == SessionType::Mcp {
-                    crate::services::mcp_session::cap_on_visit(
-                        result.max_session_duration,
-                        &session.metadata,
-                    )
-                } else {
-                    result.max_session_duration
-                };
+                // A session keeps the duration its approver granted as long
+                // as the rule is not stricter than it was then, and a zero
+                // limit is none.
+                let rule_secs = crate::services::mcp_session::cap_on_visit(
+                    result.max_session_duration,
+                    &session.metadata,
+                );
                 if let Some(rule_secs) = rule_secs {
                     let anchor = session.connected_at.unwrap_or(session.created_at);
                     let rule_exp = anchor + ChronoDuration::seconds(i64::from(rule_secs));
@@ -363,15 +382,16 @@ pub(crate) async fn run_once(
                     }
                 }
                 // MFA/approval: cut only on false→true mid-flight (Phase 0 / 0.1).
-                // Baseline on first observation so stable require_mfa rules do not
-                // kill every live session every 30 s.
+                // The baseline is what the rule asked for when the session
+                // opened, as it notes it; of a session opened before Vauban
+                // noted it, the first observation, so stable require_mfa rules
+                // do not kill every live session every 30 s.
                 let flags = PolicyFlags {
                     require_mfa: result.require_mfa,
                     require_approval: result.require_approval,
                 };
-                if session.session_type == SessionType::Mcp
-                    && let Some(at_open) =
-                        crate::services::mcp_session::RuleAsks::at_open(&session.metadata)
+                if let Some(at_open) =
+                    crate::services::mcp_session::RuleAsks::at_open(&session.metadata)
                 {
                     policy_flags.opened_with(
                         sid,
@@ -386,7 +406,7 @@ pub(crate) async fn run_once(
                         failures.forget(sid);
                         policy_flags.forget(sid);
                         cut += 1;
-                    } else if session.session_type == SessionType::Mcp {
+                    } else {
                         policy_flags.rearm(sid, reason);
                     }
                 }
@@ -486,25 +506,9 @@ async fn terminate(
     }
 }
 
-/// Resolve duration for a new IACS open: rule duration or default 4 h.
-pub fn iacs_session_duration_secs(rule_max: Option<i32>) -> i32 {
-    match rule_max {
-        Some(s) if s > 0 => s,
-        _ => DEFAULT_IACS_SESSION_SECONDS,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn default_duration_when_rule_absent() {
-        assert_eq!(iacs_session_duration_secs(None), 14_400);
-        assert_eq!(iacs_session_duration_secs(Some(0)), 14_400);
-        assert_eq!(iacs_session_duration_secs(Some(-1)), 14_400);
-        assert_eq!(iacs_session_duration_secs(Some(7200)), 7200);
-    }
 
     #[test]
     fn failure_tracker_cuts_at_three() {

@@ -42,17 +42,6 @@ pub struct ContestationListQuery {
     pub page: Option<String>,
 }
 
-/// What the page says of a row it needs and does not have: `gone` when there
-/// is none, and not when the database did not answer.
-fn unread(error: &crate::error::AppError, gone: &'static str) -> &'static str {
-    match error {
-        crate::error::AppError::Database(_) | crate::error::AppError::Internal(_) => {
-            "The database did not answer: nothing was done. Try again."
-        }
-        _ => gone,
-    }
-}
-
 /// What a caller reads when they contest a session that is not theirs, or
 /// that does not exist.
 const NOT_YOURS_TO_CONTEST: &str = "Session not found among those you can contest";
@@ -235,7 +224,10 @@ async fn contestation_detail_inner(
     let viewer_id = match contest_svc::resolve_user_db_id(&state, &auth_user.uuid).await {
         Ok(id) => id,
         Err(e) => {
-            return flash_redirect(flash.error(unread(&e, "User not found")), fail);
+            return flash_redirect(
+                flash.error(crate::error::gone_or_unread(&e, "User not found")),
+                fail,
+            );
         }
     };
 
@@ -391,7 +383,12 @@ pub async fn contestation_open_web(
 
     let opener_id = match contest_svc::resolve_user_db_id(&state, &auth_user.uuid).await {
         Ok(id) => id,
-        Err(e) => return flash_redirect(flash.error(unread(&e, "User not found")), &back),
+        Err(e) => {
+            return flash_redirect(
+                flash.error(crate::error::gone_or_unread(&e, "User not found")),
+                &back,
+            );
+        }
     };
     // One answer for the session of somebody else and for none: this page
     // does not tell which identifiers exist.
@@ -399,7 +396,10 @@ pub async fn contestation_open_web(
         Ok(s) if s.user_id == opener_id || perms.sessions_supervise => s,
         Ok(_) => return flash_redirect(flash.error(NOT_YOURS_TO_CONTEST), &back),
         Err(e) => {
-            return flash_redirect(flash.error(unread(&e, NOT_YOURS_TO_CONTEST)), &back);
+            return flash_redirect(
+                flash.error(crate::error::gone_or_unread(&e, NOT_YOURS_TO_CONTEST)),
+                &back,
+            );
         }
     };
 
@@ -458,7 +458,12 @@ pub async fn contestation_claim_web(
     };
     let actor = match contest_svc::resolve_user_db_id(&state, &auth_user.uuid).await {
         Ok(id) => id,
-        Err(e) => return flash_redirect(flash.error(unread(&e, "User not found")), &detail),
+        Err(e) => {
+            return flash_redirect(
+                flash.error(crate::error::gone_or_unread(&e, "User not found")),
+                &detail,
+            );
+        }
     };
     match contest_svc::claim_contestation(&state, cuuid, actor).await {
         Ok(row) => {
@@ -501,7 +506,12 @@ pub async fn contestation_take_over_web(
     };
     let actor = match contest_svc::resolve_user_db_id(&state, &auth_user.uuid).await {
         Ok(id) => id,
-        Err(e) => return flash_redirect(flash.error(unread(&e, "User not found")), &detail),
+        Err(e) => {
+            return flash_redirect(
+                flash.error(crate::error::gone_or_unread(&e, "User not found")),
+                &detail,
+            );
+        }
     };
     match contest_svc::take_over_contestation(&state, cuuid, actor).await {
         Ok(row) => {
@@ -559,7 +569,12 @@ pub async fn contestation_uphold_web(
     };
     let actor = match contest_svc::resolve_user_db_id(&state, &auth_user.uuid).await {
         Ok(id) => id,
-        Err(e) => return flash_redirect(flash.error(unread(&e, "User not found")), &detail),
+        Err(e) => {
+            return flash_redirect(
+                flash.error(crate::error::gone_or_unread(&e, "User not found")),
+                &detail,
+            );
+        }
     };
     match contest_svc::uphold_contestation(&state, cuuid, actor, &form.resolution_note).await {
         Ok(row) => {
@@ -617,7 +632,12 @@ pub async fn contestation_overturn_web(
     };
     let actor = match contest_svc::resolve_user_db_id(&state, &auth_user.uuid).await {
         Ok(id) => id,
-        Err(e) => return flash_redirect(flash.error(unread(&e, "User not found")), &detail),
+        Err(e) => {
+            return flash_redirect(
+                flash.error(crate::error::gone_or_unread(&e, "User not found")),
+                &detail,
+            );
+        }
     };
     match contest_svc::overturn_contestation(&state, cuuid, actor, &form.resolution_note).await {
         Ok(outcome) => {
@@ -776,15 +796,6 @@ fn truncate_reason(s: &str, max: usize) -> String {
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn a_row_that_is_gone_and_a_database_that_is_away_are_told_apart() {
-        use super::unread;
-        use crate::error::AppError;
-        assert_eq!(unread(&AppError::NotFound("x".into()), "gone"), "gone");
-        let away = AppError::Database(diesel::result::Error::BrokenTransactionManager);
-        assert!(unread(&away, "gone").contains("Try again"));
-    }
-
     /// The sentence an overturn leaves depends on what was given back: a
     /// group not added back is an error naming it (literal strings).
     #[test]

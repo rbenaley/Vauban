@@ -74,7 +74,9 @@ pub async fn asset_list(
         .select(crate::schema::users::id)
         .first(&mut conn)
         .await
-        .map_err(|_| AppError::Authorization("User not found".to_string()))?;
+        .map_err(crate::error::missing_row(AppError::Authorization(
+            "User not found".to_string(),
+        )))?;
 
     // Resolve accessible asset IDs once for everyone, including superusers.
     // The bootstrap superuser MUST own at least one access_rule for itself

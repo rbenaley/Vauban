@@ -90,10 +90,9 @@ fn parse_check_values(sql: &str, column: &str) -> Vec<String> {
 #[test]
 fn migration_check_matches_session_status_all() {
     // The LATEST migration touching the CHECK owns the canonical list
-    // (20260728120000 superseded 20260720000000 when MCP `suspended` landed).
-    let sql = include_str!(
-        "../../../vauban-db/migrations/20260728120000_proxy_sessions_suspended_status/up.sql"
-    );
+    // (20261230090000 when `cancelled` landed).
+    let sql =
+        include_str!("../../../vauban-db/migrations/20261230090000_cancelled_requests/up.sql");
     let check_values = parse_check_values(sql, "status");
     let enum_values: Vec<String> = SessionStatus::ALL
         .iter()

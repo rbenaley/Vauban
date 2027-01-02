@@ -364,8 +364,8 @@ async fn judge(state: &AppState, row: &LiveMcp) -> Verdict {
     Verdict::Update(tools, constraints)
 }
 
-/// The access grant a visit was opened under, as it is now.
-enum GrantNow {
+/// The access grant a session was opened under, as it is now.
+pub(crate) enum GrantNow {
     /// None was needed, or it gives what it gave.
     Holds,
     Revoked,
@@ -375,7 +375,10 @@ enum GrantNow {
     Over,
 }
 
-async fn grant_of(state: &AppState, metadata: &serde_json::Value) -> Result<GrantNow, String> {
+pub(crate) async fn grant_of(
+    state: &AppState,
+    metadata: &serde_json::Value,
+) -> Result<GrantNow, String> {
     use crate::schema::proxy_sessions;
     let Some(noted) = crate::services::mcp_session::NotedGrant::at_open(metadata) else {
         return Ok(GrantNow::Holds);

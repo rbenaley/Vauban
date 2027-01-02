@@ -1,12 +1,13 @@
 //! Revoke every open MCP visit covered by an access rule that was just
-//! created, edited or deleted, or by an access grant just revoked.
+//! created, edited or deleted, and every open session, of any protocol,
+//! opened under an access grant just revoked or shortened.
 //!
 //! Covered means: the session is MCP, the user is in the rule's user group,
 //! and the asset is in the rule's asset group (every asset of those users
 //! when the rule targets All assets). Active and suspended MCP visits are
 //! ended through [`terminate_live_session`]. SSH, RDP and industrial
-//! tunnels in the same groups stay open, and so does an MCP visit outside
-//! the cohort. The agent receives [`shared::access_rule_revoke::sentence`].
+//! tunnels in the same groups stay open until the recheck looks at them, and
+//! so does an MCP visit outside the cohort. The agent receives [`shared::access_rule_revoke::sentence`].
 
 use diesel::prelude::*;
 use diesel_async::RunQueryDsl;
@@ -103,8 +104,8 @@ pub async fn revoke_sessions_for_rule_change(
     cut_listed(state, reason, decided_by, list).await.0
 }
 
-/// End every open MCP visit of the (requester, server) pair of an access
-/// grant that is revoked; one that is not ends nothing. `false`: the database did not list or end
+/// End every open session opened under an access grant that is revoked; one
+/// that is not ends nothing. A grant is for one protocol, and so are they. `false`: the database did not list or end
 /// them all; it is asked again in the background until it does.
 pub async fn revoke_visits_of_grant(
     state: &AppState,
@@ -221,9 +222,9 @@ pub async fn end_visits_on_asset(
     cut_listed(state, reason.to_string(), decided_by, list).await;
 }
 
-/// The open MCP visits `grant` carried; none when it must be `revoked` and
-/// is not. A grant that is gone went with its user or its server, and their
-/// visits too.
+/// The open sessions `grant` carried; none when it must be `revoked` and
+/// is not. A grant that is gone went with its user or its asset, and their
+/// sessions too.
 async fn visits_of_grant(
     state: &AppState,
     grant: uuid::Uuid,
@@ -232,7 +233,7 @@ async fn visits_of_grant(
     use crate::schema::proxy_sessions;
     use diesel::OptionalExtension;
     let mut conn = connection(state).await?;
-    type Pair = (i32, i32, Option<chrono::DateTime<chrono::Utc>>);
+    type Pair = (i32, i32, SessionType, Option<chrono::DateTime<chrono::Utc>>);
     let pair: Option<Pair> = proxy_sessions::table
         .filter(proxy_sessions::uuid.eq(grant))
         .filter(
@@ -244,19 +245,20 @@ async fn visits_of_grant(
         .select((
             proxy_sessions::user_id,
             proxy_sessions::asset_id,
+            proxy_sessions::session_type,
             proxy_sessions::revoked_at,
         ))
         .first(&mut conn)
         .await
         .optional()
         .map_err(crate::error::AppError::Database)?;
-    let Some((user, asset, revoked_at)) = pair else {
+    let Some((user, asset, protocol, revoked_at)) = pair else {
         return Ok(Vec::new());
     };
     let mut open = proxy_sessions::table
         .filter(proxy_sessions::user_id.eq(user))
         .filter(proxy_sessions::asset_id.eq(asset))
-        .filter(proxy_sessions::session_type.eq(SessionType::Mcp.as_str()))
+        .filter(proxy_sessions::session_type.eq(protocol))
         .filter(proxy_sessions::status.eq_any(SessionStatus::OPEN_AS_STR))
         .load::<ProxySession>(&mut conn)
         .await
@@ -277,29 +279,25 @@ pub async fn until_grant_says(state: &AppState, grant: uuid::Uuid, secs: Option<
     use crate::services::mcp_lost_answer::{Seen, look};
     let read = || async {
         let mut conn = connection(state).await.map_err(|e| e.to_string())?;
-        let row: Option<(String, String, Option<i32>)> = proxy_sessions::table
+        let row: Option<(String, Option<i32>)> = proxy_sessions::table
             .filter(proxy_sessions::uuid.eq(grant))
-            .select((
-                proxy_sessions::session_type,
-                proxy_sessions::status,
-                proxy_sessions::max_session_duration,
-            ))
+            .select((proxy_sessions::status, proxy_sessions::max_session_duration))
             .first(&mut conn)
             .await
             .optional()
             .map_err(|e| e.to_string())?;
         Ok(match row {
-            Some((kind, status, now)) if kind == SessionType::Mcp.as_str() => {
+            Some((status, now)) => {
                 let made = secs.map_or(status == "revoked", |secs| now == Some(secs));
                 Seen::made_or_before(made.then_some(()))
             }
-            _ => Seen::Other,
+            None => Seen::Other,
         })
     };
-    look("change of an MCP grant", read).await;
+    look("change of an access grant", read).await;
 }
 
-/// Bring the open MCP visits of the pair of `grant` to its new end, when it
+/// Bring the open sessions opened under `grant` to its new end, when it
 /// gives less than when they opened and theirs is later; an end already past
 /// cuts them, as the decision of `decided_by`. `false`: the database did not do it; it is asked again in
 /// the background until it does.
@@ -386,7 +384,7 @@ async fn shorten_now(state: &AppState, grant: uuid::Uuid) -> AppResult<()> {
          FROM proxy_sessions g \
          WHERE g.uuid = $1 AND g.expires_at IS NOT NULL \
          AND v.user_id = g.user_id AND v.asset_id = g.asset_id \
-         AND v.session_type = 'mcp' AND v.status = ANY($2) \
+         AND v.session_type = g.session_type AND v.status = ANY($2) \
          AND COALESCE(v.metadata->'mcp_grant'->>'uuid', g.uuid::text) = g.uuid::text \
          AND (v.metadata->'mcp_grant' IS NOT NULL \
               OR COALESCE(v.metadata->'mcp_rule_asks'->>'approval', 'true') = 'true') \
@@ -403,6 +401,8 @@ async fn shorten_now(state: &AppState, grant: uuid::Uuid) -> AppResult<()> {
     .await
     .map_err(crate::error::AppError::Database)?;
     drop(conn);
+    // The MCP proxy only: it ignores a visit that is not its own, and the
+    // recheck ends the others at the end their row says.
     for visit in shortened {
         crate::services::mcp_recheck::push_end(state, visit.uuid, visit.expires_at);
     }

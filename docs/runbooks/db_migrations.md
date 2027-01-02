@@ -191,3 +191,7 @@ opened again.
 
 Reverting it forgets what administrators took: the directory gives it back at
 the next login.
+
+`20261230090000_cancelled_requests` adds the status `cancelled`. It locks
+`proxy_sessions` while it checks every row. Reverting it stores the cancelled
+requests as expired again.

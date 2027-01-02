@@ -277,7 +277,9 @@ pub async fn create_session(
         .select(crate::schema::users::id)
         .first(&mut conn)
         .await
-        .map_err(|_| AppError::Authorization("User not found".to_string()))?;
+        .map_err(crate::error::missing_row(AppError::Authorization(
+            "User not found".to_string(),
+        )))?;
 
     // Resolve the asset (internal ID, type, display name)
     let (asset_internal_id, asset_type, asset_name): (i32, String, String) =

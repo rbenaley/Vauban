@@ -191,6 +191,8 @@ pub enum SessionStatus {
     Rejected,
     /// JIT grant revoked by an approver after approval.
     Revoked,
+    /// Request taken back by its author before any decision.
+    Cancelled,
     Expired,
     /// The parent asset was irreversibly deleted while the approval
     /// request was still pending.
@@ -228,6 +230,7 @@ impl SessionStatus {
         Self::Approved,
         Self::Rejected,
         Self::Revoked,
+        Self::Cancelled,
         Self::Expired,
         Self::Orphaned,
         Self::Connecting,
@@ -247,6 +250,7 @@ impl SessionStatus {
             Self::Approved => "approved",
             Self::Rejected => "rejected",
             Self::Revoked => "revoked",
+            Self::Cancelled => "cancelled",
             Self::Expired => "expired",
             Self::Orphaned => "orphaned",
             Self::Connecting => "connecting",
@@ -269,6 +273,7 @@ impl SessionStatus {
             Self::Approved => "Approved",
             Self::Rejected => "Rejected",
             Self::Revoked => "Revoked",
+            Self::Cancelled => "Cancelled",
             Self::Expired => "Expired",
             Self::Orphaned => "Orphaned",
             Self::Connecting => "Connecting",

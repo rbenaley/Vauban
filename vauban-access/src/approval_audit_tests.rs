@@ -1150,6 +1150,7 @@ fn t7_approval_deny_reason_variants_are_stable() {
             SelfApproval => "SelfApproval",
             RequesterDisabled => "RequesterDisabled",
             RuleNoLongerRequiresApproval => "RuleNoLongerRequiresApproval",
+            DurationOverMaximum => "DurationOverMaximum",
         }
     }
     assert_eq!(_exhaustive(SelfApproval), "SelfApproval");
@@ -1221,4 +1222,171 @@ fn t7_migration_check_constraint_names_match_handler_error_strings() {
         sql.contains("approval_audit_log is append-only"),
         "trigger error message keyword must be stable for grep-able runbooks"
     );
+}
+
+// =====================================================================
+// Tier 8 -- the rule bounds what an approver grants
+// =====================================================================
+
+/// Change the rule of `user`'s grant chain.
+async fn change_rule(pool: &DbPool, user: i32, set: &str) {
+    diesel::sql_query(format!(
+        "UPDATE access_rules SET {set} WHERE user_group_id IN \
+         (SELECT group_id FROM user_groups WHERE user_id = {user})"
+    ))
+    .execute(&mut pool.get().await.unwrap())
+    .await
+    .unwrap();
+}
+
+async fn granted(pool: &DbPool, session: Uuid) -> (String, Option<i32>, Option<Ts>, Option<Ts>) {
+    proxy_sessions::table
+        .filter(proxy_sessions::uuid.eq(session))
+        .select((
+            proxy_sessions::status,
+            proxy_sessions::max_session_duration,
+            proxy_sessions::approved_at,
+            proxy_sessions::expires_at,
+        ))
+        .first(&mut pool.get().await.unwrap())
+        .await
+        .unwrap()
+}
+
+/// Nobody grants more than the rule allows, at the approval nor later; a
+/// duration copied from a rule that was shortened since is shortened too.
+#[tokio::test]
+async fn attack_a_duration_over_the_rule_is_rejected() {
+    let p = pool().await;
+    let requester = insert_user(&p, &unique("req_cap")).await;
+    let approver = insert_user(&p, &unique("apr_cap")).await;
+    let asset = insert_asset(&p, &unique("a_cap")).await;
+    link_grant_chain(&p, requester, asset).await;
+    change_rule(&p, requester, "max_session_duration = 600").await;
+    let by = user_uuid_of(&p, approver).await;
+    let over = AccessResponse::ApprovalDenied {
+        reason: ApprovalDenyReason::DurationOverMaximum,
+    };
+    let pending = insert_pending_session(&p, requester, asset).await;
+    let approve = ApprovalDecisionKind::Approve;
+    let said = record_decision(&p, by, pending, approve, Some(601)).await;
+    assert_eq!(format!("{said:?}"), format!("{over:?}"));
+    assert_eq!(granted(&p, pending).await.0, "pending");
+    for nothing in [0, -5] {
+        let said = record_decision(&p, by, pending, approve, Some(nothing)).await;
+        assert!(matches!(said, AccessResponse::Error(_)), "{said:?}");
+    }
+    let said = record_decision(&p, by, pending, approve, Some(600)).await;
+    assert!(
+        matches!(said, AccessResponse::ApprovalRecorded { .. }),
+        "{said:?}"
+    );
+    let longer = ApprovalDecisionKind::UpdateDuration;
+    let said = record_decision(&p, by, pending, longer, Some(601)).await;
+    assert_eq!(format!("{said:?}"), format!("{over:?}"));
+    let (_, secs, at, end) = granted(&p, pending).await;
+    assert_eq!(secs, Some(600));
+    assert_eq!(end.unwrap() - at.unwrap(), chrono::Duration::seconds(600));
+
+    let copied = insert_pending_session(&p, requester, asset).await;
+    diesel::update(proxy_sessions::table.filter(proxy_sessions::uuid.eq(copied)))
+        .set(proxy_sessions::max_session_duration.eq(Some(3600)))
+        .execute(&mut p.get().await.unwrap())
+        .await
+        .unwrap();
+    record_decision(&p, by, copied, approve, None).await;
+    assert_eq!(granted(&p, copied).await.1, Some(600));
+}
+
+/// A rule of another protocol, or out of its dates, asks for nothing here:
+/// the request lost what it was made for.
+#[tokio::test]
+async fn attack_an_approval_under_a_rule_not_in_force_is_rejected() {
+    let p = pool().await;
+    for set in [
+        "allowed_protocols = ARRAY['rdp']",
+        "valid_from = now() + interval '1 day'",
+        "valid_from = now() - interval '2 days', valid_until = now() - interval '1 day'",
+        "is_active = false",
+    ] {
+        let requester = insert_user(&p, &unique("req_dates")).await;
+        let approver = insert_user(&p, &unique("apr_dates")).await;
+        let asset = insert_asset(&p, &unique("a_dates")).await;
+        link_grant_chain(&p, requester, asset).await;
+        change_rule(&p, requester, set).await;
+        let pending = insert_pending_session(&p, requester, asset).await;
+        let by = user_uuid_of(&p, approver).await;
+        let said = record_decision(&p, by, pending, ApprovalDecisionKind::Approve, None).await;
+        let moot = AccessResponse::ApprovalDenied {
+            reason: ApprovalDenyReason::RuleNoLongerRequiresApproval,
+        };
+        assert_eq!(format!("{said:?}"), format!("{moot:?}"), "{set}");
+        assert_eq!(granted(&p, pending).await.0, "pending", "{set}");
+    }
+}
+
+/// A database that does not answer is never "not found": the web would
+/// write in its audit log that the decision was not made.
+#[tokio::test]
+async fn attack_an_unread_request_is_not_said_missing() {
+    let url = std::env::var("DATABASE_URL").unwrap_or_else(|_| {
+        "postgresql://vauban_test:vauban_test@localhost/vauban_test".to_string()
+    });
+    let blind = format!("{url}?options=-csearch_path%3Dnowhere");
+    let blind = crate::db::create_pool_sandboxed(&blind, 1).unwrap();
+    for decision in [
+        ApprovalDecisionKind::Approve,
+        ApprovalDecisionKind::Reject,
+        ApprovalDecisionKind::Revoke,
+    ] {
+        let said = record_decision(&blind, Uuid::new_v4(), Uuid::new_v4(), decision, None).await;
+        assert!(matches!(said, AccessResponse::Error(_)), "{said:?}");
+    }
+    let asked = AccessRequest::CheckApprovalEligibility {
+        actor_user_uuid: Uuid::new_v4().to_string(),
+        session_uuid: Uuid::new_v4().to_string(),
+    };
+    let said = handle_access_request(&blind, asked).await;
+    assert!(matches!(said, AccessResponse::Error(_)), "{said:?}");
+}
+
+/// A member added while the group is deleted: either the member is counted
+/// and the group stays, or the group is gone and nobody joins it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn battle_a_group_is_never_deleted_with_a_member_joining() {
+    use crate::schema::{user_groups, vauban_groups};
+    let p = pool().await;
+    for round in 0..10 {
+        let user = insert_user(&p, &unique("join")).await;
+        let (group, uuid): (i32, Uuid) = diesel::insert_into(vauban_groups::table)
+            .values((
+                vauban_groups::name.eq(unique("join")),
+                vauban_groups::source.eq("local"),
+            ))
+            .returning((vauban_groups::id, vauban_groups::uuid))
+            .get_result(&mut p.get().await.unwrap())
+            .await
+            .unwrap();
+        let (p1, p2) = (p.clone(), p.clone());
+        let join = AccessRequest::AddGroupMember {
+            group_id: group,
+            user_id: user,
+        };
+        let delete = AccessRequest::DeleteVaubanGroup {
+            uuid: uuid.to_string(),
+            announced: vec![],
+        };
+        let (_, deleted) = tokio::join!(
+            tokio::spawn(async move { handle_access_request(&p1, join).await }),
+            tokio::spawn(async move { handle_access_request(&p2, delete).await }),
+        );
+        let deleted = matches!(deleted.unwrap(), AccessResponse::Deleted(Ok(())));
+        let members: i64 = user_groups::table
+            .filter(user_groups::user_id.eq(user))
+            .count()
+            .get_result(&mut p.get().await.unwrap())
+            .await
+            .unwrap();
+        assert!(!(deleted && members > 0), "round {round}");
+    }
 }

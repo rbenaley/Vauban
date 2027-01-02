@@ -20,7 +20,7 @@ fn battle_jit_modal_path_is_before_insert() {
             .find("show-access-request-modal")
             .unwrap_or_else(|| panic!("{name}: JIT modal trigger missing"));
         let insert = src
-            .find("insert_into(proxy_sessions")
+            .find("session_limits::insert_admitted(")
             .unwrap_or_else(|| panic!("{name}: INSERT missing"));
         assert!(
             modal < insert,

@@ -32,7 +32,7 @@ use vauban_web::models::session::SessionStatus;
 use vauban_web::schema::{asset_asset_groups, assets, proxy_sessions, user_groups};
 use vauban_web::services::rule_revoke::{RuleCohort, revoke_sessions_for_rule_change};
 
-const STATUSES: [&str; 8] = [
+const STATUSES: [&str; 9] = [
     "connecting",
     "active",
     "suspended",
@@ -41,6 +41,7 @@ const STATUSES: [&str; 8] = [
     "disconnected",
     "failed",
     "orphaned",
+    "cancelled",
 ];
 
 const PROTOCOLS: [&str; 4] = ["mcp", "ssh", "rdp", "iacs_tunnel"];

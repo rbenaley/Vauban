@@ -38,7 +38,7 @@ use axum::http::StatusCode;
 use uuid::Uuid;
 
 use crate::models::asset::Asset;
-use crate::models::session::{NewProxySession, SessionStatus, SessionType};
+use crate::models::session::{NewProxySession, SessionType};
 use crate::templates::sessions::IacsTunnelStatusTemplate;
 
 // ===================================================================
@@ -241,11 +241,11 @@ pub async fn connect_iacs(
                 }
                 id
             }
-            Err(_) => {
+            Err(e) => {
                 return iacs_tunnel_error_response(
                     &headers,
                     StatusCode::INTERNAL_SERVER_ERROR,
-                    "User not found",
+                    crate::error::row_gone_or_unread(&e, "User not found"),
                 );
             }
         }
@@ -282,68 +282,9 @@ pub async fn connect_iacs(
         }
     };
 
-    // ----- L4 quotas: per-user and per-EWS concurrency caps -----
-    //
-    // `0` disables the cap (operator opt-out). The check runs
-    // BEFORE the INSERT so a quota violation surfaces a clean
-    // 429 instead of a half-created row. Race window with a
-    // concurrent INSERT is acceptable: if two requests squeeze
-    // through on the boundary the second tunnel still cannot
-    // open (the russh handler would see an extra row in
-    // `waiting_client` and reject -- L6 nails this with a
-    // SERIALIZABLE transaction).
+    // The quotas of tunnels per user and per workstation (`0` disables one)
+    // are counted with the insertion of the row: see `insert_admitted`.
     let tunnel_cfg = &state.config.industrial.iacs_tunnel;
-    if tunnel_cfg.max_concurrent_per_user > 0 {
-        use crate::schema::proxy_sessions as ps;
-        let live: i64 = ps::table
-            .filter(ps::user_id.eq(user_id))
-            .filter(ps::session_type.eq("iacs_tunnel"))
-            .filter(ps::status.eq_any(SessionStatus::IACS_OPEN_AS_STR))
-            .count()
-            .get_result(&mut conn)
-            .await
-            .unwrap_or(0);
-        if live as u32 >= tunnel_cfg.max_concurrent_per_user {
-            tracing::warn!(
-                user = %auth_user.username,
-                live,
-                cap = tunnel_cfg.max_concurrent_per_user,
-                "iacs_tunnel: per-user quota exceeded"
-            );
-            return iacs_tunnel_error_response(
-                &headers,
-                StatusCode::TOO_MANY_REQUESTS,
-                "Maximum concurrent IACS tunnels per user reached. \
-                 Disconnect an existing tunnel to open a new one.",
-            );
-        }
-    }
-    if tunnel_cfg.max_concurrent_per_ews > 0 {
-        use crate::schema::proxy_sessions as ps;
-        let live: i64 = ps::table
-            .filter(ps::ews_uuid.eq(pinned_ews_uuid))
-            .filter(ps::session_type.eq("iacs_tunnel"))
-            .filter(ps::status.eq_any(SessionStatus::IACS_OPEN_AS_STR))
-            .count()
-            .get_result(&mut conn)
-            .await
-            .unwrap_or(0);
-        if live as u32 >= tunnel_cfg.max_concurrent_per_ews {
-            tracing::warn!(
-                user = %auth_user.username,
-                ews_uuid = %pinned_ews_uuid,
-                live,
-                cap = tunnel_cfg.max_concurrent_per_ews,
-                "iacs_tunnel: per-EWS quota exceeded"
-            );
-            return iacs_tunnel_error_response(
-                &headers,
-                StatusCode::TOO_MANY_REQUESTS,
-                "Maximum concurrent IACS tunnels per EWS reached. \
-                 Disconnect an existing tunnel to open a new one.",
-            );
-        }
-    }
 
     // VAU-012: shared session-creation controls (global + per-user rate
     // limits, per-user and per-asset concurrent-session quotas) on top of the
@@ -422,22 +363,30 @@ pub async fn connect_iacs(
         connected_at: None,
     };
 
-    if let Err(e) = diesel::insert_into(proxy_sessions::table)
-        .values(&new_session)
-        .execute(&mut conn)
+    match crate::services::session_limits::insert_admitted(&state, &mut conn, &new_session, None)
         .await
     {
-        tracing::error!(
-            user = %auth_user.username,
-            asset = %asset.name,
-            "Failed to insert IACS proxy_session: {}",
-            e
-        );
-        return iacs_tunnel_error_response(
-            &headers,
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "Failed to create tunnel session",
-        );
+        Ok(Ok(())) => {}
+        Ok(Err(denied)) => {
+            return iacs_tunnel_error_response(
+                &headers,
+                StatusCode::TOO_MANY_REQUESTS,
+                &denied.message,
+            );
+        }
+        Err(e) => {
+            tracing::error!(
+                user = %auth_user.username,
+                asset = %asset.name,
+                "Failed to insert IACS proxy_session: {}",
+                e
+            );
+            return iacs_tunnel_error_response(
+                &headers,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Failed to create tunnel session",
+            );
+        }
     }
 
     // ----- Mint SessionToken + push pending tunnel to proxy-iacs -----
@@ -514,8 +463,26 @@ pub async fn connect_iacs(
                 )
                 .await
             } else {
-                None
+                Ok(None)
             };
+            let grant = match grant {
+                Ok(grant) => grant,
+                Err(e) => {
+                    tracing::error!(session_uuid = %session_uuid, error = %e, "iacs_tunnel: approval not read");
+                    roll_back(&state, session_uuid).await;
+                    return iacs_tunnel_error_response(
+                        &headers,
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        crate::services::access_request::APPROVAL_UNREAD,
+                    );
+                }
+            };
+            let opened = crate::services::access_request::opening(
+                grant.as_ref(),
+                (issued.require_mfa, issued.require_approval),
+                issued.max_session_duration,
+                chrono::Utc::now(),
+            );
             match crate::services::access_request::approval_gate(issued.require_approval, grant) {
                 crate::services::access_request::ApprovalGate::RequestNeeded => {
                     roll_back(&state, session_uuid).await;
@@ -537,55 +504,7 @@ pub async fn connect_iacs(
                         crate::services::access_request::APPROVAL_REQUIRED_MESSAGE,
                     );
                 }
-                crate::services::access_request::ApprovalGate::Granted(grant) => {
-                    // The session carries what was approved: the
-                    // justification the approver read, and the granted
-                    // duration, counted from now. `expires_at` is set
-                    // here because the periodic recheck would otherwise
-                    // fill the 4-hour default over a shorter grant.
-                    // The second factor was checked when the request
-                    // was filed.
-                    let duration = grant.max_session_duration.or(issued.max_session_duration);
-                    let expires_at = duration.map(|secs| {
-                        chrono::Utc::now() + chrono::Duration::seconds(i64::from(secs))
-                    });
-                    let mut conn = match state.db_pool.get().await {
-                        Ok(conn) => conn,
-                        Err(e) => {
-                            tracing::error!("Database connection error: {}", e);
-                            roll_back(&state, session_uuid).await;
-                            return iacs_tunnel_error_response(
-                                &headers,
-                                StatusCode::INTERNAL_SERVER_ERROR,
-                                "Database connection failed",
-                            );
-                        }
-                    };
-                    let stamped = diesel::update(
-                        proxy_sessions::table.filter(proxy_sessions::uuid.eq(session_uuid)),
-                    )
-                    .set((
-                        proxy_sessions::justification.eq(grant.justification),
-                        proxy_sessions::max_session_duration.eq(duration),
-                        proxy_sessions::expires_at.eq(expires_at),
-                    ))
-                    .execute(&mut conn)
-                    .await;
-                    drop(conn);
-                    if !matches!(stamped, Ok(1)) {
-                        tracing::error!(
-                            user = %auth_user.username,
-                            session_uuid = %session_uuid,
-                            "iacs_tunnel: could not record the approved grant -- rolling back"
-                        );
-                        roll_back(&state, session_uuid).await;
-                        return iacs_tunnel_error_response(
-                            &headers,
-                            StatusCode::INTERNAL_SERVER_ERROR,
-                            "Failed to create tunnel session",
-                        );
-                    }
-                }
+                crate::services::access_request::ApprovalGate::Granted(_) => {}
                 crate::services::access_request::ApprovalGate::NotRequired => {
                     // "Require MFA" without approval: the tunnel is not
                     // opened, and its row not kept, until the code is
@@ -618,6 +537,43 @@ pub async fn connect_iacs(
                         };
                     }
                 }
+            }
+            // The session carries what was approved: the justification the
+            // approver read, the granted duration, counted from now and never
+            // past the end of the approval, and what it was opened with.
+            // `expires_at` is set here because the periodic recheck would
+            // otherwise fill the 4-hour default over a shorter grant. The
+            // second factor of a grant was checked when it was requested.
+            let expires_at = opened
+                .max_session_duration
+                .map(|secs| chrono::Utc::now() + chrono::Duration::seconds(i64::from(secs)));
+            let stamped = async {
+                let mut conn = state.db_pool.get().await.map_err(|e| e.to_string())?;
+                diesel::update(proxy_sessions::table.filter(proxy_sessions::uuid.eq(session_uuid)))
+                    .set((
+                        proxy_sessions::justification.eq(opened.justification),
+                        proxy_sessions::max_session_duration.eq(opened.max_session_duration),
+                        proxy_sessions::expires_at.eq(expires_at),
+                        proxy_sessions::metadata.eq(opened.notes),
+                    ))
+                    .execute(&mut conn)
+                    .await
+                    .map_err(|e| e.to_string())
+            };
+            let stamped = stamped.await;
+            if !matches!(stamped, Ok(1)) {
+                tracing::error!(
+                    user = %auth_user.username,
+                    session_uuid = %session_uuid,
+                    outcome = ?stamped,
+                    "iacs_tunnel: could not record what the tunnel opens with -- rolling back"
+                );
+                roll_back(&state, session_uuid).await;
+                return iacs_tunnel_error_response(
+                    &headers,
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Failed to create tunnel session",
+                );
             }
             issued.token
         }

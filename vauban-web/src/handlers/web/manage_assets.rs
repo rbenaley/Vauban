@@ -2049,10 +2049,10 @@ pub async fn update_asset_web(
 
     let existing = match existing {
         Ok(asset) => asset,
-        Err(_) => {
+        Err(e) => {
             return htmx_or_flash_redirect(
                 &headers,
-                flash.error("Asset not found"),
+                flash.error(crate::error::row_gone_or_unread(&e, "Asset not found")),
                 "/assets/manage",
             );
         }

@@ -218,6 +218,8 @@
                     <p>This request has been rejected.</p>
                     {% else if approval.status == "revoked" %}
                     <p>This grant has been revoked by an administrator. New sessions are blocked and live sessions were terminated.</p>
+                    {% else if approval.status == "cancelled" %}
+                    <p>This request was cancelled by its author before any decision.</p>
                     {% else if approval.status == "orphaned" %}
                     <p>This request can no longer be processed because the asset was deleted.</p>
                     {% else %}

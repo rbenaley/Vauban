@@ -51,7 +51,7 @@ use uuid::Uuid;
 
 use crate::db::DbConnection;
 use crate::mandate::{ResolutionCounter, connection_deadline, minutes_from, revoke_actor};
-use crate::mandate_grant::{self, Grant};
+use crate::mandate_grant::{self, Grant, NotGranted};
 use crate::schema::{assets, db_mandates, db_transports, proxy_sessions, users};
 
 /// Opening window when the variable is absent or unreadable.
@@ -332,8 +332,9 @@ pub async fn handle_issue(
     .await
     {
         Ok(g) => g,
-        Err(true) => return denied(DbMandateDenial::ApprovalRequired),
-        Err(false) => return denied(DbMandateDenial::NotAllowed),
+        Err(NotGranted::NeedsApproval) => return denied(DbMandateDenial::ApprovalRequired),
+        Err(NotGranted::NoRule) => return denied(DbMandateDenial::NotAllowed),
+        Err(NotGranted::Unread) => return denied(DbMandateDenial::Internal),
     };
 
     let Some(window_ends_at) = crate::mandate::opening_window_end(
@@ -548,12 +549,10 @@ pub(crate) async fn resolve_transport(
         now,
     )
     .await
-    .map_err(|missing_approval| {
-        if missing_approval {
-            "approval no longer valid"
-        } else {
-            "access rule no longer grants this engine"
-        }
+    .map_err(|why| match why {
+        NotGranted::NeedsApproval => "approval no longer valid",
+        NotGranted::NoRule => "access rule no longer grants this engine",
+        NotGranted::Unread => "access could not be read",
     })?;
 
     let deadline = connection_deadline(now, grant.max_session_duration, grant.approval_expires_at);
@@ -667,6 +666,7 @@ struct NewSession {
     peer_ip: IpNetwork,
     max_session_duration: Option<i32>,
     session_deadline: Option<DateTime<Utc>>,
+    notes: serde_json::Value,
     quota: i64,
     now: DateTime<Utc>,
 }
@@ -685,6 +685,7 @@ async fn insert_session(conn: &mut DbConnection, new: NewSession) -> Result<(), 
         peer_ip,
         max_session_duration,
         session_deadline,
+        notes,
         quota,
         now,
     } = new;
@@ -728,7 +729,7 @@ async fn insert_session(conn: &mut DbConnection, new: NewSession) -> Result<(), 
                         proxy_sessions::bytes_sent.eq(0i64),
                         proxy_sessions::bytes_received.eq(0i64),
                         proxy_sessions::commands_count.eq(0i32),
-                        proxy_sessions::metadata.eq(serde_json::json!({})),
+                        proxy_sessions::metadata.eq(notes),
                         proxy_sessions::max_session_duration.eq(max_session_duration),
                         proxy_sessions::expires_at.eq(session_deadline),
                         proxy_sessions::db_mandate_id.eq(Some(mandate_id)),
@@ -982,12 +983,10 @@ async fn authorize(
         now,
     )
     .await
-    .map_err(|missing_approval| {
-        if missing_approval {
-            "approval no longer valid"
-        } else {
-            "access rule no longer grants this engine"
-        }
+    .map_err(|why| match why {
+        NotGranted::NeedsApproval => "approval no longer valid",
+        NotGranted::NoRule => "access rule no longer grants this engine",
+        NotGranted::Unread => "access could not be read",
     })?;
     // A connection never outlives its transport, whose deadline was
     // fixed when it opened.
@@ -1048,6 +1047,7 @@ async fn authorize(
                     peer_ip,
                     max_session_duration: grant.max_session_duration,
                     session_deadline,
+                    notes: grant.notes,
                     quota: max_channels.clamp(1, MAX_CHANNELS_CEILING),
                     now,
                 },

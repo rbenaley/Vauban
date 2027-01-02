@@ -308,7 +308,9 @@
                             {% endif %}
                             {% endif %}
                             {% if req.is_pending() %}
-                            <form method="post" action="/sessions/my-requests/{{ req.uuid }}/cancel" x-data="csrf">
+                            <form hx-post="/sessions/my-requests/{{ req.uuid }}/cancel"
+                                  hx-confirm="Cancel this request? Nobody will decide on it; you can file another one."
+                                  hx-swap="none" x-data="csrf">
                                 <input type="hidden" name="csrf_token" x-model="token" />
                                 <button type="submit"
                                         class="inline-flex items-center rounded-md bg-gray-100 dark:bg-gray-700 px-3 py-1.5 text-sm font-medium text-gray-700 dark:text-gray-300 hover:bg-gray-200 dark:hover:bg-gray-600">

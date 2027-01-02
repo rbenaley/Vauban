@@ -122,6 +122,8 @@ mod tests {
                     // The one constant sentence of the conditional pin.
                     || arg.starts_with("crate::models::asset::PIN_CHANGED_MESSAGE)")
                     || arg.starts_with("crate::services::announced::AUDIT_REFUSED)")
+                    // One of two constant sentences.
+                    || arg.starts_with("crate::error::row_gone_or_unread(")
                     // An ALL_CAPS constant of the parent module.
                     || arg.strip_prefix("super::").is_some_and(|rest| {
                         rest.chars()

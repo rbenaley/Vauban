@@ -176,7 +176,9 @@ pub async fn handle_get_secret_group(conn: &mut DbConnection, uuid_str: &str) ->
             let member_count = counts.get(&row.0).copied().unwrap_or(0);
             AccessResponse::SecretGroup(Ok(to_secret_group_info(row, member_count)))
         }
-        Err(e) => AccessResponse::SecretGroup(Err(format!("Secret group not found: {e}"))),
+        Err(e) => {
+            AccessResponse::SecretGroup(Err(crate::handlers::missing_or_unread("Secret group", &e)))
+        }
     }
 }
 
@@ -228,10 +230,7 @@ pub async fn handle_list_secret_groups(
                     to_secret_group_info(row, count)
                 })
                 .collect();
-            AccessResponse::SecretGroupPage(IpcPage {
-                items: infos,
-                has_more,
-            })
+            AccessResponse::SecretGroupPage(shared::ipc::page_that_fits(infos, has_more))
         }
         Err(e) => AccessResponse::Error(format!("Failed to list secret groups: {e}")),
     }
@@ -342,7 +341,7 @@ pub async fn handle_list_secret_group_options(
                     kind,
                 })
                 .collect();
-            AccessResponse::SecretGroupOptionsPage(IpcPage { items, has_more })
+            AccessResponse::SecretGroupOptionsPage(shared::ipc::page_that_fits(items, has_more))
         }
         Err(e) => AccessResponse::Error(format!("Failed to load secret group options: {e}")),
     }
@@ -435,7 +434,7 @@ async fn load_secret_access_rule_by_uuid(
         .first::<SecretAccessRuleRow>(conn)
         .await
         .map(to_secret_access_rule_info)
-        .map_err(|e| format!("Secret access rule not found: {e}"))
+        .map_err(|e| crate::handlers::missing_or_unread("Secret access rule", &e))
 }
 
 pub async fn handle_create_secret_access_rule(
@@ -533,10 +532,7 @@ pub async fn handle_list_secret_access_rules(
             }
             let infos: Vec<SecretAccessRuleInfo> =
                 rows.into_iter().map(to_secret_access_rule_info).collect();
-            AccessResponse::SecretAccessRulePage(IpcPage {
-                items: infos,
-                has_more,
-            })
+            AccessResponse::SecretAccessRulePage(shared::ipc::page_that_fits(infos, has_more))
         }
         Err(e) => AccessResponse::Error(format!("Failed to list secret access rules: {e}")),
     }
@@ -786,10 +782,7 @@ pub async fn handle_list_accessible_secret_groups(
         })
         .collect();
 
-    AccessResponse::AccessibleSecretGroupsPage(IpcPage {
-        items: entries,
-        has_more,
-    })
+    AccessResponse::AccessibleSecretGroupsPage(shared::ipc::page_that_fits(entries, has_more))
 }
 
 /// Unit check before revealing one secret's value.

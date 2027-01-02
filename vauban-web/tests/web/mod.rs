@@ -17,6 +17,7 @@ pub mod account_pages_test;
 pub mod accounts_lifecycle_e2e_test;
 pub mod announced_actions_e2e_test;
 pub mod apikey_create_form_pins_test;
+pub mod approval_limits_e2e_test;
 pub mod asset_irreversible_delete_test;
 pub mod asset_list_identity_battle_test;
 pub mod asset_list_identity_invariants_test;

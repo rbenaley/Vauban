@@ -149,7 +149,7 @@ pub async fn open_mcp_session(
         .await
         .map_err(|e| AppError::Internal(anyhow::anyhow!("DB error: {e}")))?;
     // "Require approval" on the rule: read before any row or token.
-    let gate = approval(&mut conn, user_id, asset.id, access_result.require_approval).await;
+    let gate = approval(&mut conn, user_id, asset.id, access_result.require_approval).await?;
     if gate == ApprovalGate::RequestNeeded {
         return Err(AppError::Authorization(APPROVAL_REQUIRED_MESSAGE.into()));
     }
@@ -229,7 +229,9 @@ pub async fn open_mcp_session(
         tunnel_target_addr: None,
         connected_at: Some(connected_at),
     };
-    insert_opening_visit(&state, &mut conn, &new_session, granted_by).await?;
+    insert_opening_visit(&state, &mut conn, &new_session, granted_by)
+        .await?
+        .map_err(|denied| AppError::TooManyRequests(denied.message))?;
     // Given back before the proxy opens the visit (see `open_on_proxy`).
     drop(conn);
 

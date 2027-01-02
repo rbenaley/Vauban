@@ -434,6 +434,7 @@ fn main_loop(
 
         if ready_indices.is_empty() {
             idle_sweep.turn(state.rt.as_ref(), state.db_pool.as_ref());
+            background_turn(state.rt.as_ref());
             continue;
         }
 
@@ -484,6 +485,18 @@ fn main_loop(
                 }
             }
         }
+    }
+}
+
+/// How long the background tasks may run each second without a request.
+const BACKGROUND_TURN: std::time::Duration = std::time::Duration::from_millis(20);
+
+/// Let the background tasks of the runtime move on. They only do while it is
+/// driven: on a quiet bastion nothing else drives it, and the alert about a
+/// single administrator would wait for the next request.
+fn background_turn(rt: Option<&tokio::runtime::Runtime>) {
+    if let Some(rt) = rt {
+        rt.block_on(async { tokio::time::sleep(BACKGROUND_TURN).await });
     }
 }
 
@@ -827,6 +840,37 @@ fn handle_control(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A background task moves on although nobody asks anything.
+    #[test]
+    fn background_tasks_run_while_nothing_is_asked() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let ran = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = ran.clone();
+        let period = std::time::Duration::from_millis(5);
+        shared::tasks::spawn_periodic(rt.handle(), "test", period, move || {
+            let ran = seen.clone();
+            async move {
+                ran.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        });
+        for _ in 0..3 {
+            background_turn(Some(&rt));
+        }
+        assert!(ran.load(std::sync::atomic::Ordering::SeqCst) > 0);
+        background_turn(None);
+        // The main loop gives the turn, and only when it has nothing to serve.
+        let main_loop = include_str!("main.rs");
+        let idle = main_loop
+            .split("if ready_indices.is_empty() {")
+            .nth(1)
+            .and_then(|rest| rest.split("continue;").next())
+            .expect("idle branch");
+        assert!(idle.contains("background_turn("));
+    }
 
     // ==================== Helpers ====================
 

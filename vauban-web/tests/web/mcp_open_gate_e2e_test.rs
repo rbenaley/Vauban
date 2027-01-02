@@ -1202,9 +1202,9 @@ async fn attack_a_refused_open_never_stays_active() {
     test_db::cleanup(&mut conn).await;
 }
 
-/// Attack: the write of a visit's row is abandoned and PostgreSQL lands it
-/// after the first look, which found nothing: it is looked for again, and
-/// ended.
+/// Attack: the write of a visit's row is abandoned. What PostgreSQL had not
+/// committed is undone; a row that lands all the same after the first look,
+/// which found nothing, is looked for again, and ended.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial]
 async fn attack_a_row_that_lands_after_the_first_look_does_not_stay_open() {
@@ -1258,8 +1258,14 @@ async fn attack_a_row_that_lands_after_the_first_look_does_not_stay_open() {
         600,
     )))
     .await;
-    assert_eq!(rows_of(&mut conn, user.user.id).await, 0, "not there yet");
     hold.commit().await;
+    assert_eq!(rows_of(&mut conn, user.user.id).await, 0, "undone");
+    // As a commit whose answer was lost would.
+    diesel::insert_into(proxy_sessions::table)
+        .values(&visit)
+        .execute(&mut conn)
+        .await
+        .unwrap();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     loop {
         let row: Option<(String, Option<String>)> = proxy_sessions::table
@@ -1278,10 +1284,9 @@ async fn attack_a_row_that_lands_after_the_first_look_does_not_stay_open() {
     test_db::cleanup(&mut conn).await;
 }
 
-/// The caller leaves, or the database cuts the link, while the row of the
-/// visit is being written: PostgreSQL goes on with it, and nobody opens the
-/// visit. The row is ended and the proxy told. A write PostgreSQL refused
-/// left no row: there is nothing to end.
+/// The caller leaves while the row of the visit is being written: nobody
+/// opens the visit, no row stays open, and the proxy is told. A write
+/// PostgreSQL refused left no row either, and there is nothing to tell.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial]
 async fn attack_a_visit_whose_insert_answer_is_lost_does_not_stay_open() {
@@ -1315,6 +1320,7 @@ async fn attack_a_visit_whose_insert_answer_is_lost_does_not_stay_open() {
         hold.commit().await;
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         loop {
+            let seen = abandoned(terminates(&proxy.received().await));
             let rows: Vec<(String, Option<String>)> = proxy_sessions::table
                 .filter(proxy_sessions::user_id.eq(user.user.id))
                 .select((proxy_sessions::status, proxy_sessions::termination_reason))
@@ -1322,13 +1328,15 @@ async fn attack_a_visit_whose_insert_answer_is_lost_does_not_stay_open() {
                 .await
                 .unwrap();
             let ended = ("terminated".to_string(), Some("open_abandoned".to_string()));
-            if rows.len() == n && rows.iter().all(|r| *r == ended) {
+            if seen >= n && rows.iter().all(|r| *r == ended) {
                 break;
             }
             assert!(std::time::Instant::now() < deadline, "web {web}: {rows:?}");
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
     }
+    // Past the last look for a row that is not there.
+    tokio::time::sleep(vauban_web::waits::wait(std::time::Duration::from_secs(6))).await;
     let before = abandoned(terminates(&proxy.received().await));
     assert!(before >= 2, "the proxy is told of both");
 
@@ -1338,7 +1346,7 @@ async fn attack_a_visit_whose_insert_answer_is_lost_does_not_stay_open() {
         hold.commit().await;
     });
     assert_eq!(resp.status_code().as_u16(), 500, "{}", resp.text());
-    assert_eq!(rows_of(&mut conn, user.user.id).await, 2, "no third row");
+    assert_eq!(rows_of(&mut conn, user.user.id).await, 0, "no row");
     assert_eq!(abandoned(terminates(&proxy.received().await)), before);
     test_db::cleanup(&mut conn).await;
 }

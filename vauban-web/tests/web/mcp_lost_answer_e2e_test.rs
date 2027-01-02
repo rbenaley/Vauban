@@ -1856,12 +1856,12 @@ async fn attack_a_grant_revoked_during_an_outage_still_ends_its_visits() {
         (
             "revoke",
             "\"session_type\" = $3",
-            "open MCP visits end as soon as it does",
+            "open sessions end as soon as it does",
         ),
         (
             "duration",
             "UPDATE proxy_sessions v",
-            "open MCP visits follow as soon as it does",
+            "open sessions follow as soon as it does",
         ),
     ] {
         test_db::cleanup(&mut conn).await;
@@ -1869,8 +1869,20 @@ async fn attack_a_grant_revoked_during_an_outage_still_ends_its_visits() {
         let asset = mcp_asset(app, f.ag_id, catalogue(&["read"], true)).await;
         let owner = crate::fixtures::create_simple_user(&mut conn, &unique_name("la_owner")).await;
         crate::fixtures::setup_approval_rule(&mut conn, owner, asset.id).await;
+        diesel::sql_query(format!(
+            "UPDATE access_rules SET allowed_protocols = ARRAY['mcp'] WHERE user_group_id IN \
+             (SELECT group_id FROM user_groups WHERE user_id = {owner})"
+        ))
+        .execute(&mut conn)
+        .await
+        .unwrap();
         let grant =
             crate::fixtures::create_approved_session(&mut conn, owner, asset.id, Some(7200)).await;
+        diesel::update(proxy_sessions::table.filter(proxy_sessions::uuid.eq(grant)))
+            .set(proxy_sessions::session_type.eq("mcp"))
+            .execute(&mut conn)
+            .await
+            .unwrap();
         let mut visits = Vec::new();
         for (kind, later) in [("mcp", 0), ("mcp", 60), ("ssh", 0)] {
             let (id, visit) = crate::fixtures::create_test_session_with_uuid(
@@ -1926,12 +1938,15 @@ async fn attack_a_grant_revoked_during_an_outage_still_ends_its_visits() {
         };
         if step == "revoke" {
             assert_eq!(rows[1].0, "active", "opened since the revocation");
-            assert_eq!(rows[2].0, "terminated", "SSH, at once");
+            assert_eq!(rows[2].0, "active", "another protocol");
         } else {
             assert!(
-                rows.iter().all(|r| r.0 == "active" && r.1 == rows[0].1),
+                rows[..2]
+                    .iter()
+                    .all(|r| r.0 == "active" && r.1 == rows[0].1),
                 "{rows:?}"
             );
+            assert_eq!(rows[2], ("active".to_string(), None), "another protocol");
         }
     }
     test_db::cleanup(&mut conn).await;

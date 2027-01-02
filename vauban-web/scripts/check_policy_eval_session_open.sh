@@ -9,7 +9,7 @@
 #    trip; constraints come from SessionTokenIssued).
 # 2. A second issue_session_token after INSERT (back to 3 evals with
 #    AccessGuard).
-# 3. issue_session_token moves after insert_into(proxy_sessions).
+# 3. issue_session_token moves after session_limits::insert_admitted.
 # 4. handle_issue_session_token stops propagating MFA/JIT/duration into
 #    SessionTokenIssued.
 # 5. submit_access_request loses can_access_asset (orthogonal path).
@@ -85,12 +85,12 @@ check_connect_handler() {
 
     local mint_line insert_line
     mint_line="$(line_of_first "$file" '.issue_session_token(')"
-    insert_line="$(line_of_first "$file" 'insert_into(proxy_sessions')"
+    insert_line="$(line_of_first "$file" 'session_limits::insert_admitted(')"
     if [[ -z "$mint_line" || -z "$insert_line" ]]; then
-        echo "[lint] ${label}: must call issue_session_token and insert_into(proxy_sessions)" >&2
+        echo "[lint] ${label}: must call issue_session_token and session_limits::insert_admitted" >&2
         errors=1
     elif [[ "$mint_line" -ge "$insert_line" ]]; then
-        echo "[lint] ${label}: issue_session_token must run BEFORE insert_into(proxy_sessions) (mint=${mint_line} insert=${insert_line})" >&2
+        echo "[lint] ${label}: issue_session_token must run BEFORE session_limits::insert_admitted (mint=${mint_line} insert=${insert_line})" >&2
         errors=1
     fi
 }

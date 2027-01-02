@@ -1973,6 +1973,8 @@ pub enum ApprovalDenyReason {
     /// The requester account has been disabled, soft-deleted, or
     /// otherwise made ineligible.
     RequesterDisabled,
+    /// The duration is over what the access rule allows now.
+    DurationOverMaximum,
 }
 
 impl ApprovalDenyReason {
@@ -1991,6 +1993,9 @@ impl ApprovalDenyReason {
                 "The underlying access rule no longer requires approval"
             }
             Self::RequesterDisabled => "The requester account is no longer active",
+            Self::DurationOverMaximum => {
+                "This duration is longer than the access rule allows: choose a shorter one"
+            }
         }
     }
 }

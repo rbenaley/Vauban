@@ -29,7 +29,7 @@ proptest! {
             name
         );
         let mint = mint.expect("checked");
-        let insert = src.find("insert_into(proxy_sessions");
+        let insert = src.find("session_limits::insert_admitted(");
         prop_assert!(
             insert.is_some(),
             "{}: missing proxy_sessions insert",

@@ -11,7 +11,7 @@
 use std::path::{Path, PathBuf};
 
 /// Shared seams that end or tighten live sessions in DB **and** proxy.
-const SEAMS: [&str; 13] = [
+const SEAMS: [&str; 12] = [
     "terminate_live_session",
     "api::sessions::terminate_session(",
     "terminate_open_sessions_on_asset",
@@ -22,7 +22,6 @@ const SEAMS: [&str; 13] = [
     "revoke_sessions_for_tool_disapproval",
     "deactivate_user(",
     "after_api_key_invalidated(",
-    "cascade_terminate_grant_sessions(",
     "revoke_visits_of_grant(",
     "change.end_covered(",
 ];
@@ -246,6 +245,14 @@ fn every_cutting_event_calls_a_shared_seam() {
         let body = fn_body(prod(&src), func).unwrap_or_else(|| {
             panic!("{file}: `{func}` ({what}) not found; update CUTTING_EVENTS")
         });
+        // The four decisions on a request are one function, which ends what
+        // a revocation takes away with the decision itself.
+        let decides = body.contains("dispatch_approval_decision(");
+        let body = if decides {
+            fn_body(prod(&src), "dispatch_approval_decision").expect("decision")
+        } else {
+            body
+        };
         assert!(
             reaches_a_seam(body),
             "{file}::{func} ({what}) takes access away but never tells the proxies; \

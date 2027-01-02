@@ -1927,7 +1927,9 @@ pub(crate) async fn fetch_session_list_data(
 /// Transition a proxy session from `connecting` to `active`.
 ///
 /// Sets `connected_at` to now and computes `expires_at` from `max_session_duration`
-/// when present, enabling the cleanup task to enforce session time limits.
+/// when present, enabling the cleanup task to enforce session time limits. An
+/// `expires_at` written at the opening is the end of the approval: it is kept
+/// when it comes first.
 ///
 /// The `UPDATE` is filtered on `status = 'connecting'`, so it applies
 /// exactly once per session. A later socket on an already `active` row
@@ -1954,15 +1956,26 @@ pub async fn activate_proxy_session(state: &AppState, session_id: &str) {
     use crate::schema::proxy_sessions::dsl;
     let now = chrono::Utc::now();
 
-    let max_dur: Option<i32> = dsl::proxy_sessions
+    type Limits = (Option<i32>, Option<chrono::DateTime<chrono::Utc>>);
+    let (max_dur, approval_ends): Limits = match dsl::proxy_sessions
         .filter(dsl::uuid.eq(session_uuid))
-        .select(dsl::max_session_duration)
+        .select((dsl::max_session_duration, dsl::expires_at))
         .first(&mut conn)
         .await
-        .ok()
-        .flatten();
+    {
+        Ok(limits) => limits,
+        Err(e) => {
+            warn!(session_id = %session_id, error = %e, "Failed to read the limits of a session");
+            return;
+        }
+    };
 
-    let expires = max_dur.map(|secs| now + chrono::Duration::seconds(secs as i64));
+    // Its own duration counts from now, never past the end of its approval.
+    let by_duration = max_dur.map(|secs| now + chrono::Duration::seconds(i64::from(secs)));
+    let expires = match (by_duration, approval_ends) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    };
 
     match diesel::update(
         dsl::proxy_sessions

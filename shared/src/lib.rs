@@ -33,6 +33,8 @@ pub mod log_line;
 #[cfg(feature = "json-redact")]
 pub mod mcp_args_view;
 pub mod messages;
+#[cfg(feature = "opening-notes")]
+pub mod opening_notes;
 pub mod pipe_store;
 pub mod pipe_writer;
 pub mod privdrop;

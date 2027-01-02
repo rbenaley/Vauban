@@ -8,7 +8,8 @@
 > [Vauban_IAM_Architecture_EN(1.1).md](Vauban_IAM_Architecture_EN(1.1).md).
 >
 > **Amended 1 January 2027:** locks, codes, keys, closed accounts and what is
-> withheld from the directory. See §17.
+> withheld from the directory (§17); how long a session opened under an
+> approval lasts, and what ends it (§15.10).
 >
 > **Amended 26 December 2026 (crates 0.9.68):** the `admin` and
 > `provision` scopes of an API key are issued behind the permissions
@@ -2657,6 +2658,7 @@ JIT access adds an approval workflow to the instance-level access control descri
 | 5b. Duration exceeded | Cleanup task detects `expires_at <= now()` | `terminated` | preserved | preserved |
 | 5c. Admin termination | Staff terminates session via UI | `terminated` | preserved | preserved |
 | 6. Request expired | Pending request older than 24h (TTL) | `expired` | NULL | NULL |
+| 7. Request cancelled | Its author takes it back before any decision | `cancelled` | NULL | NULL |
 
 ### 15.3 Duration Source and Resolution
 
@@ -2671,7 +2673,7 @@ This value flows through the system as follows:
 1. **Access rule** (`access_rules.max_session_duration`) -- source of truth
 2. **Access check result** (`AccessCheckResult.max_session_duration`) -- resolved minimum
 3. **Pending session** (`proxy_sessions.max_session_duration`) -- stored at request time
-4. **Active session** (`proxy_sessions.expires_at`) -- computed at activation as `connected_at + max_session_duration`
+4. **Active session** (`proxy_sessions.expires_at`) -- computed at activation as `connected_at + max_session_duration`, and never past the end of the approval (15.10)
 
 If no rule specifies a duration (all values are NULL), the session has no time limit.
 
@@ -2778,7 +2780,7 @@ The approval form (`/sessions/approvals` and `/sessions/approvals/{uuid}`) inclu
 When submitted:
 
 1. If both fields are empty, the existing `max_session_duration` is preserved unchanged.
-2. If a value is provided, it is converted to seconds and written to `proxy_sessions.max_session_duration`, replacing the original value from the access rule.
+2. If a value is provided, it is converted to seconds and written to `proxy_sessions.max_session_duration`, replacing the original value from the access rule. It is refused when it is longer than the rules in force allow for this protocol; the same holds when the duration of a grant is changed later. A value copied from a rule that was shortened since is shortened too.
 
 #### Priority Chain
 
@@ -2909,6 +2911,33 @@ If a deployment has fewer than two administrators, SoD becomes structurally impo
 A read-only `/audit/approvals` page renders `approval_audit_log` with pagination and filters on actor, requester, asset, decision and date range. The page is admin-only via Casbin and explicitly states that the table is append-only and snapshot-frozen, so what is rendered is what existed at decision time, not what exists today.
 
 For deeper analysis or export, see [`docs/runbooks/approval_audit.md`](../runbooks/approval_audit.md).
+
+### 15.10 A Grant and the Sessions it Opens
+
+The same for every protocol:
+
+- A session opened under an approval ends at the earlier of its own duration,
+  counted from its connection, and the end of the approval.
+- It notes what it was opened with in `proxy_sessions.metadata`: what the rule
+  asked for (`mcp_rule_asks`), the limit of the rule when an approver gave a
+  duration (`mcp_rule_cap_secs`), and the grant (`mcp_grant`). MCP came first;
+  the names stayed.
+- The recheck compares the rule of now with these notes, from its first pass. A
+  second factor or an approval that became mandatory since ends the session. A
+  rule stricter than it was shortens it. A cut that fails is tried again at the
+  next pass.
+- Revoking a grant ends the sessions opened under it, and those only: an
+  approval is for one protocol. Shortening it brings their end forward. When the
+  database does not answer, both are tried again until they are done, and the
+  page says that they are not yet.
+- The number of open sessions is counted with the insertion of the new one,
+  under a lock of its user and its asset: openings at the same time do not pass
+  a quota.
+
+A database that does not answer is never "not found" nor "access revoked": the
+decision, the rule or the session stays as it is, and the page says so. A live
+session is ended after three rechecks without an answer, as
+`access_unreachable`.
 
 ---
 

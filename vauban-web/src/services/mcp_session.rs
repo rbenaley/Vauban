@@ -18,9 +18,10 @@ use crate::models::asset::{Asset, AssetType};
 use crate::models::session::SessionType;
 use crate::schema::{access_rules, asset_asset_groups, asset_groups, user_groups};
 use crate::services::access_request::{
-    APPROVAL_REQUIRED_MESSAGE, ApprovalGate, approval_gate, find_approved_grant,
+    APPROVAL_REQUIRED_MESSAGE, APPROVAL_UNREAD, ApprovalGate, approval_gate, find_approved_grant,
 };
 use crate::services::mcp_discover::{catalog_from_asset, tool_constraints_json_for_asset};
+use crate::services::session_limits::LimitDenied;
 use base64::Engine;
 use chrono::{DateTime, Utc};
 use diesel::OptionalExtension;
@@ -311,15 +312,15 @@ pub const META_UPSTREAM: &str = "mcp_upstream";
 /// Key of `proxy_sessions.metadata`, on a visit whose approver granted a
 /// duration: the longest visit its access rule allowed then, in seconds
 /// (0: no limit).
-pub const META_RULE_CAP: &str = "mcp_rule_cap_secs";
+pub use shared::opening_notes::META_RULE_CAP;
 
 /// Key of `proxy_sessions.metadata`: what the access rule asked for, and
 /// got, when the visit opened ([`RuleAsks`]).
-pub const META_RULE_ASKS: &str = "mcp_rule_asks";
+pub use shared::opening_notes::META_RULE_ASKS;
 
 /// Key of `proxy_sessions.metadata`: the access grant a visit was opened
 /// under ([`NotedGrant`]).
-pub const META_GRANT: &str = "mcp_grant";
+pub use shared::opening_notes::META_GRANT;
 
 /// The access grant of a visit, and the duration it gave then: the recheck
 /// ends the visit when that grant is revoked, and shortens it when the grant
@@ -438,19 +439,13 @@ pub fn visit_metadata(
     asks: RuleAsks,
     grant: Option<NotedGrant>,
 ) -> serde_json::Value {
-    let mut meta = serde_json::json!({
-        "mcp_protocol_versions": MCP_PROTOCOL_VERSIONS,
-        META_UPSTREAM: McpUpstreamIdentity::of_asset(asset).digest(),
-        META_RULE_ASKS: asks.noted(),
-    });
+    let uuid = grant.map(|grant| grant.uuid.to_string());
+    let grant = uuid.as_deref().zip(grant.map(|grant| grant.secs));
+    let mut meta = shared::opening_notes::opening_notes((asks.mfa, asks.approval), rule_cap, grant);
+    meta["mcp_protocol_versions"] = serde_json::json!(MCP_PROTOCOL_VERSIONS);
+    meta[META_UPSTREAM] = McpUpstreamIdentity::of_asset(asset).digest().into();
     if let Some(key) = api_key_id {
         meta["api_key_id"] = key.into();
-    }
-    if let Some(grant) = grant {
-        meta[META_GRANT] = serde_json::json!({ "uuid": grant.uuid, "secs": grant.secs });
-    }
-    if let Some(cap) = rule_cap {
-        meta[META_RULE_CAP] = cap.filter(|c| *c > 0).unwrap_or(0).into();
     }
     meta
 }
@@ -567,18 +562,24 @@ pub async fn approval(
     user_id: i32,
     asset_id: i32,
     require_approval: bool,
-) -> ApprovalGate {
+) -> AppResult<ApprovalGate> {
     let grant = if require_approval {
-        find_approved_grant(conn, user_id, asset_id, SessionType::Mcp, Utc::now()).await
+        find_approved_grant(conn, user_id, asset_id, SessionType::Mcp, Utc::now())
+            .await
+            .map_err(|e| AppError::Unavailable {
+                sentence: APPROVAL_UNREAD,
+                cause: format!("approval of an MCP open: {e}"),
+            })?
     } else {
         None
     };
-    approval_gate(require_approval, grant)
+    Ok(approval_gate(require_approval, grant))
 }
 
 /// What a visit opened under `gate` lasts at most and says: the duration
-/// the approver granted, else the rule's, and the justification the
-/// approver read, else the one given at the open.
+/// the approver granted, never past the end of the approval, else the
+/// rule's, and the justification the approver read, else the one given at
+/// the open.
 pub fn under_approval(
     gate: ApprovalGate,
     rule_cap_secs: Option<i32>,
@@ -586,7 +587,7 @@ pub fn under_approval(
 ) -> (Option<i32>, String) {
     match gate {
         ApprovalGate::Granted(grant) => (
-            grant.max_session_duration.or(rule_cap_secs),
+            grant.session_secs(Utc::now()).or(rule_cap_secs),
             grant.justification.unwrap_or(justification),
         ),
         ApprovalGate::NotRequired | ApprovalGate::RequestNeeded => (rule_cap_secs, justification),
@@ -622,22 +623,18 @@ pub async fn insert_opening_visit(
     conn: &mut diesel_async::AsyncPgConnection,
     visit: &crate::models::session::NewProxySession,
     granted_by: Option<i32>,
-) -> diesel::QueryResult<usize> {
-    use crate::schema::proxy_sessions;
+) -> AppResult<Result<(), LimitDenied>> {
     let writing = OpenInProgress {
         state: state.clone(),
         session_uuid: visit.uuid,
         answered: false,
         written: false,
     };
-    let written = diesel::insert_into(proxy_sessions::table)
-        .values((visit, proxy_sessions::approved_by_id.eq(granted_by)))
-        .execute(conn)
-        .await;
+    let written = super::session_limits::insert_admitted(state, conn, visit, granted_by).await;
     if !matches!(&written, Err(e) if super::mcp_lost_answer::answer_lost(e)) {
         writing.answered();
     }
-    written
+    written.map_err(AppError::Database)
 }
 
 /// Drop the row of a visit that never opened ([`open_on_proxy`] does it). A row something ended
@@ -1049,11 +1046,11 @@ async fn open_via_ipc(
             .get()
             .await
             .map_err(|e| AppError::Internal(anyhow::anyhow!("DB pool: {e}")))?;
-        let Some(grant) = NotedGrant::of(&approval(&mut conn, user_id, asset.id, true).await)
+        let ApprovalGate::Granted(grant) = approval(&mut conn, user_id, asset.id, true).await?
         else {
             return Err(AppError::Authorization(APPROVAL_REQUIRED_MESSAGE.into()));
         };
-        granted_secs = grant.secs;
+        granted_secs = grant.session_secs(connected_at);
     }
 
     // Access is the source of truth for the tool whitelist.
@@ -1386,6 +1383,7 @@ mod tests {
             max_session_duration: duration,
             justification: justification.map(str::to_string),
             approved_by_id: Some(7),
+            expires_at: None,
         })
     }
 

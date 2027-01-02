@@ -146,8 +146,8 @@ async fn e2e_revoke_blocks_new_sessions_and_terminates_live() {
     let grant_uuid = create_approved_session(&mut conn, user_id, asset_id, Some(3600)).await;
     let live_ssh = seed_live_session(&mut conn, user_id, asset_id, "ssh", "active", None).await;
     let live_rdp = seed_live_session(&mut conn, user_id, asset_id, "rdp", "connecting", None).await;
-    let paused_mcp =
-        seed_live_session(&mut conn, user_id, asset_id, "mcp", "suspended", None).await;
+    let paused_ssh =
+        seed_live_session(&mut conn, user_id, asset_id, "ssh", "suspended", None).await;
 
     assert!(
         connect_lookup(&mut conn, user_id, asset_id).await.is_some(),
@@ -209,14 +209,14 @@ async fn e2e_revoke_blocks_new_sessions_and_terminates_live() {
         "live SSH session must be cascade-terminated"
     );
     assert_eq!(
-        session_status(&mut conn, live_rdp).await,
+        session_status(&mut conn, paused_ssh).await,
         "terminated",
-        "live RDP session must be cascade-terminated"
+        "a suspended session can be resumed, so the cascade cuts it too"
     );
     assert_eq!(
-        session_status(&mut conn, paused_mcp).await,
-        "terminated",
-        "a suspended MCP session can be resumed, so the cascade cuts it too"
+        session_status(&mut conn, live_rdp).await,
+        "connecting",
+        "an approval is for one protocol: this session was not opened under it"
     );
 
     // Audit: an append-only `revoke` row landed.

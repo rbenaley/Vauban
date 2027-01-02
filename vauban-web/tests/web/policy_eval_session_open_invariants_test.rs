@@ -25,12 +25,12 @@ fn assert_mint_before_insert(name: &str, src: &str) {
         .find(".issue_session_token(")
         .unwrap_or_else(|| panic!("{name}: must call issue_session_token"));
     let insert = src
-        .find("insert_into(proxy_sessions")
+        .find("session_limits::insert_admitted(")
         .unwrap_or_else(|| panic!("{name}: must INSERT proxy_sessions"));
     assert!(
         mint < insert,
         "{name}: issue_session_token (byte {mint}) must precede \
-         insert_into(proxy_sessions) (byte {insert})"
+         session_limits::insert_admitted (byte {insert})"
     );
     let count = src.matches(".issue_session_token(").count();
     assert_eq!(

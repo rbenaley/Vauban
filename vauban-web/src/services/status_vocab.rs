@@ -67,6 +67,7 @@ pub const SESSION_HISTORY: StatusVocab = StatusVocab {
         ("approved", "Approved"),
         ("rejected", "Rejected"),
         ("revoked", "Revoked"),
+        ("cancelled", "Cancelled"),
     ],
 };
 
@@ -110,6 +111,7 @@ pub const APPROVAL: StatusVocab = StatusVocab {
         ("approved", "Approved"),
         ("rejected", "Rejected"),
         ("revoked", "Revoked"),
+        ("cancelled", "Cancelled"),
         ("expired", "Expired"),
         ("orphaned", "Orphaned"),
     ],
@@ -123,6 +125,7 @@ pub const MY_REQUESTS: StatusVocab = StatusVocab {
         ("approved", "Approved"),
         ("rejected", "Rejected"),
         ("revoked", "Revoked"),
+        ("cancelled", "Cancelled"),
         ("expired", "Expired"),
         ("active", "Connected"),
         ("disconnected", "Completed"),

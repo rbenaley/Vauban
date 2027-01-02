@@ -344,9 +344,9 @@ pub async fn secret_group_detail(
 
     let info = match state.access_client.get_secret_group(&uuid_str).await {
         Ok(i) => i,
-        Err(_) => {
+        Err(e) => {
             return flash_redirect(
-                flash.error("Secret group not found"),
+                flash.error(crate::error::gone_or_unread(&e, "Secret group not found")),
                 "/vault/secrets/groups",
             );
         }
@@ -476,9 +476,9 @@ pub async fn secret_group_edit(
 
     let info = match state.access_client.get_secret_group(&uuid_str).await {
         Ok(i) => i,
-        Err(_) => {
+        Err(e) => {
             return flash_redirect(
-                flash.error("Secret group not found"),
+                flash.error(crate::error::gone_or_unread(&e, "Secret group not found")),
                 "/vault/secrets/groups",
             );
         }
@@ -795,9 +795,12 @@ pub async fn secret_group_add_secret(
         .await
     {
         Ok(id) => id,
-        Err(_) => {
+        Err(e) => {
             return flash_redirect(
-                flash.error("Secret group not found"),
+                flash.error(crate::error::row_gone_or_unread(
+                    &e,
+                    "Secret group not found",
+                )),
                 "/vault/secrets/groups",
             );
         }
@@ -809,8 +812,11 @@ pub async fn secret_group_add_secret(
         .await
     {
         Ok(id) => id,
-        Err(_) => {
-            return flash_redirect(flash.error("Secret not found"), &detail_url);
+        Err(e) => {
+            return flash_redirect(
+                flash.error(crate::error::row_gone_or_unread(&e, "Secret not found")),
+                &detail_url,
+            );
         }
     };
 

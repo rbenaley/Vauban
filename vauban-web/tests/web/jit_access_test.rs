@@ -617,7 +617,7 @@ async fn test_cancel_own_pending_request() {
             .first(&mut conn)
             .await
     );
-    assert_eq!(new_status, "expired");
+    assert_eq!(new_status, "cancelled");
 }
 
 #[tokio::test]
@@ -2547,7 +2547,7 @@ async fn test_cancel_request_updates_pending_count() {
             .first(&mut conn)
             .await
     );
-    assert_eq!(db_status, "expired");
+    assert_eq!(db_status, "cancelled");
 
     let count_after: i64 = unwrap_ok!(
         proxy_sessions::table

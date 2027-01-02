@@ -1968,7 +1968,9 @@ pub async fn mfa_verify_page(
         .select(crate::schema::users::mfa_enabled)
         .first::<bool>(&mut conn)
         .await
-        .map_err(|_| AppError::Auth("User not found".to_string()))?;
+        .map_err(crate::error::missing_row(AppError::Auth(
+            "User not found".to_string(),
+        )))?;
 
     if !user_mfa_enabled {
         return Ok(Redirect::to("/mfa/setup").into_response());

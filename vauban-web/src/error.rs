@@ -259,9 +259,72 @@ pub fn htmx_error_response(
     (status, axum::response::Html(html_error_fragment(message)))
 }
 
+/// Said when the database, or the service that reads it, did not answer: a
+/// row that did not come is then not said to be missing.
+pub const NOT_READ: &str = "The database did not answer: nothing was done. Try again.";
+
+/// What a page says of a row it needs and does not have: `gone` when there is
+/// none, [`NOT_READ`] when nobody could tell.
+#[must_use]
+pub fn gone_or_unread(error: &AppError, gone: &'static str) -> &'static str {
+    match error {
+        AppError::Database(diesel::result::Error::NotFound) => gone,
+        AppError::Ipc(said) if said.to_lowercase().contains("not found") => gone,
+        AppError::Database(_)
+        | AppError::Internal(_)
+        | AppError::Ipc(_)
+        | AppError::Unavailable { .. } => NOT_READ,
+        _ => gone,
+    }
+}
+
+/// As [`gone_or_unread`], of a query.
+#[must_use]
+pub fn row_gone_or_unread(error: &diesel::result::Error, gone: &'static str) -> &'static str {
+    match error {
+        diesel::result::Error::NotFound => gone,
+        _ => NOT_READ,
+    }
+}
+
+/// The error of a request whose caller, or a row it names, is not there
+/// (`gone`), or could not be read.
+pub fn missing_row(gone: AppError) -> impl FnOnce(diesel::result::Error) -> AppError {
+    move |error| match error {
+        diesel::result::Error::NotFound => gone,
+        error => AppError::Database(error),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Only what is not there is said missing.
+    #[test]
+    fn attack_an_unread_row_is_not_said_missing() {
+        use diesel::result::{DatabaseErrorKind, Error};
+        let down =
+            || Error::DatabaseError(DatabaseErrorKind::ClosedConnection, Box::new(String::new()));
+        assert_eq!(row_gone_or_unread(&Error::NotFound, "gone"), "gone");
+        assert_eq!(row_gone_or_unread(&down(), "gone"), NOT_READ);
+        for (error, want) in [
+            (AppError::Ipc("Group not found".into()), "gone"),
+            (AppError::Ipc("Group could not be read: x".into()), NOT_READ),
+            (AppError::Ipc("timeout".into()), NOT_READ),
+            (AppError::Database(Error::NotFound), "gone"),
+            (AppError::Database(down()), NOT_READ),
+            (AppError::NotFound("x".into()), "gone"),
+        ] {
+            assert_eq!(gone_or_unread(&error, "gone"), want, "{error:?}");
+        }
+        let gone = || AppError::NotFound("User not found".into());
+        assert!(matches!(
+            missing_row(gone())(Error::NotFound),
+            AppError::NotFound(_)
+        ));
+        assert!(matches!(missing_row(gone())(down()), AppError::Database(_)));
+    }
 
     #[test]
     fn attack_a_refused_value_is_not_in_the_validation_message() {

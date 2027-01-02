@@ -85,6 +85,8 @@ pub enum RuleToolsError {
     Changed,
     /// Its dates or its duration make no sense.
     Refused(&'static str),
+    /// The group still has this many members.
+    HasMembers(i64),
     Db(diesel::result::Error),
 }
 
@@ -104,6 +106,7 @@ impl std::fmt::Display for RuleToolsError {
             ),
             Self::Changed => f.write_str(shared::mcp_policy::RULE_CHANGED_SINCE),
             Self::Refused(why) => f.write_str(why),
+            Self::HasMembers(n) => write!(f, "{n} member(s) left; remove them first"),
             Self::Db(e) => write!(f, "{e}"),
         }
     }

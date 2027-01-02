@@ -91,7 +91,9 @@ pub async fn list_assets(
             .select(crate::schema::users::id)
             .first(&mut conn)
             .await
-            .map_err(|_| AppError::Authorization("User not found".to_string()))?;
+            .map_err(crate::error::missing_row(AppError::Authorization(
+                "User not found".to_string(),
+            )))?;
 
         drop(conn);
         let accessible_ids = crate::services::access::list_accessible_asset_ids(

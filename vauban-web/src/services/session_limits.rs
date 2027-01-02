@@ -101,6 +101,108 @@ pub async fn count_live_for_asset(conn: &mut AsyncPgConnection, asset_id: i32) -
         .map_err(AppError::Database)
 }
 
+/// Classes of the advisory locks [`insert_admitted`] takes, one per user and
+/// one per asset ("VU", "VA").
+const LOCK_USER: i32 = 0x5655;
+const LOCK_ASSET: i32 = 0x5641;
+
+/// Insert the row of a session, if the quotas still allow it. Counted and
+/// inserted in one transaction, under a lock of the user then of the asset:
+/// of two openings at the same time, one counts the other. The quotas of
+/// [`enforce_session_creation`] are read earlier, to refuse early.
+pub async fn insert_admitted(
+    state: &AppState,
+    conn: &mut AsyncPgConnection,
+    new: &crate::models::session::NewProxySession,
+    granted_by: Option<i32>,
+) -> QueryResult<Result<(), LimitDenied>> {
+    use crate::models::session::SessionType;
+    use crate::schema::proxy_sessions as ps;
+    use diesel_async::AsyncConnection;
+    let quotas = &state.config.security;
+    let tunnels = &state.config.industrial.iacs_tunnel;
+    let (per_user, per_asset) = (
+        quotas.max_concurrent_sessions_per_user,
+        quotas.max_concurrent_sessions_per_asset,
+    );
+    let (tunnels_per_user, tunnels_per_ews) = match new.session_type {
+        SessionType::IacsTunnel => (
+            i64::from(tunnels.max_concurrent_per_user),
+            i64::from(tunnels.max_concurrent_per_ews),
+        ),
+        _ => (0, 0),
+    };
+    let (new, user, asset, ews) = (new.clone(), new.user_id, new.asset_id, new.ews_uuid);
+    conn.transaction(|c| {
+        Box::pin(async move {
+            for (class, id) in [(LOCK_USER, user), (LOCK_ASSET, asset)] {
+                diesel::sql_query("SELECT pg_advisory_xact_lock($1, $2)")
+                    .bind::<diesel::sql_types::Integer, _>(class)
+                    .bind::<diesel::sql_types::Integer, _>(id)
+                    .execute(c)
+                    .await?;
+            }
+            let live = || {
+                ps::table
+                    .filter(ps::status.eq_any(LIVE_STATUSES))
+                    .into_boxed()
+            };
+            let open_tunnels = || {
+                ps::table
+                    .filter(ps::session_type.eq(SessionType::IacsTunnel.as_str()))
+                    .filter(ps::status.eq_any(SessionStatus::IACS_OPEN_AS_STR))
+                    .into_boxed()
+            };
+            let asked = [
+                (per_user, live().filter(ps::user_id.eq(user)), USER_FULL),
+                (per_asset, live().filter(ps::asset_id.eq(asset)), ASSET_FULL),
+                (
+                    tunnels_per_user,
+                    open_tunnels().filter(ps::user_id.eq(user)),
+                    USER_TUNNELS_FULL,
+                ),
+                (
+                    tunnels_per_ews,
+                    open_tunnels().filter(ps::ews_uuid.eq(ews)),
+                    EWS_TUNNELS_FULL,
+                ),
+            ];
+            for (quota, counted, message) in asked {
+                if quota <= 0 {
+                    continue;
+                }
+                let open: i64 = counted.count().get_result(c).await?;
+                if open >= quota {
+                    tracing::warn!(
+                        user_id = user,
+                        asset_id = asset,
+                        open,
+                        quota,
+                        message,
+                        "VAU-012: concurrent session quota reached"
+                    );
+                    return Ok(Err(LimitDenied::new(message)));
+                }
+            }
+            diesel::insert_into(ps::table)
+                .values((&new, ps::approved_by_id.eq(granted_by)))
+                .execute(c)
+                .await?;
+            Ok(Ok(()))
+        })
+    })
+    .await
+}
+
+const USER_FULL: &str = "You have reached the maximum number of concurrent sessions. \
+     Disconnect an existing session to open a new one.";
+const ASSET_FULL: &str = "This asset has reached its maximum number of concurrent \
+     sessions. Please try again later.";
+const USER_TUNNELS_FULL: &str = "Maximum concurrent IACS tunnels per user reached. \
+     Disconnect an existing tunnel to open a new one.";
+const EWS_TUNNELS_FULL: &str = "Maximum concurrent IACS tunnels per EWS reached. \
+     Disconnect an existing tunnel to open a new one.";
+
 /// Run the four VAU-012 controls in order. Returns `Ok(())` when the request
 /// may proceed, `Err(LimitDenied)` when any control trips.
 ///
@@ -163,10 +265,7 @@ pub async fn enforce_session_creation(
                 cap = sec.max_concurrent_sessions_per_user,
                 "VAU-012: per-user concurrent session quota exceeded"
             );
-            return Ok(Err(LimitDenied::new(
-                "You have reached the maximum number of concurrent sessions. \
-                 Disconnect an existing session to open a new one.",
-            )));
+            return Ok(Err(LimitDenied::new(USER_FULL)));
         }
     }
 
@@ -180,10 +279,7 @@ pub async fn enforce_session_creation(
                 cap = sec.max_concurrent_sessions_per_asset,
                 "VAU-012: per-asset concurrent session quota exceeded"
             );
-            return Ok(Err(LimitDenied::new(
-                "This asset has reached its maximum number of concurrent \
-                 sessions. Please try again later.",
-            )));
+            return Ok(Err(LimitDenied::new(ASSET_FULL)));
         }
     }
 

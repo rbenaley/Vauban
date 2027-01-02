@@ -1521,7 +1521,7 @@ async fn load_access_rule_by_uuid(
 /// groups undeletable. Every member-count decision MUST go through
 /// this single seam (pinned by
 /// `member_count_sites_go_through_visible_member_count`).
-async fn visible_member_count(
+pub(crate) async fn visible_member_count(
     conn: &mut DbConnection,
     group_id: i32,
 ) -> Result<i64, diesel::result::Error> {
@@ -1561,6 +1561,15 @@ async fn build_vauban_group_info(
         last_synced: last_synced.map(|dt| dt.to_rfc3339()),
         member_count,
     })
+}
+
+/// What to say of a row that did not come: only one that is not there is
+/// said not found. The caller would write in the audit log that it is gone.
+pub(crate) fn missing_or_unread(what: &str, error: &diesel::result::Error) -> String {
+    match error {
+        diesel::result::Error::NotFound => format!("{what} not found"),
+        e => format!("{what} could not be read: {e}"),
+    }
 }
 
 pub(crate) fn parse_uuid(uuid_str: &str) -> Result<Uuid, String> {
@@ -1640,7 +1649,7 @@ async fn iacs_tunnel_rule_includes_asset_type(
     user_id: i32,
     asset_group_ids: &[i32],
     asset_type: &str,
-) -> bool {
+) -> Result<bool, &'static str> {
     use crate::schema::{access_rules, user_groups};
 
     let rows: Vec<Vec<Option<String>>> = match access_rules::table
@@ -1669,13 +1678,13 @@ async fn iacs_tunnel_rule_includes_asset_type(
                 error = %e,
                 "CheckAccessByUuid: db error checking asset_type in granting rule"
             );
-            return false;
+            return Err("checking the industrial rules");
         }
     };
-    rows.into_iter().any(|protos| {
+    Ok(rows.into_iter().any(|protos| {
         let flat: Vec<String> = protos.into_iter().flatten().collect();
         shared::access_guard::rule_grants_asset_type(&flat, asset_type)
-    })
+    }))
 }
 
 /// Defence-in-depth escaper for the protocol literals threaded
@@ -1866,12 +1875,12 @@ async fn handle_check_access_multi(
 /// so that a compromised vauban-web cannot single-handedly authorise an SSH
 /// session.
 ///
-/// Fail-closed semantics: any failure path (UUID parse error, unknown user,
-/// inactive user, deleted asset, asset belonging to no group, DB error)
-/// returns `AccessChecked { allowed: false, ... }` rather than `Error(...)`,
-/// so the proxy can treat the response as a clean denial without having to
-/// distinguish "policy says no" from "infrastructure error". The diagnostic
-/// detail still surfaces in logs at `warn` level.
+/// Fail-closed semantics: what the policy refuses (UUID parse error, unknown,
+/// inactive or deleted user, deleted asset, no rule) is
+/// `AccessChecked { allowed: false, ... }`. What the database could not say
+/// is `Error(...)`, which opens nothing either: the proxies refuse it as a
+/// denial, and the recheck does not take it for a right withdrawn. The
+/// detail is in the logs at `warn` level.
 pub(crate) async fn handle_check_access_by_uuid(
     conn: &mut DbConnection,
     user_uuid: &str,
@@ -1886,13 +1895,10 @@ pub(crate) async fn handle_check_access_by_uuid(
             max_session_duration: None,
         })
     };
-    // The database did not answer: still no access. An MCP visit hears that
-    // access could not tell, never that its right was withdrawn; the other
-    // protocols hear a denial.
-    let unread = |what: &str| match protocol {
-        "mcp" => AccessResponse::Error(format!("access not read: {what}")),
-        _ => denied(),
-    };
+    // The database did not answer: still no access, and the caller hears that
+    // access could not tell, never that the right was withdrawn. A session
+    // already open is then cut after several such answers, not at the first.
+    let unread = |what: &str| AccessResponse::Error(format!("access not read: {what}"));
 
     let user_uuid_parsed = match Uuid::parse_str(user_uuid) {
         Ok(u) => u,
@@ -1912,6 +1918,7 @@ pub(crate) async fn handle_check_access_by_uuid(
     let user_id: i32 = match users::table
         .filter(users::uuid.eq(user_uuid_parsed))
         .filter(users::is_active.eq(true))
+        .filter(users::is_deleted.eq(false))
         .select(users::id)
         .first::<i32>(conn)
         .await
@@ -1951,20 +1958,40 @@ pub(crate) async fn handle_check_access_by_uuid(
         }
     };
 
+    match rules_say(conn, user_id, (asset_id, &asset_type), protocol).await {
+        Ok(result) => AccessResponse::AccessChecked(result),
+        Err(what) => unread(what),
+    }
+}
+
+/// What the access rules in force say of this user on this asset for
+/// `protocol`, all together. `Err`: what the database could not say.
+async fn rules_say(
+    conn: &mut DbConnection,
+    user_id: i32,
+    (asset_id, asset_type): (i32, &str),
+    protocol: &str,
+) -> Result<AccessCheckResult, &'static str> {
+    let denied = AccessCheckResult {
+        allowed: false,
+        require_mfa: false,
+        require_approval: false,
+        max_session_duration: None,
+    };
+
     // IACS tunnel transport-meta MUST NOT grant on non-IACS assets, and
     // the granting access_rule MUST include the asset's applicative type
     // (`iacs_modbus`, ...) -- not just any expanded `iacs_*` overlap.
     if protocol == shared::access_guard::PROTOCOL_IACS_TUNNEL
-        && !shared::access_guard::is_iacs_applicative_protocol(&asset_type)
+        && !shared::access_guard::is_iacs_applicative_protocol(asset_type)
     {
         info!(
-            asset_uuid,
             asset_id,
             asset_type = %asset_type,
             protocol,
             "CheckAccessByUuid denied: iacs_tunnel requested for non-IACS asset"
         );
-        return denied();
+        return Ok(denied);
     }
 
     let mut asset_group_ids: Vec<i32> = match asset_asset_groups::table
@@ -1976,10 +2003,10 @@ pub(crate) async fn handle_check_access_by_uuid(
         Ok(ids) => ids,
         Err(e) => {
             warn!(
-                asset_uuid, asset_id, error = %e,
+                asset_id, error = %e,
                 "CheckAccessByUuid: db error loading asset groups"
             );
-            return unread("loading asset groups");
+            return Err("loading asset groups");
         }
     };
 
@@ -1997,51 +2024,50 @@ pub(crate) async fn handle_check_access_by_uuid(
 
     if asset_group_ids.is_empty() {
         info!(
-            asset_uuid,
             asset_id,
             protocol,
             "CheckAccessByUuid denied: asset belongs to no asset_group (and no virtual fallback)"
         );
-        return denied();
+        return Ok(denied);
     }
 
     let multi = handle_check_access_multi(conn, user_id, &asset_group_ids, protocol).await;
     let entries = match multi {
         AccessResponse::AccessCheckedMulti(entries) => entries,
         AccessResponse::Error(e) => {
-            warn!(user_uuid, asset_uuid, protocol, error = %e, "CheckAccessByUuid: multi-check error");
-            return unread("checking the rules");
+            warn!(user_id, asset_id, protocol, error = %e, "CheckAccessByUuid: multi-check error");
+            return Err("checking the rules");
         }
         _ => {
             warn!(
-                user_uuid,
-                asset_uuid, protocol, "CheckAccessByUuid: unexpected multi-check response"
+                user_id,
+                protocol, "CheckAccessByUuid: unexpected multi-check response"
             );
-            return denied();
+            return Ok(denied);
         }
     };
 
     let allowed = entries.iter().any(|e| e.result.allowed);
     if !allowed {
         info!(
-            user_uuid,
-            asset_uuid, protocol, "CheckAccessByUuid denied: no granting access_rule"
+            user_id,
+            asset_id, protocol, "CheckAccessByUuid denied: no granting access_rule"
         );
-        return denied();
+        return Ok(denied);
     }
 
     if protocol == shared::access_guard::PROTOCOL_IACS_TUNNEL
-        && !iacs_tunnel_rule_includes_asset_type(conn, user_id, &asset_group_ids, &asset_type).await
+        && !iacs_tunnel_rule_includes_asset_type(conn, user_id, &asset_group_ids, asset_type)
+            .await?
     {
         info!(
-            user_uuid,
-            asset_uuid,
+            user_id,
             asset_id,
             asset_type = %asset_type,
             protocol,
             "CheckAccessByUuid denied: no granting access_rule includes asset_type"
         );
-        return denied();
+        return Ok(denied);
     }
 
     let granting: Vec<&AccessCheckResult> = entries
@@ -2057,11 +2083,11 @@ pub(crate) async fn handle_check_access_by_uuid(
     let (require_mfa, require_approval) = (result.require_mfa, result.require_approval);
 
     info!(
-        user_uuid,
-        asset_uuid, protocol, require_mfa, require_approval, "CheckAccessByUuid granted"
+        user_id,
+        protocol, require_mfa, require_approval, "CheckAccessByUuid granted"
     );
 
-    AccessResponse::AccessChecked(result)
+    Ok(result)
 }
 
 async fn handle_list_accessible_groups(
@@ -2151,10 +2177,7 @@ async fn handle_list_accessible_groups(
                 })
                 .collect();
 
-            AccessResponse::AccessibleGroupsPage(IpcPage {
-                items: entries,
-                has_more,
-            })
+            AccessResponse::AccessibleGroupsPage(shared::ipc::page_that_fits(entries, has_more))
         }
         Err(e) => AccessResponse::Error(format!("Failed to list accessible groups: {e}")),
     }
@@ -2559,7 +2582,7 @@ async fn handle_get_vauban_group(conn: &mut DbConnection, uuid_str: &str) -> Acc
                 Err(e) => AccessResponse::VaubanGroup(Err(format!("Failed to load group: {}", e))),
             }
         }
-        Err(e) => AccessResponse::VaubanGroup(Err(format!("Group not found: {}", e))),
+        Err(e) => AccessResponse::VaubanGroup(Err(missing_or_unread("Group", &e))),
     }
 }
 
@@ -2610,7 +2633,7 @@ async fn handle_get_vauban_group_by_id(conn: &mut DbConnection, id: i32) -> Acce
                 Err(e) => AccessResponse::VaubanGroup(Err(format!("Failed to load group: {}", e))),
             }
         }
-        Err(e) => AccessResponse::VaubanGroup(Err(format!("Group not found: {}", e))),
+        Err(e) => AccessResponse::VaubanGroup(Err(missing_or_unread("Group", &e))),
     }
 }
 
@@ -2687,10 +2710,7 @@ async fn handle_list_vauban_groups(conn: &mut DbConnection, page: IpcPageParams)
                     }
                 }
             }
-            AccessResponse::VaubanGroupPage(IpcPage {
-                items: infos,
-                has_more,
-            })
+            AccessResponse::VaubanGroupPage(shared::ipc::page_that_fits(infos, has_more))
         }
         Err(e) => AccessResponse::Error(format!("Failed to list groups: {}", e)),
     }
@@ -2736,43 +2756,13 @@ async fn handle_delete_vauban_group(
         Err(e) => return AccessResponse::Deleted(Err(e)),
     };
 
-    // Resolve the group's internal id so we can pre-check membership.
-    let group_id: Option<i32> = match vauban_groups::table
-        .filter(vauban_groups::uuid.eq(group_uuid))
-        .select(vauban_groups::id)
-        .first::<i32>(conn)
-        .await
-        .optional()
-    {
-        Ok(v) => v,
-        Err(e) => return AccessResponse::Deleted(Err(format!("Failed to lookup group: {}", e))),
-    };
-
-    let group_id = match group_id {
-        Some(id) => id,
-        None => return AccessResponse::Deleted(Err(format!("Group {} not found", uuid_str))),
-    };
-
-    // Refuse to delete a group that still has VISIBLE members. The
-    // caller is expected to surface a friendly error message
-    // mentioning "member" so that the UI can display a specific hint.
-    // Memberships of soft-deleted users do not count: they are purged
-    // at user-deletion time and by the purge_deleted_user_memberships
-    // migration, and this seam ignores any straggler so a group whose
-    // members were all deleted can never become undeletable again.
-    let member_count: i64 = match visible_member_count(conn, group_id).await {
-        Ok(c) => c,
-        Err(e) => {
-            return AccessResponse::Deleted(Err(format!("Failed to count members: {}", e)));
-        }
-    };
-    if member_count > 0 {
-        return AccessResponse::Deleted(Err(format!(
-            "Group {} still has {} member(s); remove them first",
-            uuid_str, member_count
-        )));
-    }
-
+    // A group that still has VISIBLE members is not deleted. The caller is
+    // expected to surface a friendly error message mentioning "member" so
+    // that the UI can display a specific hint. Memberships of soft-deleted
+    // users do not count: they are purged at user-deletion time and by the
+    // purge_deleted_user_memberships migration, and this seam ignores any
+    // straggler so a group whose members were all deleted can never become
+    // undeletable again.
     match delete_announced(conn, Going::UserGroup(group_uuid), announced).await {
         Ok(0) => AccessResponse::Deleted(Err(format!("Group {} not found", uuid_str))),
         Ok(_) => {
@@ -2780,6 +2770,9 @@ async fn handle_delete_vauban_group(
             AccessResponse::Deleted(Ok(()))
         }
         Err(e @ RuleToolsError::Changed) => AccessResponse::Deleted(Err(e.to_string())),
+        Err(RuleToolsError::HasMembers(n)) => AccessResponse::Deleted(Err(format!(
+            "Group {uuid_str} still has {n} member(s); remove them first"
+        ))),
         Err(e) => AccessResponse::Deleted(Err(format!("Failed to delete group: {}", e))),
     }
 }
@@ -2858,10 +2851,7 @@ async fn handle_list_group_members(
             if has_more {
                 members.truncate(base_limit as usize);
             }
-            AccessResponse::MemberListPage(IpcPage {
-                items: members,
-                has_more,
-            })
+            AccessResponse::MemberListPage(shared::ipc::page_that_fits(members, has_more))
         }
         Err(e) => AccessResponse::Error(format!("Failed to list group members: {}", e)),
     }
@@ -2946,10 +2936,7 @@ async fn handle_list_user_groups(
                     }
                 }
             }
-            AccessResponse::UserGroupPage(IpcPage {
-                items: infos,
-                has_more,
-            })
+            AccessResponse::UserGroupPage(shared::ipc::page_that_fits(infos, has_more))
         }
         Err(e) => AccessResponse::Error(format!("Failed to list user groups: {}", e)),
     }
@@ -3110,7 +3097,7 @@ async fn handle_get_asset_group(conn: &mut DbConnection, uuid_str: &str) -> Acce
                 kind,
             }))
         }
-        Err(e) => AccessResponse::AssetGroup(Err(format!("Asset group not found: {}", e))),
+        Err(e) => AccessResponse::AssetGroup(Err(missing_or_unread("Asset group", &e))),
     }
 }
 
@@ -3203,10 +3190,7 @@ async fn handle_list_asset_groups(
                     },
                 )
                 .collect();
-            AccessResponse::AssetGroupPage(IpcPage {
-                items: infos,
-                has_more,
-            })
+            AccessResponse::AssetGroupPage(shared::ipc::page_that_fits(infos, has_more))
         }
         Err(e) => AccessResponse::Error(format!("Failed to list asset groups: {}", e)),
     }
@@ -3325,7 +3309,7 @@ async fn handle_list_user_group_options(
                     kind: shared::messages::ASSET_GROUP_KIND_STATIC.to_string(),
                 })
                 .collect();
-            AccessResponse::UserGroupOptionsPage(IpcPage { items, has_more })
+            AccessResponse::UserGroupOptionsPage(shared::ipc::page_that_fits(items, has_more))
         }
         Err(e) => AccessResponse::Error(format!("Failed to load user group options: {}", e)),
     }
@@ -3379,7 +3363,7 @@ async fn handle_list_asset_group_options(
                     kind,
                 })
                 .collect();
-            AccessResponse::AssetGroupOptionsPage(IpcPage { items, has_more })
+            AccessResponse::AssetGroupOptionsPage(shared::ipc::page_that_fits(items, has_more))
         }
         Err(e) => AccessResponse::Error(format!("Failed to load asset group options: {}", e)),
     }
@@ -3416,6 +3400,8 @@ struct PendingSessionSnapshot {
     asset_name: String,
     session_type: String,
     rule_requires_approval: bool,
+    /// The longest session the rule allows now.
+    rule_max_session_duration: Option<i32>,
     current_max_session_duration: Option<i32>,
     /// Set for APPROVED grants (post-approval verbs recompute
     /// `expires_at` from it); `None` while the request is pending.
@@ -3475,6 +3461,9 @@ pub async fn handle_check_approval_eligibility(
         .await
     {
         Ok(id) => id,
+        Err(e) if e != diesel::result::Error::NotFound => {
+            return AccessResponse::Error(format!("actor not read: {e}"));
+        }
         Err(_) => {
             return AccessResponse::ApprovalEligibility {
                 allowed: false,
@@ -3504,19 +3493,20 @@ pub async fn handle_check_approval_eligibility(
                 }
             }
         }
-        Err(reason) => AccessResponse::ApprovalEligibility {
+        Err(ApprovalTxnError::Eligibility(reason)) => AccessResponse::ApprovalEligibility {
             allowed: false,
             reason: Some(reason),
         },
+        Err(ApprovalTxnError::Db(e)) => AccessResponse::Error(format!("request not read: {e}")),
     }
 }
 
 /// Authoritative decision recorder. Performs the eligibility re-check,
 /// the `proxy_sessions` UPDATE and the `approval_audit_log` INSERT in a
 /// single Diesel transaction so a sub-step failure rolls back the
-/// whole thing. Fail-closed: any DB error collapses to
-/// `ApprovalDenied { SessionNotFound }` and leaves the session
-/// untouched.
+/// whole thing. Fail-closed: a DB error leaves the session untouched, or
+/// its fate unknown when only the answer was lost: it is an `Error`, never a
+/// "not found" the caller would write in its audit log.
 async fn handle_record_approval_decision<'a>(
     conn: &mut DbConnection,
     input: ApprovalDecisionInput<'a>,
@@ -3548,6 +3538,9 @@ async fn handle_record_approval_decision<'a>(
         .await
     {
         Ok(row) => row,
+        Err(e) if e != diesel::result::Error::NotFound => {
+            return AccessResponse::Error(format!("actor not read: {e}"));
+        }
         Err(_) => {
             return AccessResponse::ApprovalDenied {
                 reason: ApprovalDenyReason::SessionNotFound,
@@ -3562,6 +3555,9 @@ async fn handle_record_approval_decision<'a>(
     // marks it required); fail-closed before touching the DB.
     if decision == ApprovalDecisionKind::UpdateDuration && duration_override.is_none() {
         return AccessResponse::Error("update_duration requires duration_override_seconds".into());
+    }
+    if duration_override.is_some_and(|secs| secs <= 0) {
+        return AccessResponse::Error("a duration is at least one second".into());
     }
 
     let decision_reason = input.decision_reason.clone();
@@ -3593,11 +3589,19 @@ async fn handle_record_approval_decision<'a>(
                 let (expected_status, wrong_state_reason) = expected_status_for(decision);
                 let snap =
                     load_decision_snapshot(conn, session_uuid, expected_status, wrong_state_reason)
-                        .await
-                        .map_err(ApprovalTxnError::Eligibility)?;
+                        .await?;
 
                 if let Some(reason) = evaluate_decision_eligibility(decision, &snap, actor_id) {
                     return Err(ApprovalTxnError::Eligibility(reason));
+                }
+                // Nobody grants more than the rule of this protocol allows.
+                if let (Some(asked), Some(max)) =
+                    (duration_override, snap.rule_max_session_duration)
+                    && asked > max
+                {
+                    return Err(ApprovalTxnError::Eligibility(
+                        ApprovalDenyReason::DurationOverMaximum,
+                    ));
                 }
 
                 let now = chrono::Utc::now();
@@ -3605,49 +3609,33 @@ async fn handle_record_approval_decision<'a>(
                 let updated = match decision {
                     ApprovalDecisionKind::Approve => {
                         // Effective duration: explicit override wins;
-                        // otherwise keep the value copied from the rule
-                        // at request time.
-                        let effective_duration =
-                            duration_override.or(snap.current_max_session_duration);
+                        // otherwise the value copied from the rule at request
+                        // time, unless the rule allows less by now.
+                        let effective_duration = duration_override.or_else(|| {
+                            shared::opening_notes::shortest(
+                                snap.current_max_session_duration,
+                                snap.rule_max_session_duration,
+                            )
+                        });
                         let approval_expires_at = effective_duration
-                            .map(|secs| now + chrono::Duration::seconds(secs as i64));
-
-                        if let Some(secs) = duration_override {
-                            diesel::update(
-                                proxy_sessions::table
-                                    .filter(proxy_sessions::uuid.eq(session_uuid))
-                                    .filter(proxy_sessions::status.eq("pending")),
-                            )
-                            .set((
-                                proxy_sessions::status.eq("approved"),
-                                proxy_sessions::approved_by_id.eq(Some(actor_id)),
-                                proxy_sessions::approved_at.eq(Some(now)),
-                                proxy_sessions::max_session_duration.eq(Some(secs)),
-                                proxy_sessions::expires_at.eq(approval_expires_at),
-                                proxy_sessions::updated_at.eq(now),
-                                proxy_sessions::decision_reason.eq(decision_reason.clone()),
-                            ))
-                            .execute(conn)
-                            .await
-                            .map_err(|e| ApprovalTxnError::Db(e.to_string()))?
-                        } else {
-                            diesel::update(
-                                proxy_sessions::table
-                                    .filter(proxy_sessions::uuid.eq(session_uuid))
-                                    .filter(proxy_sessions::status.eq("pending")),
-                            )
-                            .set((
-                                proxy_sessions::status.eq("approved"),
-                                proxy_sessions::approved_by_id.eq(Some(actor_id)),
-                                proxy_sessions::approved_at.eq(Some(now)),
-                                proxy_sessions::expires_at.eq(approval_expires_at),
-                                proxy_sessions::updated_at.eq(now),
-                                proxy_sessions::decision_reason.eq(decision_reason.clone()),
-                            ))
-                            .execute(conn)
-                            .await
-                            .map_err(|e| ApprovalTxnError::Db(e.to_string()))?
-                        }
+                            .map(|secs| now + chrono::Duration::seconds(i64::from(secs)));
+                        diesel::update(
+                            proxy_sessions::table
+                                .filter(proxy_sessions::uuid.eq(session_uuid))
+                                .filter(proxy_sessions::status.eq("pending")),
+                        )
+                        .set((
+                            proxy_sessions::status.eq("approved"),
+                            proxy_sessions::approved_by_id.eq(Some(actor_id)),
+                            proxy_sessions::approved_at.eq(Some(now)),
+                            proxy_sessions::max_session_duration.eq(effective_duration),
+                            proxy_sessions::expires_at.eq(approval_expires_at),
+                            proxy_sessions::updated_at.eq(now),
+                            proxy_sessions::decision_reason.eq(decision_reason.clone()),
+                        ))
+                        .execute(conn)
+                        .await
+                        .map_err(|e| ApprovalTxnError::Db(e.to_string()))?
                     }
                     ApprovalDecisionKind::Reject => diesel::update(
                         proxy_sessions::table
@@ -3791,10 +3779,7 @@ async fn handle_record_approval_decision<'a>(
         }
         Err(ApprovalTxnError::Db(msg)) => {
             // Log the real DB error at ERROR level so operators can
-            // diagnose missing migrations, schema drift, etc. The
-            // original code only logged at WARN and then returned
-            // the generic "SessionNotFound", which masks the true
-            // cause (e.g. missing approval_audit_log table).
+            // diagnose missing migrations, schema drift, etc.
             tracing::error!(
                 session_uuid = %session_uuid,
                 actor_username = %actor_username,
@@ -3806,14 +3791,14 @@ async fn handle_record_approval_decision<'a>(
             // self-approval reason so the UI can display the right
             // message (rather than a generic "not found"). Postgres
             // emits the constraint name in the error string.
-            let reason = if msg.contains("approval_separation_of_duties")
+            if msg.contains("approval_separation_of_duties")
                 || msg.contains("rejection_separation_of_duties")
             {
-                ApprovalDenyReason::SelfApproval
-            } else {
-                ApprovalDenyReason::SessionNotFound
-            };
-            AccessResponse::ApprovalDenied { reason }
+                return AccessResponse::ApprovalDenied {
+                    reason: ApprovalDenyReason::SelfApproval,
+                };
+            }
+            AccessResponse::Error(format!("decision not recorded: {msg}"))
         }
     }
 }
@@ -3869,7 +3854,13 @@ async fn load_decision_snapshot(
     session_uuid: Uuid,
     expected_status: &'static str,
     wrong_state_reason: ApprovalDenyReason,
-) -> Result<PendingSessionSnapshot, ApprovalDenyReason> {
+) -> Result<PendingSessionSnapshot, ApprovalTxnError> {
+    let missing = |e: diesel::result::Error| match e {
+        diesel::result::Error::NotFound => {
+            ApprovalTxnError::Eligibility(ApprovalDenyReason::SessionNotFound)
+        }
+        e => ApprovalTxnError::Db(e.to_string()),
+    };
     // We deliberately query without a JOIN to keep the policy clear:
     // first the session, then the user, then the asset, then the rule.
     // Each missing piece maps to a structured deny reason.
@@ -3882,7 +3873,7 @@ async fn load_decision_snapshot(
         Option<i32>,
         Option<chrono::DateTime<chrono::Utc>>,
     );
-    let session: SessionRow = match proxy_sessions::table
+    let session: SessionRow = proxy_sessions::table
         .filter(proxy_sessions::uuid.eq(session_uuid))
         .select((
             proxy_sessions::id,
@@ -3895,90 +3886,37 @@ async fn load_decision_snapshot(
         ))
         .first(conn)
         .await
-    {
-        Ok(row) => row,
-        Err(_) => return Err(ApprovalDenyReason::SessionNotFound),
-    };
+        .map_err(missing)?;
 
     let (session_pk, requester_id, asset_pk, status, session_type, current_max, approved_at) =
         session;
 
     if status != expected_status {
-        return Err(wrong_state_reason);
+        return Err(ApprovalTxnError::Eligibility(wrong_state_reason));
     }
 
     let (requester_username, requester_is_active, requester_is_deleted): (String, bool, bool) =
-        match users::table
+        users::table
             .filter(users::id.eq(requester_id))
             .select((users::username, users::is_active, users::is_deleted))
             .first(conn)
             .await
-        {
-            Ok(r) => r,
-            Err(_) => return Err(ApprovalDenyReason::SessionNotFound),
-        };
+            .map_err(missing)?;
 
-    let (asset_uuid, asset_name): (Uuid, String) = match assets::table
+    let (asset_uuid, asset_name, asset_type): (Uuid, String, String) = assets::table
         .filter(assets::id.eq(asset_pk))
-        .select((assets::uuid, assets::name))
+        .select((assets::uuid, assets::name, assets::asset_type))
         .first(conn)
         .await
-    {
-        Ok(r) => r,
-        Err(_) => return Err(ApprovalDenyReason::SessionNotFound),
-    };
+        .map_err(missing)?;
 
-    // Re-evaluate whether ANY rule that grants the requester access to
-    // the asset still requires approval. If every applicable rule was
-    // edited to drop the requirement, the request is moot. We check the
-    // OR-aggregate across rules that could grant this access, mirroring
-    // what `handle_check_access_by_uuid` does.
-    let group_ids: Vec<i32> = match user_groups::table
-        .filter(user_groups::user_id.eq(requester_id))
-        .select(user_groups::group_id)
-        .load(conn)
+    // What the rules in force say now, as the opening will ask it: of this
+    // protocol, in their validity dates, the virtual "All assets" group
+    // included. No rule left means that the request lost its grant chain: it
+    // is moot, rather than an SoD issue.
+    let rules = rules_say(conn, requester_id, (asset_pk, &asset_type), &session_type)
         .await
-    {
-        Ok(ids) => ids,
-        Err(_) => return Err(ApprovalDenyReason::SessionNotFound),
-    };
-
-    let asset_group_ids: Vec<i32> = match asset_asset_groups::table
-        .filter(asset_asset_groups::asset_id.eq(asset_pk))
-        .select(asset_asset_groups::asset_group_id)
-        .load(conn)
-        .await
-    {
-        Ok(ids) => ids,
-        Err(_) => return Err(ApprovalDenyReason::SessionNotFound),
-    };
-
-    // Include the virtual "All assets" group when present so a rule
-    // bound to it counts toward this asset.
-    let mut asset_group_ids = asset_group_ids;
-    let virtual_id = crate::virtual_group::virtual_asset_group_id();
-    if virtual_id != crate::virtual_group::UNINITIALIZED_VIRTUAL_ID
-        && !asset_group_ids.contains(&virtual_id)
-    {
-        asset_group_ids.push(virtual_id);
-    }
-
-    let still_requires_approval: bool = if group_ids.is_empty() || asset_group_ids.is_empty() {
-        // No matching rule path -> the request itself has lost its
-        // grant chain. Treat as moot rather than as an SoD issue.
-        false
-    } else {
-        access_rules::table
-            .filter(access_rules::user_group_id.eq_any(&group_ids))
-            .filter(access_rules::asset_group_id.eq_any(&asset_group_ids))
-            .filter(access_rules::is_active.eq(true))
-            .filter(access_rules::require_approval.eq(true))
-            .select(diesel::dsl::count_star())
-            .first::<i64>(conn)
-            .await
-            .map(|c| c > 0)
-            .unwrap_or(false)
-    };
+        .map_err(|what| ApprovalTxnError::Db(what.to_string()))?;
 
     Ok(PendingSessionSnapshot {
         session_pk,
@@ -3989,7 +3927,8 @@ async fn load_decision_snapshot(
         asset_uuid,
         asset_name,
         session_type,
-        rule_requires_approval: still_requires_approval,
+        rule_requires_approval: rules.allowed && rules.require_approval,
+        rule_max_session_duration: rules.max_session_duration,
         current_max_session_duration: current_max,
         approved_at,
     })
@@ -4236,7 +4175,7 @@ mod tests {
             "build_vauban_group_info must not carry a raw COUNT(*) on user_groups"
         );
 
-        let guard = function_body(src, "async fn handle_delete_vauban_group(");
+        let guard = include_str!("mcp_rule_delete.rs");
         assert!(
             guard.contains("visible_member_count("),
             "the delete guard must count members through visible_member_count"
@@ -8790,14 +8729,11 @@ mod tests {
                 .unwrap();
             let tools = compute_mcp_effective_tools(&mut conn, &user, &asset).await;
             let access = handle_check_access_by_uuid(&mut conn, &user, &asset, "mcp").await;
-            // The other protocols are answered a denial, as ever.
-            for protocol in ["ssh", "rdp", "sftp", "postgresql", "iacs_tunnel"] {
+            // Every protocol: a session already open is not cut for it.
+            for protocol in ["ssh", "rdp", "sftp", "postgres", "mysql"] {
                 let other = handle_check_access_by_uuid(&mut conn, &user, &asset, protocol).await;
                 assert!(
-                    matches!(
-                        other,
-                        AccessResponse::AccessChecked(AccessCheckResult { allowed: false, .. })
-                    ),
+                    matches!(other, AccessResponse::Error(_)),
                     "{table} {protocol}: {other:?}"
                 );
             }

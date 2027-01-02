@@ -11,7 +11,7 @@ license.workspace = true
 
 [dependencies]
 # Shared IPC library
-shared = { workspace = true, features = ["tasks", "session-token", "access-guard", "iacs-protocol", "ssh-keygen", "client-acl", "json-redact", "json-schema", "mcp-mandate", "sftp-mandate", "db-mandate", "composite-sig"] }
+shared = { workspace = true, features = ["tasks", "session-token", "access-guard", "iacs-protocol", "ssh-keygen", "client-acl", "json-redact", "json-schema", "mcp-mandate", "opening-notes", "sftp-mandate", "db-mandate", "composite-sig"] }
 
 # Shared Diesel schema
 vauban-db.workspace = true

@@ -53,6 +53,7 @@ impl MyRequestItem {
             "approved" => "Approved",
             "rejected" => "Rejected",
             "revoked" => "Revoked",
+            "cancelled" => "Cancelled",
             "expired" => "Expired",
             "active" => "Connected",
             "disconnected" => "Completed",

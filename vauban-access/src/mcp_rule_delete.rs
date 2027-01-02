@@ -67,6 +67,24 @@ pub async fn delete_announced(
             if !all_announced(&rules.load(conn).await?, &announced) {
                 return Err(RuleToolsError::Changed);
             }
+            if let Going::UserGroup(uuid) = going {
+                // Adding a member locks the group's row against this: one is
+                // either counted here, or refused because the group is gone.
+                let group: Option<i32> = vauban_groups::table
+                    .filter(vauban_groups::uuid.eq(uuid))
+                    .select(vauban_groups::id)
+                    .for_update()
+                    .first(conn)
+                    .await
+                    .optional()?;
+                let members = match group {
+                    Some(group) => crate::handlers::visible_member_count(conn, group).await?,
+                    None => 0,
+                };
+                if members > 0 {
+                    return Err(RuleToolsError::HasMembers(members));
+                }
+            }
             let deleted = match going {
                 Going::Rule(uuid) => {
                     diesel::delete(access_rules::table.filter(access_rules::uuid.eq(uuid)))

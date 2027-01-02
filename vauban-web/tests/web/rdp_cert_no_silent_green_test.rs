@@ -131,7 +131,7 @@ fn connect_rdp_pre_flight_runs_before_session_creation() {
         .find("RDP server certificate mismatch detected on previous connection")
         .expect("mismatch refusal literal must exist (covered by sibling test)");
     let first_session_insert = RDP_HANDLER
-        .find("insert_into(proxy_sessions::table)")
+        .find("session_limits::insert_admitted(")
         .expect("rdp.rs must still INSERT into proxy_sessions::table");
     assert!(
         no_key < first_session_insert,
