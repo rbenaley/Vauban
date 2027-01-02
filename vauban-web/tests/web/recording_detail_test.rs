@@ -1177,11 +1177,11 @@ async fn test_rdp_download_uses_three_digit_segment_filename_format() {
         .expect("stream_rdp_zip should exist");
     let body = &src[stream_rdp_zip_idx..];
     assert!(
-        body.contains(r#"format!("{}{:03}.mp4", base_dir, seg.index)"#),
+        body.contains(r#"format!("{:03}.mp4", seg.index)"#),
         "stream_rdp_zip must build segment paths with three-digit index"
     );
     assert!(
-        !body.contains(r#"format!("{}{:04}.mp4", base_dir, seg.index)"#),
+        !body.contains("{:04}.mp4"),
         "regression: stream_rdp_zip must NOT use four-digit segment index ({{:04}})"
     );
 }

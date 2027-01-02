@@ -83,11 +83,11 @@ async fn age_candidates_select_only_sessions_older_than_cutoff() {
         .await
         .expect("select age");
     assert!(
-        candidates.iter().any(|(_, u, _, _)| *u == old_uuid),
+        candidates.iter().any(|(_, u, _, _, _)| *u == old_uuid),
         "old session must be an age candidate"
     );
     assert!(
-        !candidates.iter().any(|(_, u, _, _)| *u == recent_uuid),
+        !candidates.iter().any(|(_, u, _, _, _)| *u == recent_uuid),
         "recent session must not be an age candidate"
     );
 }
@@ -114,7 +114,7 @@ async fn age_candidates_skip_active_sessions() {
         .await
         .expect("select age");
     assert!(
-        !candidates.iter().any(|(_, u, _, _)| *u == uuid),
+        !candidates.iter().any(|(_, u, _, _, _)| *u == uuid),
         "active session must never be reaped"
     );
 }
@@ -153,11 +153,11 @@ async fn quota_candidates_ordered_fifo_and_require_finalized_size() {
         .expect("quota select");
     let pos1 = candidates
         .iter()
-        .position(|(_, u, _, _)| *u == u1)
+        .position(|((_, u, _, _, _), _)| *u == u1)
         .expect("u1 must be a quota candidate");
     let pos2 = candidates
         .iter()
-        .position(|(_, u, _, _)| *u == u2)
+        .position(|((_, u, _, _, _), _)| *u == u2)
         .expect("u2 must be a quota candidate");
     assert!(
         pos1 < pos2,
@@ -293,6 +293,7 @@ async fn bootstrap_exits_immediately_on_empty_backlog() {
             storage_base: "recordings".to_string(),
             cron_tz: chrono_tz::Tz::Europe__Brussels,
             cron_hour: 5,
+            audit: None,
         },
     );
     let r = tokio::time::timeout(Duration::from_secs(5), join).await;

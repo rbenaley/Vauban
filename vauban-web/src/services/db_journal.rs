@@ -14,7 +14,8 @@
 use chrono::{DateTime, Utc};
 use serde_json::Value;
 
-pub use super::sftp_journal::{Integrity, MAX_JOURNAL_BYTES, PAGE_SIZE, check_integrity};
+pub use super::recording_evidence::Integrity;
+pub use super::sftp_journal::{MAX_JOURNAL_BYTES, PAGE_SIZE};
 
 /// Longest value shown in a cell; a longer one is cut with a mark.
 pub const MAX_VALUE_CHARS: usize = 2048;
@@ -507,28 +508,5 @@ mod tests {
         assert_eq!(page, 1);
         let (slice, page, pages) = page_of(&[], 4);
         assert_eq!((slice.len(), page, pages), (0, 1, 1));
-    }
-
-    #[test]
-    fn the_seal_is_checked_as_for_any_journal() {
-        let sealed = blake3::hash(JOURNAL.as_bytes()).to_hex().to_string();
-        assert_eq!(
-            check_integrity(JOURNAL.as_bytes(), Some(&sealed), false),
-            Integrity::Verified
-        );
-        let mut altered = JOURNAL.as_bytes().to_vec();
-        altered[200] ^= 1;
-        assert_eq!(
-            check_integrity(&altered, Some(&sealed), false),
-            Integrity::Mismatch
-        );
-        assert_eq!(
-            check_integrity(JOURNAL.as_bytes(), None, false),
-            Integrity::NotSealed
-        );
-        assert_eq!(
-            check_integrity(JOURNAL.as_bytes(), Some(&sealed), true),
-            Integrity::TooLarge
-        );
     }
 }

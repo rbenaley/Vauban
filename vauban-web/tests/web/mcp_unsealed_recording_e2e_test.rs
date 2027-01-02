@@ -37,6 +37,26 @@ fn supervisor_over(base: PathBuf) -> Arc<SupervisorClient> {
     std::mem::forget((web_side, theirs));
     std::thread::spawn(move || {
         while let Ok(msg) = sup.recv() {
+            if let Message::RecordingDeleteRequest {
+                request_id,
+                session_id,
+                relative_path,
+            } = &msg
+            {
+                let freed = shared::recording_paths::delete_recording_storage_path(
+                    &base,
+                    relative_path,
+                    session_id,
+                );
+                let _ = sup.send(&Message::RecordingDeleteResponse {
+                    request_id: *request_id,
+                    session_id: session_id.clone(),
+                    success: freed.is_ok(),
+                    bytes_freed: *freed.as_ref().unwrap_or(&0),
+                    error: freed.err().map(|e| e.to_string()),
+                });
+                continue;
+            }
             let Message::RecordingFileRequest {
                 request_id,
                 session_id,

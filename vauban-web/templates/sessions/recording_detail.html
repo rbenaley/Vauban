@@ -255,9 +255,9 @@
                 </div>
                 {% endif %}
 
-                {% if let Some(check) = recording.mcp_check %}
-                <div role="status" data-testid="mcp-recording-check" class="mb-4 rounded-md px-3 py-2 text-sm {{ check.class() }}">
-                    {{ check.label() }}
+                {% if let Some((label, class)) = recording.check %}
+                <div role="status" data-testid="recording-check" class="mb-4 rounded-md px-3 py-2 text-sm {{ class }}">
+                    {{ label }}
                 </div>
                 {% endif %}
 
@@ -269,13 +269,15 @@
                         </svg>
                         <span class="text-sm text-gray-900 dark:text-white">BLAKE3 hash recorded</span>
                     </li>
+                    {% if recording.audited %}
                     <li class="flex items-start gap-2">
                         <svg class="h-5 w-5 flex-shrink-0 text-emerald-500 dark:text-emerald-400" viewBox="0 0 20 20" fill="currentColor" aria-hidden="true">
                             <path fill-rule="evenodd" d="M10 18a8 8 0 100-16 8 8 0 000 16zm3.707-9.293a1 1 0 00-1.414-1.414L9 10.586 7.707 9.293a1 1 0 00-1.414 1.414l2 2a1 1 0 001.414 0l4-4z" clip-rule="evenodd"/>
                         </svg>
                         <span class="text-sm text-gray-900 dark:text-white">Append-only audit log entry</span>
                     </li>
-                    {% if recording.session_type != "mcp" || !recording.recording_lossy %}
+                    {% endif %}
+                    {% if recording.audited && !recording.recording_lossy %}
                     <li class="flex items-start gap-2">
                         <svg class="h-5 w-5 flex-shrink-0 text-emerald-500 dark:text-emerald-400" viewBox="0 0 20 20" fill="currentColor" aria-hidden="true">
                             <path fill-rule="evenodd" d="M10 18a8 8 0 100-16 8 8 0 000 16zm3.707-9.293a1 1 0 00-1.414-1.414L9 10.586 7.707 9.293a1 1 0 00-1.414 1.414l2 2a1 1 0 001.414 0l4-4z" clip-rule="evenodd"/>
@@ -321,7 +323,7 @@
        read whole each time: once checked, the page asks no more. #}
     <div id="recording-detail-ws-trigger" class="hidden"
          hx-get="/sessions/recordings/{{ recording.session_uuid }}"
-         hx-trigger="htmx:wsAfterMessage[detail.message&&detail.message.indexOf('recording_hydrated')>-1&&detail.message.indexOf('{{ recording.session_uuid }}')>-1] from:body throttle:1s{% if recording.mcp_check.is_none() %}, every 5s{% endif %}"
+         hx-trigger="htmx:wsAfterMessage[detail.message&&detail.message.indexOf('recording_hydrated')>-1&&detail.message.indexOf('{{ recording.session_uuid }}')>-1] from:body throttle:1s{% if recording.check.is_none() %}, every 5s{% endif %}"
          hx-select="#recording-detail-container"
          hx-target="#recording-detail-container"
          hx-swap="outerHTML"></div>

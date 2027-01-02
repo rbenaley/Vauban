@@ -4296,7 +4296,10 @@ fn handle_recording_file_request(
             }
         }
     } else {
-        match std::fs::File::open(&full_path) {
+        match shared::recording_open::open_for_read(
+            std::path::Path::new(storage_base),
+            relative_path,
+        ) {
             Ok(f) => f,
             Err(e) => {
                 // Said only of a file that is not there, in a store that is: the

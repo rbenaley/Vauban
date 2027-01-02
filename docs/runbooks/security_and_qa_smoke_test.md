@@ -363,6 +363,44 @@ On the copy of the database, before the migration.
 and the RDP one has no secret any more. In 3 Vauban starts with a warning, and
 the command refuses the secret.
 
+## 9. Recordings (*security*)
+
+### 9.1 A recording of each protocol
+
+1. Record an SSH, an RDP, an SFTP, a SQL and an industrial session. End them.
+2. Open the page of each recording, play it, and download it.
+
+**Pass:** each page says *Verified: the files are what was sealed when the
+session ended* and *Append-only audit log entry*. The player moves freely in the
+RDP video.
+
+### 9.2 A changed recording
+
+On a staging bastion, as `root`.
+
+1. Change one byte of `session.cast`, and the `blake3_hex` of its `meta.json` to
+   match. Open the page, the player and the download.
+2. Do the same with one segment of an RDP recording, then ask for its ZIP.
+3. Put the files back. Open the pages again.
+
+**Pass:** nothing of these recordings is shown, each page says it was changed
+after it was sealed, and the audit log has one `RecordingAltered` line for each.
+3 changes nothing.
+
+### 9.3 Waiting recordings
+
+1. Read the tile *Evidence chain* of the dashboard, with no session open.
+
+**Pass:** *hydrating* is 0 a few minutes after the start. Recordings whose files
+are gone are counted as *lost*.
+
+### 9.4 Retention
+
+1. Set `retention_max_size_gib` just under the present total, and restart.
+
+**Pass:** the oldest recordings go until the total is under the limit, and not
+one more. The audit log has one `RecordingDeleted` line for each.
+
 ## Related
 
 - [Adversarial review](adversarial_review.md)

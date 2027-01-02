@@ -227,64 +227,7 @@ pub fn parse(bytes: &[u8]) -> Journal {
     }
 }
 
-/// What the page says about the journal against its seal.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Integrity {
-    /// The BLAKE3 of the file is the one vauban-audit sealed.
-    Verified,
-    /// The file is not the one that was sealed.
-    Mismatch,
-    /// No seal yet (the session just ended, or its seal was never
-    /// written).
-    NotSealed,
-    /// The journal is larger than the page reads; verify the download.
-    TooLarge,
-}
-
-impl Integrity {
-    pub fn label(self) -> &'static str {
-        match self {
-            Integrity::Verified => "Integrity verified: the journal matches its seal.",
-            Integrity::Mismatch => {
-                "Integrity check FAILED: this journal is not the one that was sealed."
-            }
-            Integrity::NotSealed => "This journal has no integrity seal yet.",
-            Integrity::TooLarge => {
-                "This journal is too large to verify here. Download it and verify its BLAKE3."
-            }
-        }
-    }
-
-    pub fn class(self) -> &'static str {
-        match self {
-            Integrity::Verified => {
-                "bg-green-50 text-green-800 dark:bg-green-900/30 dark:text-green-200"
-            }
-            Integrity::Mismatch => "bg-red-50 text-red-800 dark:bg-red-900/30 dark:text-red-200",
-            Integrity::NotSealed | Integrity::TooLarge => {
-                "bg-amber-50 text-amber-800 dark:bg-amber-900/30 dark:text-amber-200"
-            }
-        }
-    }
-}
-
-/// Compare the bytes read with the sealed hash.
-pub fn check_integrity(bytes: &[u8], sealed_blake3: Option<&str>, truncated: bool) -> Integrity {
-    if truncated {
-        return Integrity::TooLarge;
-    }
-    match sealed_blake3 {
-        None => Integrity::NotSealed,
-        Some(sealed) => {
-            let actual = blake3::hash(bytes).to_hex();
-            if actual.as_str() == sealed {
-                Integrity::Verified
-            } else {
-                Integrity::Mismatch
-            }
-        }
-    }
-}
+pub use super::recording_evidence::Integrity;
 
 /// The slice of entries of a page (from 1) and the number of pages.
 pub fn page_of(entries: &[JournalEntry], page: usize) -> (&[JournalEntry], usize, usize) {
@@ -507,55 +450,6 @@ mod tests {
         let path = detail(&entry, "path").unwrap();
         assert_eq!(path.chars().count(), MAX_VALUE_CHARS + 1);
         assert!(path.ends_with('…'));
-    }
-
-    #[test]
-    fn integrity_is_the_blake3_of_the_file_against_the_seal() {
-        let bytes = b"journal bytes";
-        let seal = blake3::hash(bytes).to_hex().to_string();
-        assert_eq!(
-            check_integrity(bytes, Some(&seal), false),
-            Integrity::Verified
-        );
-        assert_eq!(
-            check_integrity(b"journal bytez", Some(&seal), false),
-            Integrity::Mismatch
-        );
-        assert_eq!(check_integrity(bytes, None, false), Integrity::NotSealed);
-        assert_eq!(
-            check_integrity(bytes, Some(&seal), true),
-            Integrity::TooLarge
-        );
-        for state in [
-            Integrity::Verified,
-            Integrity::Mismatch,
-            Integrity::NotSealed,
-            Integrity::TooLarge,
-        ] {
-            assert!(!state.label().is_empty());
-            assert!(!state.class().is_empty());
-        }
-        assert!(Integrity::Mismatch.label().contains("FAILED"));
-    }
-
-    #[test]
-    fn forged_journal_fails_the_integrity_check() {
-        let sealed = format!(
-            "{HEADER}\n{}\n",
-            r#"{"ts":"2026-11-29T10:05:05.000000Z","ch":0,"packet":"SSH_FXP_REMOVE","path":"/evidence","status":"SSH_FX_OK"}"#
-        );
-        let seal = blake3::hash(sealed.as_bytes()).to_hex().to_string();
-        let forged = sealed.replace("/evidence", "/harmless");
-        assert_eq!(
-            check_integrity(forged.as_bytes(), Some(&seal), false),
-            Integrity::Mismatch
-        );
-        // A line removed.
-        let shorter = format!("{HEADER}\n");
-        assert_eq!(
-            check_integrity(shorter.as_bytes(), Some(&seal), false),
-            Integrity::Mismatch
-        );
     }
 
     #[test]

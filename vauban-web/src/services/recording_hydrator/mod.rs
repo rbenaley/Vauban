@@ -4,8 +4,8 @@
 //! wires Diesel, supervisor FD passing, and WebSocket notifications.
 
 mod adapters;
-pub mod mcp_place;
 pub mod mcp_seal;
+pub mod place;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -23,9 +23,9 @@ pub use adapters::{
 pub use hydrator::{
     FORMAT_ASCIICAST_V2, FORMAT_FMP4_DASH, FORMAT_FMP4_FLAT, FORMAT_PCAP_BUNDLE, HasSegmentHash,
     HydrationError, HydrationReport, IntegrityBundle, RECORDING_HYDRATED_EVENT,
-    RECORDING_HYDRATED_RETRY_SECS, TASK_NAME, aggregate_rdp_blake3, is_valid_blake3_hex,
-    meta_relative_for, recording_detail_ws_filter_matches, recording_dir_for_session,
-    recording_hydrated_json_payload,
+    RECORDING_HYDRATED_RETRY_SECS, TASK_NAME, aggregate_blake3, aggregate_rdp_blake3,
+    is_valid_blake3_hex, meta_relative_for, recording_detail_ws_filter_matches,
+    recording_dir_for_session, recording_hydrated_json_payload,
 };
 
 /// Concrete web hydrator (Diesel + supervisor + broadcast notify).

@@ -1772,6 +1772,18 @@ pub fn build_test_router(state: AppState) -> Router {
             get(handlers::web::download_recording),
         )
         .route(
+            "/recordings/{session_uuid}",
+            get(handlers::web::serve_recording),
+        )
+        .route(
+            "/recordings/{session_uuid}/manifest.mpd",
+            get(handlers::web::serve_manifest),
+        )
+        .route(
+            "/recordings/{session_uuid}/{segment}",
+            get(handlers::web::serve_segment),
+        )
+        .route(
             "/recordings/{session_uuid}/session.cast",
             get(handlers::web::serve_ssh_recording),
         )

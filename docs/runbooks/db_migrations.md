@@ -211,3 +211,9 @@ the next login.
 `20261230090000_cancelled_requests` adds the status `cancelled`. It locks
 `proxy_sessions` while it checks every row. Reverting it stores the cancelled
 requests as expired again.
+
+`20261231090000_recording_seals` adds the table `recording_seals`, and
+clears `is_recorded` on SSH and RDP sessions that were never connected:
+they had no recording and were counted as hydrating. The digests of older
+recordings are kept the first time each is read. Reverting the migration
+drops the digests.

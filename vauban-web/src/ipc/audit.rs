@@ -129,6 +129,18 @@ pub struct AuditClient {
     pending: StdMutex<HashMap<u64, oneshot::Sender<bool>>>,
     /// Strictly-increasing millisecond clock for unique correlation stamps.
     last_ts: AtomicU64,
+    /// Recordings sealed by the audit service, for whoever keeps them
+    /// ([`Self::take_seals`]). They wait while web starts.
+    seals: mpsc::UnboundedSender<SealedRecording>,
+    seals_for: StdMutex<Option<mpsc::UnboundedReceiver<SealedRecording>>>,
+}
+
+/// What the audit service says of a recording it just described.
+#[derive(Debug, Clone)]
+pub struct SealedRecording {
+    pub session_id: String,
+    pub protocol: String,
+    pub files: Vec<shared::messages::SealedFile>,
 }
 
 impl AuditClient {
@@ -137,6 +149,7 @@ impl AuditClient {
     pub fn new(read_fd: RawFd, write_fd: RawFd) -> io::Result<Arc<Self>> {
         let core = CorrelatedIpcCore::from_fds(read_fd, write_fd)?;
         let (tx, mut rx) = mpsc::channel::<Message>(EMIT_QUEUE_DEPTH);
+        let (seals, seals_for) = mpsc::unbounded_channel();
 
         // Background writer: the ONLY task that writes to the pipe, so frames
         // never interleave regardless of how many handlers emit concurrently.
@@ -155,7 +168,16 @@ impl AuditClient {
             core,
             pending: StdMutex::new(HashMap::new()),
             last_ts: AtomicU64::new(0),
+            seals,
+            seals_for: StdMutex::new(Some(seals_for)),
         }))
+    }
+
+    /// The recordings the audit service seals, from the first one on. Given
+    /// once.
+    pub fn take_seals(&self) -> Option<mpsc::UnboundedReceiver<SealedRecording>> {
+        let mut seals = self.seals_for.lock().unwrap_or_else(|e| e.into_inner());
+        seals.take()
     }
 
     /// Allocate a strictly-increasing millisecond timestamp.
@@ -283,6 +305,17 @@ impl AuditClient {
             Message::AuditNack { timestamp, error } => {
                 warn!(timestamp, %error, "audit: event NACKed by audit service");
                 let _ = CorrelatedIpcCore::deliver(&self.pending, timestamp, false);
+            }
+            Message::RecordingSealed {
+                session_id,
+                protocol,
+                files,
+            } => {
+                let _ = self.seals.send(SealedRecording {
+                    session_id,
+                    protocol,
+                    files,
+                });
             }
             other => debug!(msg = ?other, "audit: ignoring unexpected reply"),
         }
@@ -455,6 +488,8 @@ mod tests {
             core: Arc::try_unwrap(client).ok().unwrap().core,
             pending: StdMutex::new(HashMap::new()),
             last_ts: AtomicU64::new(0),
+            seals: mpsc::unbounded_channel().0,
+            seals_for: StdMutex::new(None),
         };
         full.emit(line());
         assert_eq!(

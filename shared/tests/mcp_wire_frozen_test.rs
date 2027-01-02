@@ -401,6 +401,20 @@ fn mcp_messages() -> Vec<(&'static str, Message, u8, &'static str)> {
             156,
             "9c0173016e0201020170",
         ),
+        // Not an MCP message: the one that follows them.
+        (
+            "RecordingSealed",
+            Message::RecordingSealed {
+                session_id: "s".into(),
+                protocol: "ssh".into(),
+                files: vec![shared::messages::SealedFile {
+                    name: "f".into(),
+                    blake3: "d".into(),
+                }],
+            },
+            157,
+            "9d0173037373680101660164",
+        ),
     ]
 }
 

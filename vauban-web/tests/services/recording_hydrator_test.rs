@@ -341,6 +341,7 @@ async fn test_hydrator_integrity_bundle_constructible() {
         codec: None,
         incomplete: false,
         replay_blake3: None,
+        manifest_blake3: None,
     };
 }
 

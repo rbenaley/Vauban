@@ -87,6 +87,8 @@ pub mod asset_secret;
 /// The label an MCP secret carries inside its ciphertext: web writes it,
 /// proxy-mcp checks it, the supervisor migration adds it to old rows.
 pub mod mcp_secret;
+/// Names and digests of the files of a recording.
+pub mod recording_seal;
 
 /// Mission Seal first-drift IAM knob (`access_rules.mcp_drift_iam`).
 pub mod mcp_drift_iam;

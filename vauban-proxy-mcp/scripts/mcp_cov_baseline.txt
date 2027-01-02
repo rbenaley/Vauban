@@ -104,5 +104,5 @@ vauban-web/src/services/mcp_notice_order.rs 100.00
 vauban-web/src/services/mcp_persist.rs 100.00
 vauban-web/src/services/mcp_rule_audit.rs 100.00
 vauban-web/src/services/mcp_storable.rs 100.00
-vauban-web/src/services/recording_hydrator/mcp_place.rs 100.00
+vauban-web/src/services/recording_hydrator/place.rs 100.00
 vauban-web/src/services/recording_hydrator/mcp_seal.rs 100.00

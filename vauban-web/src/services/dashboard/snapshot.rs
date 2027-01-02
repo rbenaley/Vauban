@@ -129,6 +129,9 @@ pub struct EvidenceChain {
     pub recording_now: u64,
     pub awaiting_hydration: u64,
     pub hydrated_finalized: u64,
+    /// Recordings of ended sessions that cannot be finalized: their files are
+    /// gone, or say nothing readable.
+    pub lost: u64,
     pub vault_total_bytes: i64,
     pub donut: Donut,
 }
@@ -426,6 +429,7 @@ pub(crate) async fn load_evidence_chain(db_pool: &DbPool, scope: DashboardScope)
                 recording_now: 0,
                 awaiting_hydration: 0,
                 hydrated_finalized: 0,
+                lost: 0,
                 vault_total_bytes: 0,
                 donut: Donut::from_segments::<_, String>(vec![]),
             };
@@ -462,7 +466,15 @@ pub(crate) async fn load_evidence_chain(db_pool: &DbPool, scope: DashboardScope)
             .filter(proxy_sessions::disconnected_at.is_not_null())
     );
     let hydrated: i64 = count_with_scope!(
-        proxy_sessions::table.filter(proxy_sessions::recording_finalized_at.is_not_null())
+        proxy_sessions::table
+            .filter(proxy_sessions::recording_finalized_at.is_not_null())
+            .filter(proxy_sessions::recording_format.is_not_null())
+    );
+    // Finalized without a format: the hydrator gave them up.
+    let lost: i64 = count_with_scope!(
+        proxy_sessions::table
+            .filter(proxy_sessions::recording_finalized_at.is_not_null())
+            .filter(proxy_sessions::recording_format.is_null())
     );
     // Diesel `sum()` on `Nullable<Int8>` returns `Numeric`; rather
     // than pulling `bigdecimal` and risking precision loss, we sum
@@ -500,11 +512,17 @@ pub(crate) async fn load_evidence_chain(db_pool: &DbPool, scope: DashboardScope)
             hydrated.max(0) as u64,
             "stroke-emerald-500".to_string(),
         ),
+        (
+            "lost".to_string(),
+            lost.max(0) as u64,
+            "stroke-gray-500".to_string(),
+        ),
     ]);
     EvidenceChain {
         recording_now: recording_now.max(0) as u64,
         awaiting_hydration: awaiting.max(0) as u64,
         hydrated_finalized: hydrated.max(0) as u64,
+        lost: lost.max(0) as u64,
         vault_total_bytes,
         donut,
     }

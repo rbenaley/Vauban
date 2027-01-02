@@ -117,7 +117,7 @@ pub async fn run_cleanup_pass(state: &AppState, idle_timeout_secs: u64) {
                     "Terminated expired proxy sessions (max_session_duration)"
                 );
                 let ids: Vec<i32> = ended.iter().map(|(id, _)| *id).collect();
-                enqueue_hydration_for(state, &ids);
+                enqueue_hydration_for(state, &ids).await;
                 for (_, session) in &ended {
                     crate::services::session_termination::audit_cut(
                         state,
@@ -201,7 +201,7 @@ pub async fn run_cleanup_pass(state: &AppState, idle_timeout_secs: u64) {
                 // written when it opens and when it ends.
                 close_swept_sql_connections(state, &rows);
                 let ids: Vec<i32> = rows.iter().map(|(id, _, _)| *id).collect();
-                enqueue_hydration_for(state, &ids);
+                enqueue_hydration_for(state, &ids).await;
             }
         }
         Err(e) => error!(error = %e, "Failed to disconnect stale active sessions"),
@@ -251,7 +251,13 @@ pub fn close_swept_sql_connections(state: &AppState, rows: &[(i32, uuid::Uuid, S
 /// a terminal state by the current cleanup pass. Idempotent: each
 /// enqueue is a no-op for non-recorded rows or rows already finalised
 /// concurrently (PRIMARY path, issue #29 v1.4).
-fn enqueue_hydration_for(state: &AppState, ids: &[i32]) {
+async fn enqueue_hydration_for(state: &AppState, ids: &[i32]) {
+    // Closed here, the rows do not say where their recording is.
+    use crate::services::recording_hydrator::place::place_recordings_of_ended_sessions;
+    let base = &state.config.recording.storage_path;
+    if let Err(e) = place_recordings_of_ended_sessions(&state.db_pool, base, None).await {
+        error!(error = %e, "recordings of ended sessions not placed; the daily pass does it");
+    }
     let grace = Duration::from_secs(state.config.recording.hydration_enqueue_delay_secs);
     for id in ids {
         std::mem::drop(crate::services::recording_hydrator::enqueue_hydration(
@@ -389,6 +395,9 @@ async fn expire_stale_connecting_sessions(db_pool: &DbPool) -> Result<usize, Str
             .filter(proxy_sessions::created_at.lt(cutoff)),
     )
     .set((
+        // Never connected: what was to be recorded never began. Said
+        // recorded, it would be waited for.
+        proxy_sessions::is_recorded.eq(false),
         proxy_sessions::status.eq("disconnected"),
         proxy_sessions::disconnected_at.eq(Some(Utc::now())),
         proxy_sessions::updated_at.eq(Utc::now()),

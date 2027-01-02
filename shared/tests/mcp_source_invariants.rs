@@ -708,7 +708,7 @@ fn mcp_recording_plays_in_the_asciinema_player() {
         !serve.contains("SessionType::Ssh"),
         "the cast route must serve MCP casts too (no SSH-only filter)"
     );
-    assert_eq!(serve.matches("session_type").count(), 1);
+    assert_eq!(serve.matches("session_type ==").count(), 1);
     let mcp = body(serve, "session_type == SessionType::Mcp", "\n    }\n");
     assert!(
         mcp.contains("mcp_evidence::body(") && mcp.contains("Part::Replay"),

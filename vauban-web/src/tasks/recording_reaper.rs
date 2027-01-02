@@ -32,6 +32,8 @@ pub struct RecordingRetentionTaskConfig {
     pub storage_base: String,
     pub cron_tz: Tz,
     pub cron_hour: u8,
+    /// Where each deletion is written.
+    pub audit: Option<Arc<crate::ipc::AuditClient>>,
 }
 
 /// One-shot bootstrap retention. Loops `RecordingReaper::tick` in batches
@@ -56,6 +58,7 @@ pub fn run_bootstrap_retention(
             storage_base,
             cron_tz: _,
             cron_hour: _,
+            audit,
         } = config;
         let reaper = RecordingReaper::new(
             db_pool,
@@ -64,6 +67,7 @@ pub fn run_bootstrap_retention(
             max_size_gib,
             batch_size,
             storage_base,
+            audit,
         );
         let mut total_age = 0usize;
         let mut total_quota = 0usize;

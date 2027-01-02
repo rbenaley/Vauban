@@ -310,15 +310,14 @@ async fn apply_proxy_termination(
 /// second one once no seal can come any more, which takes a late seal or
 /// seals what a dead proxy left. A look at a visit already done is a no-op.
 pub(crate) fn show_recording_of_ended_visit(state: &AppState, session_pk: i32) {
-    use crate::services::recording_hydrator::{enqueue_hydration, mcp_place};
+    use crate::services::recording_hydrator::{enqueue_hydration, place};
     // Its own task and connection: some callers still hold theirs.
     let state = state.clone();
     std::mem::drop(tokio::spawn(async move {
         let recording = &state.config.recording;
         let base = &recording.storage_path;
         if let Err(e) =
-            mcp_place::place_recordings_of_ended_visits(&state.db_pool, base, Some(session_pk))
-                .await
+            place::place_recordings_of_ended_sessions(&state.db_pool, base, Some(session_pk)).await
         {
             tracing::warn!(session_pk, error = %e, "place of an MCP recording not written; the next start of web or daily pass writes it");
         }

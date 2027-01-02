@@ -194,6 +194,7 @@ pub mod rdp_ntlm_policy_test;
 pub mod recording_daily_cron_e2e_test;
 pub mod recording_detail_test;
 pub mod recording_durability_pin_test;
+pub mod recording_evidence_e2e_test;
 pub mod recording_hydrate_ws_invariants_test;
 pub mod recording_hydrate_ws_proptest;
 pub mod recording_iacs_download_e2e_test;

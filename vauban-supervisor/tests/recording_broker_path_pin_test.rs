@@ -54,7 +54,8 @@ fn broker_has_no_naked_join() {
 /// INV-2 (pre-syscall order): the path resolution happens before every
 /// filesystem syscall in the handler.
 ///
-/// The write path goes through `shared::recording_open`, which walks the
+/// Both go through `shared::recording_open`. The read opens a regular file
+/// only, and no symlink. The write path goes through `shared::recording_open`, which walks the
 /// tree without following a symlink and never truncates outside
 /// `WriteOpen::Rewrite`.
 #[test]
@@ -65,7 +66,10 @@ fn broker_validates_before_fs_calls() {
         .find("resolve_recording_file_target")
         .expect("resolve seam must be present");
 
-    for syscall in ["File::open", "recording_open::open_for_write"] {
+    for syscall in [
+        "recording_open::open_for_read",
+        "recording_open::open_for_write",
+    ] {
         let at = body
             .find(syscall)
             .unwrap_or_else(|| panic!("`{syscall}` must be present in the handler"));
@@ -76,6 +80,7 @@ fn broker_validates_before_fs_calls() {
     }
 
     for naked in [
+        "File::open",
         "OpenOptions",
         "create_dir_all",
         "File::create",

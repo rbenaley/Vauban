@@ -34,7 +34,6 @@ pub struct RdpRecordingWriter {
     current_width: u16,
     current_height: u16,
     current_sps: Vec<u8>,
-    segment_hasher: blake3::Hasher,
     fragment: Vec<Sample>,
     previous_timestamp_us: Option<u64>,
     pending_frame: Option<PendingFrame>,
@@ -71,7 +70,6 @@ impl RdpRecordingWriter {
             current_width: 0,
             current_height: 0,
             current_sps: Vec::new(),
-            segment_hasher: blake3::Hasher::new(),
             fragment: Vec::new(),
             previous_timestamp_us: None,
             pending_frame: None,
@@ -125,7 +123,6 @@ impl RdpRecordingWriter {
             return Ok(None);
         }
 
-        self.segment_hasher.update(data);
         self.total_frames = self.total_frames.saturating_add(1);
         self.append_frame(timestamp_us, is_keyframe, data)?;
         Ok(None)
@@ -136,7 +133,6 @@ impl RdpRecordingWriter {
             .pending_frame
             .take()
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "no pending RDP segment"))?;
-        self.segment_hasher = blake3::Hasher::new();
         self.initialize_segment(file, &pending.data, pending.width, pending.height)?;
         self.append_frame(pending.timestamp_us, true, &pending.data)
     }
@@ -185,7 +181,6 @@ impl RdpRecordingWriter {
         self.current_height = height;
         self.current_sps = sps;
         self.previous_timestamp_us = None;
-        self.segment_hasher.update(keyframe);
         self.total_frames = self.total_frames.saturating_add(1);
         self.dirty = true;
         Ok(())
@@ -240,7 +235,7 @@ impl RdpRecordingWriter {
             duration_ticks: writer.duration_ticks(),
             init_size: writer.init_size(),
             file_size: writer.bytes_written(),
-            blake3_hex: self.segment_hasher.finalize().to_hex().to_string(),
+            blake3_hex: writer.blake3_hex(),
             codec_string: fmp4_writer::codec_string_from_sps(&self.current_sps),
         });
         self.writer = None;
@@ -298,6 +293,48 @@ mod tests {
         assert_eq!(seal.meta_json_relative_path, "2026/07/session/meta.json");
         let bytes = std::fs::read(&path).unwrap();
         assert_eq!(&bytes[4..8], b"ftyp");
+        assert_eq!(
+            seal.segments[0].blake3_hex,
+            blake3::hash(&bytes).to_hex().as_str()
+        );
         let _ = std::fs::remove_file(path);
+    }
+
+    /// Whoever has a segment and its digest can compare them: the digest is the
+    /// one of the file, for each of them, whatever the number of pictures.
+    #[test]
+    fn each_digest_is_the_one_of_its_file() {
+        let dir = std::env::temp_dir().join(format!("vauban-rdp-digests-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = |n: u32| dir.join(format!("{n:03}.mp4"));
+        let first = File::create(path(1)).unwrap();
+        let mut writer = RdpRecordingWriter::new(first, "2026/07/session/001.mp4".to_string());
+        let mut time = 0;
+        for (width, height) in [(1280, 720), (1024, 768), (800, 600)] {
+            for _ in 0..4 {
+                time += 40_000;
+                let next = writer
+                    .handle_frame(time, true, width, height, &keyframe())
+                    .unwrap();
+                if let Some(next) = next {
+                    let name = next.relative_path.rsplit('/').next().unwrap().to_string();
+                    let file = File::create(dir.join(name)).unwrap();
+                    writer.provide_segment_file(file).unwrap();
+                }
+            }
+        }
+        let seal = writer.finish().unwrap().unwrap();
+        assert_eq!(seal.segments.len(), 3);
+        for segment in &seal.segments {
+            let bytes = std::fs::read(path(segment.index)).unwrap();
+            assert_eq!(bytes.len() as u64, segment.file_size);
+            assert_eq!(
+                segment.blake3_hex,
+                blake3::hash(&bytes).to_hex().as_str(),
+                "{}",
+                segment.index
+            );
+        }
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

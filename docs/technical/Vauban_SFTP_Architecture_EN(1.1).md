@@ -648,8 +648,11 @@ is not the one that writes its seal.
 
 `vauban-web` reads the seal when it hydrates the recording. A journal
 whose bytes no longer match is marked corrupt
-(`forged_journal_fails_integrity_check`), and the journal page says
-so (`forged_journal_fails_the_integrity_check`). The seal carries a
+(`forged_journal_fails_integrity_check`). Each time it is read, the
+journal is compared with what `vauban-audit` said when the session
+ended; a changed one is not shown
+(`attack_files_and_their_digests_changed_together_are_rejected`). The
+seal carries a
 `partial` flag when the proxy could not write the journal to its end.
 
 ---

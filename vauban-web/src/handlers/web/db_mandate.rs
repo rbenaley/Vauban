@@ -16,6 +16,7 @@ use super::sftp::{csrf_ok, no_store};
 use super::*;
 use crate::services::connection_test::{self, route_test_sentence, shown_code};
 use crate::services::db_mandate::{self, IssueError, IssueRequest, Revoker, Scope};
+use crate::services::recording_evidence;
 use crate::templates::accounts::db_mandates::{DbMandateListTemplate, DbMandateRowsTemplate};
 use crate::templates::sessions::db_mandate::{DbMandateErrorTemplate, DbMandateResultTemplate};
 use axum::http::StatusCode;
@@ -419,44 +420,29 @@ pub struct DbJournalQuery {
     pub q: Option<String>,
 }
 
-/// Read the journal of a SQL connection through the supervisor.
-///
-/// Returns the bytes and whether the file was larger than the cap (the
-/// bytes then stop at the cap and cannot be checked against the seal).
+/// Read the journal of a connection, once compared whole with its seal.
+/// Returns the bytes, which stop at the cap of the page, and what the page says
+/// of them. An altered journal is not shown.
 async fn fetch_db_journal(
     state: &AppState,
-    session_uuid: ::uuid::Uuid,
-    base_dir: &str,
+    place: &recording_evidence::Place,
     engine: Engine,
-) -> Result<(Vec<u8>, bool), AppError> {
+) -> Result<(Vec<u8>, recording_evidence::Integrity), AppError> {
     use crate::services::db_journal::MAX_JOURNAL_BYTES;
     use tokio::io::AsyncReadExt;
 
-    let supervisor = state
-        .supervisor
-        .as_ref()
-        .ok_or_else(|| AppError::Internal(anyhow::anyhow!("Requires supervisor")))?;
-    let relative = format!("{}{}", base_dir, engine.journal_file_name());
-    let result = supervisor
-        .request_recording_file(&session_uuid.to_string(), &relative)
-        .await
-        .map_err(|e| AppError::Internal(anyhow::anyhow!("Supervisor failed: {}", e)))?;
-    if !result.success {
-        return Err(AppError::NotFound("Not found".to_string()));
-    }
-    let std_file = result
-        .file
-        .ok_or_else(|| AppError::Internal(anyhow::anyhow!("No FD for the journal")))?;
-    let file = tokio::fs::File::from_std(std_file);
+    let (file, seal) = recording_evidence::file(state, place, engine.journal_file_name()).await?;
     let mut bytes = Vec::new();
     // One byte past the cap tells a journal at the cap from a larger one.
-    file.take(MAX_JOURNAL_BYTES as u64 + 1)
+    tokio::fs::File::from_std(file)
+        .take(MAX_JOURNAL_BYTES as u64 + 1)
         .read_to_end(&mut bytes)
         .await
         .map_err(|e| AppError::Internal(anyhow::anyhow!("Read journal: {}", e)))?;
     let truncated = bytes.len() > MAX_JOURNAL_BYTES;
     bytes.truncate(MAX_JOURNAL_BYTES);
-    Ok((bytes, truncated))
+    let integrity = recording_evidence::Integrity::of(seal.as_ref(), truncated);
+    Ok((bytes, integrity))
 }
 
 /// `GET /sessions/recordings/{uuid}/sql-journal`: the journal of a SQL
@@ -490,15 +476,8 @@ pub async fn db_journal(
         .get()
         .await
         .map_err(|e| AppError::Internal(anyhow::anyhow!("DB error: {}", e)))?;
-    type Row = (
-        SessionType,
-        Option<String>,
-        Option<String>,
-        String,
-        String,
-        String,
-    );
-    let (s_type, s_path, s_blake3, username, asset_name, asset_hostname): Row = ps::proxy_sessions
+    type Row = (SessionType, Option<String>, String, String, String);
+    let (s_type, s_path, username, asset_name, asset_hostname): Row = ps::proxy_sessions
         .inner_join(schema_assets::table)
         .inner_join(crate::schema::users::table.on(crate::schema::users::id.eq(ps::user_id)))
         .filter(ps::uuid.eq(session_uuid))
@@ -506,25 +485,29 @@ pub async fn db_journal(
         .select((
             ps::session_type,
             ps::recording_path,
-            ps::recording_blake3,
             crate::schema::users::username,
             schema_assets::name,
             schema_assets::hostname,
         ))
         .first(&mut conn)
         .await
-        .map_err(|_| not_found())?;
+        .map_err(|e| match e {
+            diesel::result::Error::NotFound => not_found(),
+            e => AppError::Database(e),
+        })?;
     drop(conn);
     let engine = s_type.sql_engine().ok_or_else(not_found)?;
     let recording_path = s_path.ok_or_else(not_found)?;
-    let base_dir = recording_path
-        .strip_prefix(&state.config.recording.storage_path)
-        .unwrap_or(&recording_path)
-        .trim_start_matches('/')
-        .to_string();
-
-    let (bytes, truncated) = fetch_db_journal(&state, session_uuid, &base_dir, engine).await?;
-    let integrity = db_journal::check_integrity(&bytes, s_blake3.as_deref(), truncated);
+    let place = recording_evidence::Place {
+        session: session_uuid,
+        of_type: s_type,
+        dir: recording_path
+            .strip_prefix(&state.config.recording.storage_path)
+            .unwrap_or(&recording_path)
+            .trim_start_matches('/')
+            .to_string(),
+    };
+    let (bytes, integrity) = fetch_db_journal(&state, &place, engine).await?;
     let journal = db_journal::parse(&bytes);
     let label = match engine {
         Engine::Mysql => "MySQL",

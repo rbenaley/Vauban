@@ -8,7 +8,7 @@ use chrono::{DateTime, Utc};
 use diesel::prelude::*;
 use diesel_async::{AsyncConnection, RunQueryDsl};
 use shared::messages::AuditEventType;
-use tokio::io::AsyncReadExt;
+use tokio::io::AsyncReadExt as _;
 use tracing::debug;
 use uuid::Uuid;
 use vauban_web_evidence::hydrator::{
@@ -51,6 +51,39 @@ impl DieselHydratorDb {
     pub fn with_audit(mut self, audit: Option<Arc<AuditClient>>) -> Self {
         self.audit = audit;
         self
+    }
+
+    /// The digest to index for a recording that is no MCP visit, compared
+    /// with what the audit service sealed. A difference is in the audit log
+    /// before the recording is indexed; its files are then refused.
+    async fn agreed_digest(
+        &self,
+        session_id: i32,
+        bundle: &IntegrityBundle,
+    ) -> Result<String, String> {
+        use crate::schema::proxy_sessions::dsl;
+        use crate::services::recording_evidence::{SEAL, note_alteration, sealed_digest};
+        let (session, digest, differs) = {
+            let mut conn = self.pool.get().await.map_err(|e| format!("pool: {e}"))?;
+            let session: Uuid = dsl::proxy_sessions
+                .find(session_id)
+                .select(dsl::uuid)
+                .first(&mut conn)
+                .await
+                .map_err(|e| format!("select uuid: {e}"))?;
+            let folder = (
+                bundle.blake3_hex.as_str(),
+                bundle.manifest_blake3.as_deref(),
+            );
+            let (digest, differs) = sealed_digest(&mut conn, session, folder)
+                .await
+                .map_err(|e| format!("read seal: {e}"))?;
+            (session, digest, differs)
+        };
+        if differs && !note_alteration(&self.pool, self.audit.clone(), session, SEAL).await {
+            return Err(DISPUTED.into());
+        }
+        Ok(digest)
     }
 
     /// Keep the digests of an MCP recording. Returns its visit, and whether
@@ -114,6 +147,7 @@ where
 impl HydratorDb for DieselHydratorDb {
     async fn load_pending_candidates(
         &self,
+        after: Option<hydrator::Cursor>,
         batch_size: i64,
     ) -> Result<Vec<PendingCandidate>, String> {
         use crate::schema::proxy_sessions::dsl;
@@ -127,11 +161,24 @@ impl HydratorDb for DieselHydratorDb {
             Option<DateTime<Utc>>,
             DateTime<Utc>,
         );
-        let rows: Vec<CandidateRow> = dsl::proxy_sessions
+        let mut pending = dsl::proxy_sessions
             .filter(dsl::is_recorded.eq(true))
             .filter(dsl::recording_path.is_not_null())
             .filter(dsl::recording_finalized_at.is_null())
-            .order(dsl::created_at.asc())
+            // A long tunnel has its folder from the start and its seal at the
+            // end: looked at before, it would be given up as lost.
+            .filter(dsl::disconnected_at.is_not_null())
+            .into_boxed();
+        if let Some((created_at, id)) = after {
+            let same_date =
+                diesel::BoolExpressionMethods::and(dsl::created_at.eq(created_at), dsl::id.gt(id));
+            pending = pending.filter(diesel::BoolExpressionMethods::or(
+                dsl::created_at.gt(created_at),
+                same_date,
+            ));
+        }
+        let rows: Vec<CandidateRow> = pending
+            .order((dsl::created_at.asc(), dsl::id.asc()))
             .limit(batch_size)
             .select((
                 dsl::id,
@@ -182,6 +229,7 @@ impl HydratorDb for DieselHydratorDb {
             .filter(dsl::is_recorded.eq(true))
             .filter(dsl::recording_path.is_not_null())
             .filter(dsl::recording_finalized_at.is_null())
+            .filter(dsl::disconnected_at.is_not_null())
             .select((
                 dsl::id,
                 dsl::uuid,
@@ -235,7 +283,10 @@ impl HydratorDb for DieselHydratorDb {
             return Err(DISPUTED.into());
         }
         let now: DateTime<Utc> = Utc::now();
-        let bundle = bundle.clone();
+        let mut bundle = bundle.clone();
+        if sealed.is_none() {
+            bundle.blake3_hex = self.agreed_digest(session_id, &bundle).await?;
+        }
         let updated = finalize(&self.pool, session_id, move |conn| {
             Box::pin(async move {
                 // The digest of the seal as it is now, not of the folder: the
@@ -367,7 +418,7 @@ impl MetaFd for SupervisorMetaFd {
         &self,
         session_uuid: &Uuid,
         meta_relative: &str,
-        most_bytes: Option<u64>,
+        most_bytes: u64,
     ) -> Result<MetaFdOutcome, String> {
         let result = self
             .supervisor
@@ -381,16 +432,7 @@ impl MetaFd for SupervisorMetaFd {
             Err(e) => return Ok(MetaFdOutcome::Refused(e)),
         };
 
-        let mut tokio_file = tokio::fs::File::from_std(std_file);
-        if let Some(most) = most_bytes {
-            return bounded_meta(tokio_file, most).await;
-        }
-        let mut buf = String::new();
-        tokio_file
-            .read_to_string(&mut buf)
-            .await
-            .map_err(|e| format!("read meta.json: {e}"))?;
-        Ok(MetaFdOutcome::Found(MetaOpen { json: buf }))
+        bounded_meta(tokio::fs::File::from_std(std_file), most_bytes).await
     }
 
     async fn seal_journal(

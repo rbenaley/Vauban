@@ -303,7 +303,7 @@ Services communicate directly via Unix pipes in a partial mesh topology. This av
 |--------|-------------|---------|
 | `web` | `auth` | User authentication, MFA |
 | `web` | `access` | UI permission checks / session mint |
-| `web` | `audit` | Audit log queries, critical Ack |
+| `web` | `audit` | Audit log queries, critical Ack; back: the digests of a recording, once in the log (`RecordingSealed`) |
 | `web` | `vault` | Encrypt asset secrets (`credentials`), never opened by web; an MCP secret is encrypted with the label of its asset |
 | `web` | `proxy-ssh` | SSH terminal data (bidirectional) |
 | `web` | `proxy-rdp` | RDP session data (bidirectional) |

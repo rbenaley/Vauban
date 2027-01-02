@@ -50,7 +50,7 @@ use tracing::{error, info};
 use crate::db::DbPool;
 use crate::ipc::{AuditClient, SupervisorClient};
 use crate::services::broadcast::BroadcastService;
-use crate::services::recording_hydrator::mcp_place::place_recordings_of_ended_visits;
+use crate::services::recording_hydrator::place::place_recordings_of_ended_sessions;
 use crate::services::recording_hydrator::{TASK_NAME, build_recording_hydrator};
 use crate::tasks::daily_cron::next_cron_instant;
 
@@ -83,14 +83,14 @@ pub fn run_bootstrap_hydration(
 ) -> JoinHandle<()> {
     handle.spawn(async move {
         let started = std::time::Instant::now();
-        match place_recordings_of_ended_visits(&db_pool, &storage_base, None).await {
+        match place_recordings_of_ended_sessions(&db_pool, &storage_base, None).await {
             Ok(0) => {}
             Ok(placed) => info!(
                 task = TASK_NAME,
-                placed, "recordings of ended MCP visits placed"
+                placed, "recordings of ended sessions placed"
             ),
             Err(e) => {
-                error!(task = TASK_NAME, error = %e, "recordings of ended MCP visits not placed")
+                error!(task = TASK_NAME, error = %e, "recordings of ended sessions not placed")
             }
         }
         let hydrator = build_recording_hydrator(
@@ -120,12 +120,11 @@ pub fn run_bootstrap_hydration(
                     total_marked_legacy_flat += report.marked_finalized_legacy_flat;
                     total_marked_corrupt += report.marked_finalized_corrupt;
                     total_errored += report.errored;
-                    // Bootstrap completion criterion: a tick that makes
-                    // no progress. Rows without their meta yet, and rows
-                    // whose seal the audit or the database refuses,
-                    // would be met again at once and for ever; the
-                    // daily cron takes them.
-                    if report.made_no_progress() {
+                    // Each pass begins where the last one stopped: one that
+                    // finds nothing has seen them all. Rows without their
+                    // meta yet, and rows whose seal the audit or the database
+                    // refuses, are for the daily cron.
+                    if report.scanned == 0 {
                         break;
                     }
                 }

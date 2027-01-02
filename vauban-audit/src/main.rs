@@ -92,6 +92,165 @@ struct ServiceState {
     rotations: u64,
     /// When a segment asked for after a failed write was refused.
     segment_refused_at: Option<Instant>,
+    /// Recordings just described, not said yet in the log or to web.
+    sealed: std::collections::VecDeque<SealedRecording>,
+    /// When the log refused one of them.
+    seal_refused_at: Option<Instant>,
+}
+
+/// A recording whose `meta.json` was just written.
+struct SealedRecording {
+    session_id: String,
+    protocol: String,
+    files: Vec<shared::messages::SealedFile>,
+    /// Its line is in the log.
+    logged: bool,
+}
+
+/// `producer` of the lines this service writes for itself.
+const SEALER: &str = "audit";
+
+/// Recordings that may wait for the log. Past it the oldest is given up: its
+/// digests are in its `meta.json`.
+const SEALS_WAITING: usize = 10_000;
+
+/// How long the log is left alone after it refused the line of a recording.
+const SEAL_AGAIN_AFTER: Duration = Duration::from_secs(5);
+
+/// Nobody waits for the answer to a line this service writes for itself.
+struct NoReply;
+
+impl Peer for NoReply {
+    fn read_fd(&self) -> RawFd {
+        -1
+    }
+
+    fn recv(&self) -> shared::ipc::Result<Message> {
+        Err(shared::ipc::IpcError::ConnectionClosed)
+    }
+
+    fn answer(&self, _: &Message) -> Result<()> {
+        Ok(())
+    }
+}
+
+/// Keep what a `meta.json` just written says of its files, itself included.
+fn note_sealed(
+    state: &mut ServiceState,
+    (session_id, protocol): (&str, &str),
+    files: impl IntoIterator<Item = (String, String)>,
+    meta_json: &str,
+) {
+    use shared::messages::SealedFile;
+    let manifest = (
+        shared::recording_seal::MANIFEST.to_string(),
+        blake3::hash(meta_json.as_bytes()).to_hex().to_string(),
+    );
+    let files: Vec<SealedFile> = files
+        .into_iter()
+        .chain([manifest])
+        .map(|(name, blake3)| SealedFile { name, blake3 })
+        .collect();
+    // From a proxy: a digest that is none would be refused by web, and a name
+    // that is none is not written in the log.
+    if let Some(bad) = files
+        .iter()
+        .find(|f| !shared::recording_seal::is_well_formed(f))
+    {
+        error!(session_id = ?session_id, file = ?bad.name, "recording not sealed: a file is not well described");
+        state.requests_failed += 1;
+        return;
+    }
+    if state.sealed.len() >= SEALS_WAITING
+        && let Some(lost) = state.sealed.pop_front()
+    {
+        error!(session_id = %lost.session_id, "seal given up: too many wait for the log");
+    }
+    state.sealed.push_back(SealedRecording {
+        session_id: session_id.to_string(),
+        protocol: protocol.to_string(),
+        files,
+        logged: false,
+    });
+}
+
+/// Write the line of each recording that waits, then tell web. A line the log
+/// refuses is tried again later, and web is not told before.
+fn say_sealed(
+    supervisor_channel: &IpcChannel,
+    fd_passing_socket: Option<RawFd>,
+    web_channel: Option<&dyn Peer>,
+    state: &mut ServiceState,
+) {
+    if state
+        .seal_refused_at
+        .is_some_and(|at| at.elapsed() < SEAL_AGAIN_AFTER)
+    {
+        return;
+    }
+    while let Some(mut sealed) = state.sealed.pop_front() {
+        if !sealed.logged {
+            let before = state.events_persisted;
+            let written = handle_audit_event(
+                &NoReply,
+                supervisor_channel,
+                fd_passing_socket,
+                state,
+                now_millis(),
+                AuditEventType::RecordingSealed,
+                None,
+                Some(sealed.session_id.clone()),
+                None,
+                seal_details(&sealed),
+                SEALER,
+            );
+            sealed.logged = written.is_ok() && state.events_persisted > before;
+        }
+        let told = sealed.logged
+            && web_channel.is_none_or(|web| {
+                sealed
+                    .files
+                    .chunks(shared::recording_seal::FILES_PER_MESSAGE)
+                    .all(|files| {
+                        web.answer(&Message::RecordingSealed {
+                            session_id: sealed.session_id.clone(),
+                            protocol: sealed.protocol.clone(),
+                            files: files.to_vec(),
+                        })
+                        .is_ok()
+                    })
+            });
+        if !told {
+            state.sealed.push_front(sealed);
+            state.seal_refused_at = Some(Instant::now());
+            return;
+        }
+    }
+    state.seal_refused_at = None;
+}
+
+/// The line of a recording: each digest when they are few, and always the
+/// digest of their list, which binds them all.
+fn seal_details(sealed: &SealedRecording) -> String {
+    const LISTED: usize = 64;
+    let mut list = blake3::Hasher::new();
+    for file in &sealed.files {
+        list.update(format!("{}\0{}\n", file.name, file.blake3).as_bytes());
+    }
+    let files: serde_json::Map<String, serde_json::Value> = sealed
+        .files
+        .iter()
+        .take(LISTED)
+        .map(|f| (f.name.clone(), f.blake3.clone().into()))
+        .collect();
+    serde_json::json!({
+        "event": "recording_sealed",
+        "protocol": sealed.protocol,
+        "files": files,
+        "count": sealed.files.len(),
+        "list_blake3": list.finalize().to_hex().to_string(),
+    })
+    .to_string()
 }
 
 impl Default for ServiceState {
@@ -109,6 +268,8 @@ impl Default for ServiceState {
             segment_counter: 0,
             rotations: 0,
             segment_refused_at: None,
+            sealed: Default::default(),
+            seal_refused_at: None,
         }
     }
 }
@@ -870,6 +1031,8 @@ fn main_loop(ctx: MainLoopContext<'_>, _sealed: capsicum::Entered) -> Result<()>
             poll_fds[idx] = -1;
         }
 
+        say_sealed(channel, fd_passing_socket, web_channel, state);
+
         // Apply off-thread gzip completions (unlink + finalize + deferred SessionEnd).
         if let Some(idx) = gzip_wake_idx
             && (ready.contains(&idx)
@@ -1193,6 +1356,7 @@ fn close_log(
     state: &mut ServiceState,
 ) {
     drain_web_audit_channel(web_channel, supervisor_channel, fd_passing_socket, state);
+    say_sealed(supervisor_channel, fd_passing_socket, web_channel, state);
     seal_now(state, "exit");
     if let Some(web) = web_channel {
         web.finish();
@@ -1402,6 +1566,8 @@ fn audit_event_type_allowed(event_type: AuditEventType) -> bool {
             | AuditEventType::RecordingDeleted
             | AuditEventType::WorkstationDecided
             | AuditEventType::DirectoryHoldReleased
+            | AuditEventType::RecordingSealed
+            | AuditEventType::RecordingAltered
     )
 }
 
@@ -1478,7 +1644,10 @@ fn handle_audit_event(
         "Audit event received"
     );
 
-    if !audit_event_type_allowed(event_type) {
+    // What this service says of its own work: from another, a recording
+    // nobody sealed would have its line.
+    let of_ours = event_type == AuditEventType::RecordingSealed && producer != SEALER;
+    if of_ours || !audit_event_type_allowed(event_type) {
         state.events_failed += 1;
         state.requests_failed += 1;
         warn!(
@@ -1902,9 +2071,13 @@ fn handle_recording_message(
             }
             #[derive(serde::Serialize)]
             struct RdpMeta<'a> {
+                /// The digests are those of the files. Before, they were those
+                /// of the pictures in them, and nobody could compare a file.
+                digest_of: &'static str,
                 segments: &'a [shared::messages::RdpRecordingSegment],
             }
             let meta_json = serde_json::to_string_pretty(&RdpMeta {
+                digest_of: "file",
                 segments: &segments,
             })?;
             match request_file_from_supervisor(
@@ -1930,6 +2103,10 @@ fn handle_recording_message(
                             total_bytes,
                             "RDP meta.json written from proxy seal"
                         );
+                        let files = segments
+                            .iter()
+                            .map(|s| (format!("{:03}.mp4", s.index), s.blake3_hex.clone()));
+                        note_sealed(state, (&session_id, "rdp"), files, &meta_json);
                     }
                 }
                 Err(e) => {
@@ -2079,6 +2256,8 @@ fn handle_db_recording_end(
                 error!(session_id, error = %e, "Failed to write SQL meta.json");
             } else {
                 info!(session_id, partial, "SQL meta.json written successfully");
+                let journal = (engine.journal_file_name().to_string(), blake3_hex);
+                note_sealed(state, (&session_id, &protocol), [journal], &meta_json);
             }
         }
         Err(e) => {
@@ -2176,6 +2355,8 @@ fn handle_ssh_recording_message(
                         error!(session_id, error = %e, "Failed to write SSH meta.json");
                     } else {
                         info!(session_id, "SSH meta.json written successfully");
+                        let cast = ("session.cast".to_string(), result.blake3_hex.clone());
+                        note_sealed(state, (&session_id, "ssh"), [cast], &meta_json);
                     }
                 }
                 Err(e) => {
@@ -2228,6 +2409,13 @@ fn handle_ssh_recording_message(
                         error!(session_id, error = %e, "Failed to write SFTP meta.json");
                     } else {
                         info!(session_id, partial, "SFTP meta.json written successfully");
+                        let name = shared::sftp_mandate::JOURNAL_FILE_NAME.to_string();
+                        note_sealed(
+                            state,
+                            (&session_id, "sftp"),
+                            [(name, blake3_hex)],
+                            &meta_json,
+                        );
                     }
                 }
                 Err(e) => {
@@ -2442,6 +2630,7 @@ fn handle_iacs_recording_message(ctx: IacsRecordingHandlerCtx<'_>, msg: Message)
             } else {
                 finish_iacs_session_end(
                     mgr,
+                    state,
                     supervisor_channel,
                     fd_passing_socket,
                     &session_id,
@@ -2573,6 +2762,7 @@ fn drain_gzip_completions(
             if let Some(mgr) = iacs_recording_mgr.as_mut() {
                 finish_iacs_session_end(
                     mgr,
+                    state,
                     supervisor_channel,
                     fd_passing_socket,
                     &session_id,
@@ -2586,6 +2776,7 @@ fn drain_gzip_completions(
 /// Write meta.json / finalize session.json after SessionEnd (or deferred).
 fn finish_iacs_session_end(
     mgr: &mut IacsRecordingManager,
+    state: &mut ServiceState,
     supervisor_channel: &IpcChannel,
     fd_passing_socket: Option<RawFd>,
     session_id: &str,
@@ -2615,6 +2806,14 @@ fn finish_iacs_session_end(
                 error!(session_id, error = %e, "Failed to write IACS meta.json");
             } else {
                 info!(session_id, "IACS meta.json written successfully");
+                // One that could not be compressed has no digest, and no file to
+                // show.
+                let files = result
+                    .channels
+                    .iter()
+                    .filter(|c| !c.blake3_hex.is_empty())
+                    .map(|c| (c.file.clone(), c.blake3_hex.clone()));
+                note_sealed(state, (session_id, "iacs_tunnel"), files, &meta_json);
             }
         }
         Err(e) => {
@@ -3501,6 +3700,132 @@ mod tests {
         assert_eq!(meta["total_events"], 3);
         assert_eq!(meta["width"], 120);
         assert_eq!(meta["height"], 40);
+
+        // Its digests wait for the log, `meta.json` with them.
+        let sealed = state.sealed.pop_front().expect("noted");
+        assert_eq!(
+            (sealed.session_id.as_str(), sealed.protocol.as_str()),
+            ("ssh-ipc-test", "ssh")
+        );
+        let of_meta = blake3::hash(meta_content.as_bytes()).to_hex().to_string();
+        let named: Vec<_> = sealed
+            .files
+            .iter()
+            .map(|f| (f.name.clone(), f.blake3.clone()))
+            .collect();
+        assert_eq!(
+            named,
+            [
+                ("session.cast".to_string(), "ab".repeat(32)),
+                ("meta.json".to_string(), of_meta)
+            ]
+        );
+    }
+
+    fn note(state: &mut ServiceState, session: &str, files: usize) {
+        let files = (0..files).map(|n| (format!("{n:03}.mp4"), "ab".repeat(32)));
+        note_sealed(state, (session, "rdp"), files, "{}");
+    }
+
+    /// The line of a recording is in the log before web hears of it, and a log
+    /// that refuses it is asked again: web is told nothing meanwhile.
+    #[test]
+    fn attack_a_seal_the_log_does_not_hold_is_rejected() {
+        let (_supervisor, broker) = IpcChannel::pair().unwrap();
+        let (web, web_side) = IpcChannel::pair().unwrap();
+        let to_web = Producer::of("t-seals", Some(web_side)).unwrap().unwrap();
+        let path = tempfile::NamedTempFile::new().unwrap();
+        // Opened for reading: every write fails.
+        let mut state = logging_to(std::fs::File::open(path.path()).unwrap());
+        note(&mut state, "s-1", 2);
+        say_sealed(&broker, None, Some(&to_web), &mut state);
+        assert_eq!(state.sealed.len(), 1, "it waits");
+        assert!(to_web.answers.flush(Duration::from_secs(5)));
+        assert!(web.try_recv().is_err(), "and web is not told");
+        // Not asked again at once.
+        let failed = state.events_failed;
+        say_sealed(&broker, None, Some(&to_web), &mut state);
+        assert_eq!(state.events_failed, failed);
+
+        state.worm = logging_to(std::fs::File::create(path.path()).unwrap()).worm;
+        state.seal_refused_at = None;
+        note(&mut state, "s-2", shared::recording_seal::FILES_PER_MESSAGE);
+        say_sealed(&broker, None, Some(&to_web), &mut state);
+        assert!(state.sealed.is_empty());
+        let log = std::fs::read_to_string(path.path()).unwrap();
+        let lines: Vec<_> = log
+            .lines()
+            .filter(|l| l.contains("RecordingSealed"))
+            .collect();
+        assert_eq!(lines.len(), 2, "{log}");
+        assert!(lines[0].contains("s-1") && lines[1].contains("s-2"));
+        assert!(lines.iter().all(|l| l.contains("list_blake3")));
+        // A long list comes in several messages.
+        let told: Vec<(String, usize)> = (0..3)
+            .map(|_| match web.recv().unwrap() {
+                Message::RecordingSealed {
+                    session_id,
+                    protocol,
+                    files,
+                } => {
+                    assert_eq!(protocol, "rdp");
+                    (session_id, files.len())
+                }
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        let most = shared::recording_seal::FILES_PER_MESSAGE;
+        assert_eq!(
+            told,
+            [
+                ("s-1".to_string(), 3),
+                ("s-2".to_string(), most),
+                ("s-2".to_string(), 1)
+            ]
+        );
+    }
+
+    /// SECURITY: nobody else says that a recording was sealed, and a name or a
+    /// digest that is none seals nothing.
+    #[test]
+    fn forged_seals_are_rejected() {
+        let (_supervisor, broker) = IpcChannel::pair().unwrap();
+        for producer in [
+            "web",
+            "proxy_ssh",
+            "proxy_rdp",
+            "proxy_db",
+            "proxy_mcp",
+            "supervisor",
+        ] {
+            let (ours, theirs) = IpcChannel::pair().unwrap();
+            let mut state = logging_to(tempfile::tempfile().unwrap());
+            let forged = Message::AuditEvent {
+                timestamp: 1,
+                event_type: AuditEventType::RecordingSealed,
+                user_id: None,
+                session_id: Some("s".into()),
+                source_ip: None,
+                details: "{}".into(),
+            };
+            route_audit_event(&theirs, &broker, None, &mut state, forged, producer).unwrap();
+            assert!(
+                matches!(ours.recv().unwrap(), Message::AuditNack { .. }),
+                "{producer}"
+            );
+            assert_eq!(state.events_persisted, 0);
+        }
+        let mut state = ServiceState::default();
+        for (name, digest) in [("../x", "ab".repeat(32)), ("001.mp4", "AB".repeat(32))] {
+            let file = (name.to_string(), digest);
+            note_sealed(&mut state, ("s", "rdp"), [file], "{}");
+        }
+        assert!(state.sealed.is_empty());
+        for n in 0..SEALS_WAITING + 5 {
+            note(&mut state, &n.to_string(), 0);
+        }
+        assert_eq!(state.sealed.len(), SEALS_WAITING, "what waits is bounded");
+        assert_eq!(state.sealed[0].session_id, "5");
     }
 
     /// A proxy supplies the metadata path. Without the check it could

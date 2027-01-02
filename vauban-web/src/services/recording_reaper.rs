@@ -10,11 +10,13 @@ use std::sync::Arc;
 use chrono::{Duration, Utc};
 use diesel::prelude::*;
 use diesel_async::RunQueryDsl;
+use shared::messages::AuditEventType;
 use shared::recording_paths::recording_root_relative;
 use tracing::{error, info, warn};
 
 use crate::db::DbPool;
 use crate::ipc::supervisor::SupervisorClient;
+use crate::ipc::{AuditClient, AuditEvent};
 use crate::schema::proxy_sessions::dsl;
 
 /// Stable task name for tracing (`task=recording_reaper`).
@@ -29,6 +31,8 @@ type CandidateRow = (
     uuid::Uuid,
     Option<String>,
     Option<chrono::DateTime<Utc>>,
+    // `recording_blake3`, for the line of the audit log.
+    Option<String>,
 );
 
 pub struct RecordingReaper {
@@ -38,6 +42,7 @@ pub struct RecordingReaper {
     max_size_gib: u64,
     batch_size: i64,
     storage_base: String,
+    audit: Option<Arc<AuditClient>>,
 }
 
 pub struct ReaperReport {
@@ -55,6 +60,7 @@ impl RecordingReaper {
         max_size_gib: u64,
         batch_size: i64,
         storage_base: String,
+        audit: Option<Arc<AuditClient>>,
     ) -> Self {
         Self {
             db_pool,
@@ -63,6 +69,7 @@ impl RecordingReaper {
             max_size_gib,
             batch_size,
             storage_base,
+            audit,
         }
     }
 
@@ -107,31 +114,31 @@ impl RecordingReaper {
                 .saturating_mul(1024)
                 .saturating_mul(1024);
             let mut conn = self.db_pool.get().await.map_err(|e| e.to_string())?;
-            let total = total_finalized_bytes(&mut conn).await?;
-            if total > max_bytes as i64 {
-                let mut quota_remaining = self.batch_size;
-                while quota_remaining > 0 && total > max_bytes as i64 {
-                    let candidates = select_quota_candidates(&mut conn, quota_remaining).await?;
-                    if candidates.is_empty() {
+            let max_bytes = i64::try_from(max_bytes).unwrap_or(i64::MAX);
+            let mut total = total_finalized_bytes(&mut conn).await?;
+            let mut quota_remaining = self.batch_size;
+            while quota_remaining > 0 && total > max_bytes {
+                let candidates = select_quota_candidates(&mut conn, quota_remaining).await?;
+                if candidates.is_empty() {
+                    break;
+                }
+                quota_remaining -= candidates.len() as i64;
+                for (row, size) in candidates {
+                    // Evidence is deleted to come back under the limit, and not
+                    // one recording more.
+                    if total <= max_bytes {
                         break;
                     }
-                    let count = candidates.len();
-                    for row in candidates {
-                        match self.reap_one(row, "quota").await {
-                            Ok(bytes) => {
-                                report.quota_reaped += 1;
-                                report.bytes_freed = report.bytes_freed.saturating_add(bytes);
-                            }
-                            Err(e) => {
-                                report.errors += 1;
-                                error!(task = TASK_NAME, pass = "quota", error = %e, "reap_one failed");
-                            }
+                    match self.reap_one(row, "quota").await {
+                        Ok(bytes) => {
+                            total = total.saturating_sub(size.unwrap_or(0));
+                            report.quota_reaped += 1;
+                            report.bytes_freed = report.bytes_freed.saturating_add(bytes);
                         }
-                    }
-                    quota_remaining -= count as i64;
-                    let total_now = total_finalized_bytes(&mut conn).await?;
-                    if total_now <= max_bytes as i64 {
-                        break;
+                        Err(e) => {
+                            report.errors += 1;
+                            error!(task = TASK_NAME, pass = "quota", error = %e, "reap_one failed");
+                        }
                     }
                 }
             }
@@ -141,7 +148,7 @@ impl RecordingReaper {
     }
 
     async fn reap_one(&self, row: CandidateRow, pass: &str) -> Result<u64, String> {
-        let (id, uuid, recording_path_opt, _disconnected_at) = row;
+        let (id, uuid, recording_path_opt, disconnected_at, digest) = row;
         let recording_path = recording_path_opt
             .ok_or_else(|| format!("missing recording_path for session id {id}"))?;
         let session_uuid = uuid.to_string();
@@ -159,6 +166,26 @@ impl RecordingReaper {
             return Err(delete_result
                 .error
                 .unwrap_or_else(|| "supervisor delete failed".into()));
+        }
+
+        // Evidence that goes leaves a line, whoever decided it. Nobody waits
+        // for it: a retention that stops with the audit fills the disk.
+        if let Some(audit) = self.audit.clone() {
+            let details = serde_json::json!({
+                "event": "recording_deleted",
+                "session_id": session_uuid,
+                "reason": pass,
+                "ended_at": disconnected_at,
+                "blake3": digest,
+                "bytes_freed": delete_result.bytes_freed,
+                "retention_days": self.retention_days,
+                "max_size_gib": self.max_size_gib,
+            });
+            let line = AuditEvent::new(AuditEventType::RecordingDeleted, details.to_string())
+                .session(session_uuid.clone());
+            std::mem::drop(tokio::spawn(crate::services::audit::written_at_last(
+                audit, line,
+            )));
         }
 
         let mut conn = self.db_pool.get().await.map_err(|e| e.to_string())?;
@@ -205,6 +232,7 @@ pub async fn select_age_candidates(
             dsl::uuid,
             dsl::recording_path,
             dsl::disconnected_at,
+            dsl::recording_blake3,
         ))
         .load(conn)
         .await
@@ -214,7 +242,7 @@ pub async fn select_age_candidates(
 pub async fn select_quota_candidates(
     conn: &mut diesel_async::AsyncPgConnection,
     limit: i64,
-) -> Result<Vec<CandidateRow>, String> {
+) -> Result<Vec<(CandidateRow, Option<i64>)>, String> {
     dsl::proxy_sessions
         .filter(dsl::is_recorded.eq(true))
         .filter(dsl::recording_path.is_not_null())
@@ -228,10 +256,14 @@ pub async fn select_quota_candidates(
         .order(dsl::disconnected_at.asc())
         .limit(limit)
         .select((
-            dsl::id,
-            dsl::uuid,
-            dsl::recording_path,
-            dsl::disconnected_at,
+            (
+                dsl::id,
+                dsl::uuid,
+                dsl::recording_path,
+                dsl::disconnected_at,
+                dsl::recording_blake3,
+            ),
+            dsl::recording_size_bytes,
         ))
         .load(conn)
         .await

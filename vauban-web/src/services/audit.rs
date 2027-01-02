@@ -100,9 +100,14 @@ pub fn correct_apart(state: &AppState, line: AuditEvent) {
 /// announced was not done. A correction the audit does not confirm is sent
 /// again in the background, a bounded number of times.
 pub async fn correct(state: &AppState, line: AuditEvent) {
-    let Some(client) = state.audit_client.clone() else {
-        return;
-    };
+    if let Some(client) = state.audit_client.clone() {
+        written_at_last(client, line).await;
+    }
+}
+
+/// The line of something done whatever the audit says, sent again until it is
+/// written: see [`correct`].
+pub async fn written_at_last(client: std::sync::Arc<crate::ipc::AuditClient>, line: AuditEvent) {
     let Err(e) = client.emit_confirmed(line.clone()).await else {
         return;
     };

@@ -23,10 +23,9 @@ pub struct RecordingData {
 }
 
 impl RecordingData {
-    /// The replay of a visit whose recording misses its end or some events
-    /// says so.
-    pub fn is_incomplete_visit(&self) -> bool {
-        self.is_mcp() && self.recording_lossy
+    /// The replay of a recording that misses its end or some events says so.
+    pub fn is_incomplete(&self) -> bool {
+        self.recording_lossy
     }
 
     /// Get session type badge class.

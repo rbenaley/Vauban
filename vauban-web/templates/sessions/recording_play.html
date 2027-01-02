@@ -31,10 +31,11 @@
         </div>
     </div>
 
-    {% if recording.is_incomplete_visit() %}
+    {% if recording.is_incomplete() %}
     <div class="rounded-md border border-amber-300 bg-amber-50 dark:border-amber-700 dark:bg-amber-900/30 px-3 py-2 text-sm text-amber-900 dark:text-amber-100" role="status" data-testid="recording-incomplete">
-        Incomplete recording: the visit was cut before its recording was closed, or some of its events could not be
-        written. This replay shows only what was written.
+        Incomplete recording: {% if recording.is_mcp() %}the visit was cut before its recording was closed, or some of
+        its events could not be written{% else %}a part of the session could not be written (disk full, write error){% endif %}.
+        This replay shows only what was written.
     </div>
     {% endif %}
 

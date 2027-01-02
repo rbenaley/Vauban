@@ -36,7 +36,7 @@ const HYDRATOR_RS: &str = include_str!("../../../vauban-web-evidence/src/hydrato
 #[test]
 fn iacs_download_handler_is_wired_for_pcap_bundle() {
     assert!(
-        SESSIONS_RS.contains("stream_iacs_pcap_zip(&state, &session_uuid_db, base_dir)"),
+        SESSIONS_RS.contains("stream_iacs_pcap_zip(&state, &place)"),
         "IACS sessions must dispatch to stream_iacs_pcap_zip"
     );
 }
@@ -73,7 +73,7 @@ fn iacs_zip_entries_pin_unix_mode_0600() {
         "meta.json entry must go through the 0o600 helper"
     );
     assert!(
-        SESSIONS_RS.contains("iacs_zip_entry_owner_rw(name)"),
+        SESSIONS_RS.contains("iacs_zip_entry_owner_rw(name.clone())"),
         "channel .pcap.gz entries must go through the 0o600 helper"
     );
 }
@@ -81,10 +81,10 @@ fn iacs_zip_entries_pin_unix_mode_0600() {
 #[test]
 fn meta_json_is_read_before_channel_files() {
     let meta_idx = SESSIONS_RS
-        .find("\"meta.json missing\"")
-        .expect("meta.json early-out required");
+        .find("let meta_buf = recording_evidence::manifest(state, place).await?")
+        .expect("meta.json comes first, compared with its seal");
     let channels_idx = SESSIONS_RS
-        .find("for ch in &meta.channels")
+        .find("for ch in meta.channels")
         .expect("channel iteration required");
     assert!(
         meta_idx < channels_idx,

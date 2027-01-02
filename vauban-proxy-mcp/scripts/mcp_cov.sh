@@ -127,7 +127,7 @@ MCP_FILES=(
   vauban-web/src/services/mcp_persist.rs
   vauban-web/src/services/mcp_rule_audit.rs
   vauban-web/src/services/mcp_storable.rs
-  vauban-web/src/services/recording_hydrator/mcp_place.rs
+  vauban-web/src/services/recording_hydrator/place.rs
   vauban-web/src/services/recording_hydrator/mcp_seal.rs
 )
 

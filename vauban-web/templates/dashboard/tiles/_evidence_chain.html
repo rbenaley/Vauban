@@ -41,6 +41,12 @@
       <span class="text-xs text-gray-500 dark:text-gray-400 uppercase tracking-wide">vaulted</span>
       <span class="font-mono text-sm text-emerald-600 dark:text-emerald-400">{{ snapshot.evidence_chain.hydrated_finalized }}</span>
     </div>
+    {% if snapshot.evidence_chain.lost > 0 %}
+    <div class="flex items-baseline justify-between" title="The files of these recordings are missing or cannot be read">
+      <span class="text-xs text-gray-500 dark:text-gray-400 uppercase tracking-wide">lost</span>
+      <span class="font-mono text-sm text-gray-700 dark:text-gray-300" data-testid="recordings-lost">{{ snapshot.evidence_chain.lost }}</span>
+    </div>
+    {% endif %}
     <div class="flex items-baseline justify-between border-t border-gray-100 dark:border-gray-700 pt-2">
       <span class="text-xs text-gray-500 dark:text-gray-400 uppercase tracking-wide">vault size</span>
       <span class="font-mono text-sm text-gray-700 dark:text-gray-300">

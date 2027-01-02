@@ -89,6 +89,9 @@ pub struct Fmp4Writer<W: Write> {
     base_decode_time: u64,
     bytes_written: u64,
     init_size: u64,
+    /// Of every byte of the file, in order: whoever has the file alone can
+    /// compare it.
+    hasher: blake3::Hasher,
 }
 
 impl<W: Write> Fmp4Writer<W> {
@@ -97,6 +100,8 @@ impl<W: Write> Fmp4Writer<W> {
         let moov = build_moov(sps, pps, width, height);
         writer.write_all(&ftyp)?;
         writer.write_all(&moov)?;
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(&ftyp).update(&moov);
         writer.flush()?;
         let init_size = (ftyp.len() + moov.len()) as u64;
         Ok(Self {
@@ -105,6 +110,7 @@ impl<W: Write> Fmp4Writer<W> {
             base_decode_time: 0,
             bytes_written: init_size,
             init_size,
+            hasher,
         })
     }
 
@@ -117,6 +123,7 @@ impl<W: Write> Fmp4Writer<W> {
         let mdat = build_mdat(samples);
         self.writer.write_all(&moof)?;
         self.writer.write_all(&mdat)?;
+        self.hasher.update(&moof).update(&mdat);
         self.writer.flush()?;
         self.bytes_written += (moof.len() + mdat.len()) as u64;
         self.base_decode_time += samples
@@ -128,6 +135,11 @@ impl<W: Write> Fmp4Writer<W> {
 
     pub fn bytes_written(&self) -> u64 {
         self.bytes_written
+    }
+
+    /// BLAKE3 (hex) of the file as written so far.
+    pub fn blake3_hex(&self) -> String {
+        self.hasher.finalize().to_hex().to_string()
     }
 
     pub fn init_size(&self) -> u64 {

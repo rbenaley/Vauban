@@ -126,14 +126,19 @@ pub struct DbJournalTemplate {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::services::db_journal::{check_integrity, parse};
+    use crate::services::db_journal::parse;
     use crate::templates::base::BaseTemplate;
 
     const HEADER: &str = r#"{"format":"postgres-jsonl-v1","engine":"postgres","route":"ssh_tls","role":"app_ro","database":"appdb","started":"2026-12-19T10:05:01.000000Z"}"#;
 
     fn render(journal_text: &str, seal: Option<&str>, filter: Filter, page: usize) -> String {
         let journal = parse(journal_text.as_bytes());
-        let integrity = check_integrity(journal_text.as_bytes(), seal, false);
+        let digest = blake3::hash(journal_text.as_bytes()).to_hex();
+        let integrity = match seal {
+            None => Integrity::NotSealed,
+            Some(seal) if digest.as_str() == seal => Integrity::Verified,
+            Some(_) => Integrity::Altered,
+        };
         let view = DbJournalView::new(
             uuid::Uuid::nil(),
             "PostgreSQL",
@@ -181,7 +186,7 @@ mod tests {
         let seal = blake3::hash(text.as_bytes()).to_hex().to_string();
         let html = render(&text, Some(&seal), Filter::default(), 1);
         assert!(html.contains("PostgreSQL Journal"));
-        assert!(html.contains("Integrity verified"));
+        assert!(html.contains("Verified: the files are what was sealed"));
         assert!(html.contains("UPDATE people SET salary = ? WHERE id = ?;"));
         assert!(html.contains("commit"));
         assert!(html.contains("Statement not recorded: ambiguous"));
@@ -208,7 +213,7 @@ mod tests {
         assert!(!html.contains("<script>alert(2)"));
         assert!(!html.contains("<b>not json</b>"));
         assert!(html.contains("&lt;script&gt;") || html.contains("&#60;script&#62;"));
-        assert!(html.contains("no integrity seal"));
+        assert!(html.contains("no digest was kept"));
     }
 
     #[test]
@@ -236,7 +241,7 @@ mod tests {
     fn an_altered_journal_and_a_cut_one_are_told() {
         let text = journal(&[r#"{"seq":1,"kind":"query","sql":"SELECT ?","status":"ok"}"#]);
         let html = render(&text, Some("00"), Filter::default(), 1);
-        assert!(html.contains("Integrity check FAILED"));
+        assert!(html.contains("changed after it was sealed"));
         let cut = text.trim_end().to_string();
         let html = render(&cut, None, Filter::default(), 1);
         assert!(html.contains("does not end with a complete line"));

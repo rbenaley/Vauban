@@ -924,6 +924,14 @@ pub struct DbTransportResolution {
     pub transport_deadline: Option<i64>,
 }
 
+/// One file of a recording and its BLAKE3 digest (hex).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SealedFile {
+    /// Relative to the folder of the recording.
+    pub name: String,
+    pub blake3: String,
+}
+
 /// Who pushes a key or tests one, and on which asset, with the token
 /// vauban-access signed for it (the one the supervisor connected with).
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -3531,11 +3539,16 @@ pub enum AuditEventType {
     /// An administrator let the directory give back what another had taken:
     /// a deleted account, or a group of a user.
     DirectoryHoldReleased,
+    /// vauban-audit described a recording and keeps its digests. Written by
+    /// the audit service itself: nobody else may say it.
+    RecordingSealed,
+    /// A recording was not what had been sealed when somebody read it.
+    RecordingAltered,
 }
 
 impl AuditEventType {
     /// Number of variants. Pinned by `audit_event_type_count_is_pinned`.
-    pub const COUNT: usize = 101;
+    pub const COUNT: usize = 103;
 
     /// Every variant, for table-driven tests and drift checks.
     pub const ALL: [AuditEventType; Self::COUNT] = [
@@ -3640,6 +3653,8 @@ impl AuditEventType {
         AuditEventType::RecordingDeleted,
         AuditEventType::WorkstationDecided,
         AuditEventType::DirectoryHoldReleased,
+        AuditEventType::RecordingSealed,
+        AuditEventType::RecordingAltered,
     ];
 
     /// Coarse category, for log pivoting and the drift test. EXHAUSTIVE match
@@ -3673,7 +3688,9 @@ impl AuditEventType {
             | AuditEventType::SessionObservationStopped
             | AuditEventType::SessionObservationDenied
             | AuditEventType::SessionObservationRevoked
-            | AuditEventType::RecordingDeleted => "session",
+            | AuditEventType::RecordingDeleted
+            | AuditEventType::RecordingSealed
+            | AuditEventType::RecordingAltered => "session",
             AuditEventType::UserCreated
             | AuditEventType::UserUpdated
             | AuditEventType::UserDeleted
@@ -5703,6 +5720,16 @@ pub enum Message {
         key_blob: Vec<u8>,
         public_key: String,
     },
+    /// The digests of a recording vauban-audit just described in its
+    /// `meta.json` (Audit -> Web), that file included. Web keeps them away
+    /// from the recording's folder and compares the files with them whenever
+    /// they are read. `protocol` is the session type of the proxy that closed
+    /// the files. A long list comes in several messages. Appended at END.
+    RecordingSealed {
+        session_id: String,
+        protocol: String,
+        files: Vec<SealedFile>,
+    },
 }
 
 /// Largest PNG payload of one [`Message::RdpSnapshotTile`].
@@ -6160,7 +6187,7 @@ mod tests {
         // and ALL together when appending a variant (never reorder existing
         // ones -- bincode encodes the index).
         assert_eq!(AuditEventType::ALL.len(), AuditEventType::COUNT);
-        assert_eq!(AuditEventType::COUNT, 101);
+        assert_eq!(AuditEventType::COUNT, 103);
     }
 
     #[test]
@@ -7955,6 +7982,8 @@ mod tests {
         assert_eq!(serialize(&AuditEventType::AuthSessionRevoked), vec![94]);
         assert_eq!(serialize(&AuditEventType::WorkstationDecided), vec![99]);
         assert_eq!(serialize(&AuditEventType::DirectoryHoldReleased), vec![100]);
+        assert_eq!(serialize(&AuditEventType::RecordingSealed), vec![101]);
+        assert_eq!(serialize(&AuditEventType::RecordingAltered), vec![102]);
         assert_eq!(AuditEventType::DbMandateIssued.category(), "session");
         assert_eq!(AuditEventType::DbMandateRevoked.category(), "session");
     }

@@ -40,7 +40,7 @@ async fn seed_iacs_asset(conn: &mut AsyncPgConnection, admin_id: i32) -> i32 {
         .expect("seed asset")
 }
 
-async fn seed_ews(conn: &mut AsyncPgConnection, user_id: i32) -> Uuid {
+pub(super) async fn seed_ews(conn: &mut AsyncPgConnection, user_id: i32) -> Uuid {
     let request_uuid = Uuid::new_v4();
     let ews_uuid = Uuid::new_v4();
     let now = Utc::now();

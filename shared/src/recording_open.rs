@@ -15,7 +15,7 @@
 //! # Invariants
 //!
 //! - **INV-1** no component below the base is ever resolved through a
-//!   symlink, for a write or for an unlink.
+//!   symlink, for a read, a write or an unlink.
 //! - **INV-2** [`WriteOpen::CreateNew`] never returns a descriptor on a
 //!   file that holds data. It creates the file, or reopens one that is
 //!   still empty (a lease whose reply was lost), or fails with
@@ -173,6 +173,27 @@ pub fn open_for_write(
     }
 }
 
+/// Open `relative_path` under `storage_base` for reading: a regular file, with
+/// no symlink on the way.
+///
+/// A folder, a pipe or a device put in the place of a recording is refused, and
+/// none of them makes the caller wait.
+pub fn open_for_read(storage_base: &Path, relative_path: &str) -> io::Result<File> {
+    let (dir, name) = parent_dir(storage_base, relative_path, false)?;
+    let fd = openat(
+        &dir,
+        name,
+        OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC | OFlag::O_NONBLOCK,
+        Mode::empty(),
+    )
+    .map_err(io::Error::from)?;
+    let stat = fstat(&fd).map_err(io::Error::from)?;
+    if SFlag::from_bits_truncate(stat.st_mode) & SFlag::S_IFMT != SFlag::S_IFREG {
+        return Err(invalid("not a regular file"));
+    }
+    Ok(File::from(fd))
+}
+
 /// Unlink `relative_path` under `storage_base`.
 ///
 /// Returns `false` when the file, or a directory on the way, does not
@@ -217,6 +238,36 @@ mod tests {
         file.read_to_string(&mut back).unwrap();
         assert_eq!(back, "data", "the descriptor is read-write");
         assert_eq!(std::fs::read(base.path().join(REL)).unwrap(), b"data");
+    }
+
+    /// SECURITY: what is read is a regular file that is where its path says. A
+    /// folder, a pipe (which would make the supervisor wait for a writer) and a
+    /// symlink on the way are refused.
+    #[test]
+    fn attack_a_read_of_anything_but_a_file_is_rejected() {
+        let base = tempfile::tempdir().unwrap();
+        let file = seed(base.path(), REL, b"evidence");
+        let mut read = String::new();
+        let mut opened = open_for_read(base.path(), REL).unwrap();
+        opened.read_to_string(&mut read).unwrap();
+        assert_eq!(read, "evidence");
+        assert!(opened.write_all(b"x").is_err(), "for reading only");
+
+        let dir = file.parent().unwrap();
+        nix::unistd::mkfifo(&dir.join("pipe"), Mode::from_bits_truncate(0o600)).unwrap();
+        symlink(&file, dir.join("link")).unwrap();
+        symlink(dir, base.path().join("2026/11/other")).unwrap();
+        for bad in [
+            "2026/11/sess",
+            "2026/11/sess/pipe",
+            "2026/11/sess/link",
+            "2026/11/other/session.cast",
+            "../x",
+        ] {
+            assert!(open_for_read(base.path(), bad).is_err(), "{bad}");
+        }
+        let gone = open_for_read(base.path(), "2026/11/sess/none").unwrap_err();
+        assert_eq!(gone.kind(), io::ErrorKind::NotFound);
     }
 
     #[test]

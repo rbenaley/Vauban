@@ -26,7 +26,12 @@ candidates remain. Two independent triggers per tick:
 1. **Age** -- delete when `disconnected_at < now - retention_days` (default 365).
 2. **Quota** -- when `retention_max_size_gib > 0` and total finalized
    `recording_size_bytes` exceeds the cap, delete oldest recordings
-   (FIFO by `disconnected_at`) even if younger than `retention_days`.
+   (FIFO by `disconnected_at`) even if younger than `retention_days`,
+   and stop as soon as the total is under the cap.
+
+Each deletion writes a `RecordingDeleted` line in the audit log (session,
+`reason` `age` or `quota`, digest, bytes freed), sent again until it is
+written: the deletion does not wait for it.
 
 Live sessions (`active`, `connecting`, `approved`, `pending`) are never
 candidates.

@@ -1,7 +1,7 @@
 /// Session and approval page handlers.
 use super::*;
 use crate::models::session::{SessionStatus, SessionType};
-use crate::services::mcp_evidence;
+use crate::services::{mcp_evidence, recording_evidence};
 
 /// Statuses that belong to the approval lifecycle. Session-state
 /// statuses (connecting, active, terminated, disconnected) are
@@ -3394,11 +3394,6 @@ pub async fn serve_recording(
     headers: axum::http::HeaderMap,
     axum::extract::Path(session_uuid_str): axum::extract::Path<String>,
 ) -> Result<axum::response::Response, AppError> {
-    use axum::body::Body;
-    use axum::http::{StatusCode, header};
-    use tokio::io::{AsyncReadExt, AsyncSeekExt};
-    use tokio_util::io::ReaderStream;
-
     if !perms.admin_view {
         return Err(AppError::Authorization(
             "Only administrators can access recordings".to_string(),
@@ -3422,7 +3417,7 @@ pub async fn serve_recording(
         .filter(dsl::uuid.eq(session_uuid))
         .first(&mut conn)
         .await
-        .map_err(|_| AppError::NotFound("Session not found".to_string()))?;
+        .map_err(no_such_session)?;
 
     if !session.is_recorded {
         return Err(AppError::NotFound(
@@ -3435,101 +3430,143 @@ pub async fn serve_recording(
         .as_deref()
         .ok_or_else(|| AppError::NotFound("Recording path not set".to_string()))?;
 
-    let storage_base = &state.config.recording.storage_path;
-    let relative_path = recording_path
-        .strip_prefix(storage_base)
-        .unwrap_or(recording_path)
-        .trim_start_matches('/');
-
-    let supervisor = state.supervisor.as_ref().ok_or_else(|| {
-        AppError::Internal(anyhow::anyhow!(
-            "Recording playback requires supervisor (SCM_RIGHTS)"
-        ))
-    })?;
-
-    let result = supervisor
-        .request_recording_file(&session.uuid.to_string(), relative_path)
-        .await
-        .map_err(|e| AppError::Internal(anyhow::anyhow!("Supervisor request failed: {}", e)))?;
-
-    if !result.success {
-        return Err(AppError::NotFound(format!(
-            "Recording file not available: {}",
-            result.error.unwrap_or_default()
-        )));
+    drop(conn);
+    // One flat file, of before recordings had a folder.
+    if recording_path.ends_with('/') {
+        return Err(AppError::NotFound(
+            "This recording is not a single video".to_string(),
+        ));
     }
+    let place = recording_place(&state, session.uuid, session.session_type, recording_path);
+    let flat = recording_evidence::flat_file(&state, &place).await?;
+    let name = format!("{clean_uuid}.mp4");
+    video_answer(&state, session.uuid, (flat, None), &headers, Some(name)).await
+}
 
-    let std_file = result.file.ok_or_else(|| {
-        AppError::Internal(anyhow::anyhow!(
-            "Supervisor returned success but no file descriptor"
-        ))
-    })?;
+/// The one row a recording page is about, or why it is not shown. A database
+/// that does not answer is not a session that does not exist.
+fn no_such_session(error: diesel::result::Error) -> AppError {
+    match error {
+        diesel::result::Error::NotFound => AppError::NotFound("Session not found".to_string()),
+        other => AppError::Database(other),
+    }
+}
 
-    let metadata = std_file
-        .metadata()
-        .map_err(|e| AppError::Internal(anyhow::anyhow!("Failed to read file metadata: {}", e)))?;
-    let file_size = metadata.len();
+/// Where the files of a recording are, for [`recording_evidence`].
+fn recording_place(
+    state: &AppState,
+    session: ::uuid::Uuid,
+    of_type: SessionType,
+    recording_path: &str,
+) -> recording_evidence::Place {
+    recording_evidence::Place {
+        session,
+        of_type,
+        dir: recording_path
+            .strip_prefix(&state.config.recording.storage_path)
+            .unwrap_or(recording_path)
+            .trim_start_matches('/')
+            .to_string(),
+    }
+}
 
-    let mut tokio_file = tokio::fs::File::from_std(std_file);
+/// A video, whole or the piece a player asks for. `file` was compared whole
+/// with its seal when it has one; sent whole, it is compared again.
+async fn video_answer(
+    state: &AppState,
+    session: ::uuid::Uuid,
+    (file, seal): (std::fs::File, Option<recording_evidence::Seal>),
+    headers: &axum::http::HeaderMap,
+    file_name: Option<String>,
+) -> Result<axum::response::Response, AppError> {
+    use axum::body::Body;
+    use axum::http::{StatusCode, header};
+    use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
+    let unreadable = |e| AppError::Internal(anyhow::anyhow!("recording not read: {e}"));
+    let file_size = file.metadata().map_err(unreadable)?.len();
     let range = headers
         .get(header::RANGE)
         .and_then(|v| v.to_str().ok())
         .and_then(|s| parse_range_header(s, file_size));
-
-    let common_headers = [
-        (header::CONTENT_TYPE, "video/mp4".to_string()),
-        (header::ACCEPT_RANGES, "bytes".to_string()),
-        (
-            header::CONTENT_DISPOSITION,
-            format!("inline; filename=\"{}.mp4\"", clean_uuid),
-        ),
-        (header::CACHE_CONTROL, "private, max-age=3600".to_string()),
-    ];
-
-    const CHUNK_SIZE: usize = 64 * 1024;
-
-    if let Some((start, end)) = range {
-        let length = end - start + 1;
-
-        tokio_file
-            .seek(std::io::SeekFrom::Start(start))
-            .await
-            .map_err(|e| AppError::Internal(anyhow::anyhow!("Seek failed: {}", e)))?;
-
-        let limited = tokio_file.take(length);
-        let stream = ReaderStream::with_capacity(limited, CHUNK_SIZE);
-
-        let mut builder = axum::http::Response::builder()
-            .status(StatusCode::PARTIAL_CONTENT)
-            .header(header::CONTENT_LENGTH, length.to_string())
-            .header(
-                header::CONTENT_RANGE,
-                format!("bytes {}-{}/{}", start, end, file_size),
-            );
-
-        for (k, v) in &common_headers {
-            builder = builder.header(k, v.as_str());
-        }
-
-        builder
-            .body(Body::from_stream(stream))
-            .map_err(|e| AppError::Internal(anyhow::anyhow!("Response build error: {}", e)))
-    } else {
-        let stream = ReaderStream::with_capacity(tokio_file, CHUNK_SIZE);
-
-        let mut builder = axum::http::Response::builder()
-            .status(StatusCode::OK)
-            .header(header::CONTENT_LENGTH, file_size.to_string());
-
-        for (k, v) in &common_headers {
-            builder = builder.header(k, v.as_str());
-        }
-
-        builder
-            .body(Body::from_stream(stream))
-            .map_err(|e| AppError::Internal(anyhow::anyhow!("Response build error: {}", e)))
+    let mut answer = axum::http::Response::builder()
+        .header(header::CONTENT_TYPE, "video/mp4")
+        .header(header::ACCEPT_RANGES, "bytes")
+        // Compared at each reading, so never kept by the browser.
+        .header(header::CACHE_CONTROL, "no-store");
+    if let Some(name) = file_name {
+        let shown = format!("inline; filename=\"{name}\"");
+        answer = answer.header(header::CONTENT_DISPOSITION, shown);
     }
+    let (answer, body) = match range {
+        Some((start, end)) => {
+            let length = end - start + 1;
+            let mut file = tokio::fs::File::from_std(file);
+            file.seek(std::io::SeekFrom::Start(start))
+                .await
+                .map_err(unreadable)?;
+            let piece = tokio_util::io::ReaderStream::with_capacity(file.take(length), 64 * 1024);
+            let answer = answer
+                .status(StatusCode::PARTIAL_CONTENT)
+                .header(header::CONTENT_LENGTH, length)
+                .header(
+                    header::CONTENT_RANGE,
+                    format!("bytes {start}-{end}/{file_size}"),
+                );
+            (answer, Body::from_stream(piece))
+        }
+        None => {
+            let pieces = recording_evidence::pieces(state, session, file, seal);
+            let answer = answer
+                .status(StatusCode::OK)
+                .header(header::CONTENT_LENGTH, file_size);
+            (answer, Body::from_stream(pieces))
+        }
+    };
+    answer
+        .body(body)
+        .map_err(|e| AppError::Internal(anyhow::anyhow!("Response build error: {e}")))
+}
+
+/// A file offered for download. Never kept by the browser.
+fn attachment(
+    content_type: &'static str,
+    file_name: String,
+    body: axum::body::Body,
+) -> Result<axum::response::Response, AppError> {
+    use axum::http::header;
+    axum::http::Response::builder()
+        .header(header::CONTENT_TYPE, content_type)
+        .header(header::CACHE_CONTROL, "no-store")
+        .header(
+            header::CONTENT_DISPOSITION,
+            format!("attachment; filename=\"{file_name}\""),
+        )
+        .body(body)
+        .map_err(|e| AppError::Internal(anyhow::anyhow!("Response build error: {e}")))
+}
+
+/// Write one file of a recording in a ZIP. `false`: it is not what was sealed,
+/// or cannot be read, and the archive must not end well.
+async fn zip_file<W: futures_util::AsyncWrite + Unpin>(
+    zip: &mut async_zip::base::write::ZipFileWriter<W>,
+    entry: async_zip::ZipEntry,
+    mut pieces: futures_util::stream::BoxStream<'static, std::io::Result<axum::body::Bytes>>,
+) -> bool {
+    use futures_util::StreamExt as _;
+    use futures_util::io::AsyncWriteExt as _;
+    let Ok(mut out) = zip.write_entry_stream(entry).await else {
+        return false;
+    };
+    while let Some(piece) = pieces.next().await {
+        let Ok(piece) = piece else {
+            return false;
+        };
+        if out.write_all(&piece).await.is_err() {
+            return false;
+        }
+    }
+    out.close().await.is_ok()
 }
 
 /// Parse an HTTP Range header value (e.g. "bytes=1234-5678" or "bytes=1234-").
@@ -3681,7 +3718,7 @@ pub async fn recording_detail(
         Ok(r) => r,
         // Anti-enumeration: every "not found"/"not recorded"/"path
         // missing" case collapses to the same generic 404.
-        Err(_) => return Err(AppError::NotFound("Not found".to_string())),
+        Err(e) => return Err(no_such_session(e)),
     };
 
     let (
@@ -3838,16 +3875,22 @@ pub async fn recording_detail(
         (None, false)
     };
 
-    // The files of an MCP visit are compared with their seal each time.
-    let mcp_check = match (s_type, &s_recording_path) {
-        (SessionType::Mcp, Some(path)) if integrity.is_some() || corrupt_integrity => {
-            let base = &state.config.recording.storage_path;
-            let dir = path.strip_prefix(base).unwrap_or(path);
-            let dir = dir.trim_start_matches('/');
-            Some(mcp_evidence::check(&state, s_uuid, dir).await)
+    // The files are compared with their seal each time.
+    let check = match &s_recording_path {
+        Some(path) if integrity.is_some() || corrupt_integrity => {
+            let place = recording_place(&state, s_uuid, s_type, path);
+            if s_type == SessionType::Mcp {
+                let said = mcp_evidence::check(&state, s_uuid, &place.dir).await;
+                Some((said.label(), said.class(), true))
+            } else {
+                let (said, audited) = recording_evidence::check(&state, &place).await;
+                Some((said.label(), said.class(), audited))
+            }
         }
         _ => None,
     };
+    let audited = check.is_some_and(|(_, _, audited)| audited);
+    let check = check.map(|(label, class, _)| (label, class));
 
     // Inspect Capture is only reachable when the hydrator has
     // finalized the bundle AND at least one direct-tcpip channel was
@@ -3905,7 +3948,8 @@ pub async fn recording_detail(
             String::new()
         },
         recording_lossy: s_recording_lossy,
-        mcp_check,
+        check,
+        audited,
     };
 
     let base = BaseTemplate::new(
@@ -3953,10 +3997,6 @@ pub async fn download_recording(
     perms: crate::auth::PermissionContext,
     axum::extract::Path(session_uuid): axum::extract::Path<::uuid::Uuid>,
 ) -> Result<axum::response::Response, AppError> {
-    use axum::body::Body;
-    use axum::http::header;
-    use tokio_util::io::ReaderStream;
-
     if !perms.admin_view {
         return Err(AppError::NotFound("Not found".to_string()));
     }
@@ -3985,7 +4025,7 @@ pub async fn download_recording(
         .await
     {
         Ok(r) => r,
-        Err(_) => return Err(AppError::NotFound("Not found".to_string())),
+        Err(e) => return Err(no_such_session(e)),
     };
 
     if !is_recorded {
@@ -3995,127 +4035,38 @@ pub async fn download_recording(
     let recording_path =
         recording_path_opt.ok_or_else(|| AppError::NotFound("Not found".to_string()))?;
 
-    let supervisor = state
-        .supervisor
-        .as_ref()
-        .ok_or_else(|| AppError::Internal(anyhow::anyhow!("Requires supervisor (SCM_RIGHTS)")))?;
-
-    let storage_base = &state.config.recording.storage_path;
-    let base_dir = recording_path
-        .strip_prefix(storage_base)
-        .unwrap_or(&recording_path)
-        .trim_start_matches('/');
-
-    match session_type {
-        SessionType::Ssh => {
-            let cast_relative = format!("{}session.cast", base_dir);
-            let result = supervisor
-                .request_recording_file(&session_uuid_db.to_string(), &cast_relative)
-                .await
-                .map_err(|e| {
-                    AppError::Internal(anyhow::anyhow!("Supervisor request failed: {}", e))
-                })?;
-
-            if !result.success {
-                return Err(AppError::NotFound("Recording file missing".to_string()));
-            }
-
-            let std_file = result.file.ok_or_else(|| {
-                AppError::Internal(anyhow::anyhow!("Supervisor returned success but no FD"))
-            })?;
-            let tokio_file = tokio::fs::File::from_std(std_file);
-            let stream = ReaderStream::with_capacity(tokio_file, 64 * 1024);
-            let filename = format!("{}.cast", session_uuid_db);
-            axum::http::Response::builder()
-                .header(header::CONTENT_TYPE, "application/x-asciicast")
-                .header(
-                    header::CONTENT_DISPOSITION,
-                    format!("attachment; filename=\"{}\"", filename),
-                )
-                .body(Body::from_stream(stream))
-                .map_err(|e| AppError::Internal(anyhow::anyhow!("Response build error: {}", e)))
-        }
-        SessionType::Rdp => stream_rdp_zip(&state, &session_uuid_db, base_dir).await,
-        SessionType::IacsTunnel => stream_iacs_pcap_zip(&state, &session_uuid_db, base_dir).await,
+    drop(conn);
+    let place = recording_place(&state, session_uuid_db, session_type, &recording_path);
+    let (content_type, file, extension) = match session_type {
+        SessionType::Ssh => ("application/x-asciicast", "session.cast", "cast"),
+        SessionType::Rdp => return stream_rdp_zip(&state, &place).await,
+        SessionType::IacsTunnel => return stream_iacs_pcap_zip(&state, &place).await,
         SessionType::Mcp => {
-            drop(conn);
-            let body = mcp_evidence::body(
-                &state,
-                session_uuid_db,
-                base_dir,
-                mcp_evidence::Part::Journal,
-            )
-            .await?;
-            let filename = format!("{}.mcp.jsonl", session_uuid_db);
-            axum::http::Response::builder()
-                .header(header::CONTENT_TYPE, "application/x-ndjson")
-                .header(header::CACHE_CONTROL, "no-store")
-                .header(
-                    header::CONTENT_DISPOSITION,
-                    format!("attachment; filename=\"{}\"", filename),
-                )
-                .body(body)
-                .map_err(|e| AppError::Internal(anyhow::anyhow!("Response build error: {}", e)))
+            let journal = mcp_evidence::Part::Journal;
+            let body = mcp_evidence::body(&state, session_uuid_db, &place.dir, journal).await?;
+            let name = format!("{session_uuid_db}.mcp.jsonl");
+            return attachment("application/x-ndjson", name, body);
         }
-        SessionType::Sftp => {
-            // The journal of the connection: one JSON line per request.
-            let relative = format!("{}{}", base_dir, shared::sftp_mandate::JOURNAL_FILE_NAME);
-            let result = supervisor
-                .request_recording_file(&session_uuid_db.to_string(), &relative)
-                .await
-                .map_err(|e| {
-                    AppError::Internal(anyhow::anyhow!("Supervisor request failed: {}", e))
-                })?;
-            if !result.success {
-                return Err(AppError::NotFound("Recording file missing".to_string()));
-            }
-            let std_file = result.file.ok_or_else(|| {
-                AppError::Internal(anyhow::anyhow!("Supervisor returned success but no FD"))
-            })?;
-            let tokio_file = tokio::fs::File::from_std(std_file);
-            let stream = ReaderStream::with_capacity(tokio_file, 64 * 1024);
-            let filename = format!("{}.sftp.jsonl", session_uuid_db);
-            axum::http::Response::builder()
-                .header(header::CONTENT_TYPE, "application/x-ndjson")
-                .header(
-                    header::CONTENT_DISPOSITION,
-                    format!("attachment; filename=\"{}\"", filename),
-                )
-                .body(Body::from_stream(stream))
-                .map_err(|e| AppError::Internal(anyhow::anyhow!("Response build error: {}", e)))
-        }
-        SessionType::Mysql | SessionType::Postgres => {
-            // The journal of the connection: one JSON line per event,
-            // under the name of its engine.
-            let engine = session_type
-                .sql_engine()
-                .ok_or_else(|| AppError::NotFound("Recording file missing".to_string()))?;
-            let relative = format!("{}{}", base_dir, engine.journal_file_name());
-            let result = supervisor
-                .request_recording_file(&session_uuid_db.to_string(), &relative)
-                .await
-                .map_err(|e| {
-                    AppError::Internal(anyhow::anyhow!("Supervisor request failed: {}", e))
-                })?;
-            if !result.success {
-                return Err(AppError::NotFound("Recording file missing".to_string()));
-            }
-            let std_file = result.file.ok_or_else(|| {
-                AppError::Internal(anyhow::anyhow!("Supervisor returned success but no FD"))
-            })?;
-            let tokio_file = tokio::fs::File::from_std(std_file);
-            let stream = ReaderStream::with_capacity(tokio_file, 64 * 1024);
-            let filename = format!("{}.{}.jsonl", session_uuid_db, engine.protocol());
-            axum::http::Response::builder()
-                .header(header::CONTENT_TYPE, "application/x-ndjson")
-                .header(
-                    header::CONTENT_DISPOSITION,
-                    format!("attachment; filename=\"{}\"", filename),
-                )
-                .body(Body::from_stream(stream))
-                .map_err(|e| AppError::Internal(anyhow::anyhow!("Response build error: {}", e)))
-        }
-    }
+        // The journal of the connection: one JSON line per request.
+        SessionType::Sftp => (
+            "application/x-ndjson",
+            shared::sftp_mandate::JOURNAL_FILE_NAME,
+            "sftp.jsonl",
+        ),
+        // One JSON line per event, under the name of its engine.
+        SessionType::Mysql => (
+            "application/x-ndjson",
+            shared::db_mandate::Engine::Mysql.journal_file_name(),
+            "mysql.jsonl",
+        ),
+        SessionType::Postgres => (
+            "application/x-ndjson",
+            shared::db_mandate::Engine::Postgres.journal_file_name(),
+            "postgres.jsonl",
+        ),
+    };
+    let body = recording_evidence::body(&state, &place, file).await?;
+    attachment(content_type, format!("{session_uuid_db}.{extension}"), body)
 }
 
 /// Build a streaming ZIP containing every segment `NNN.mp4` plus
@@ -4125,134 +4076,61 @@ pub async fn download_recording(
 /// segments are already compressed elementary streams.
 async fn stream_rdp_zip(
     state: &AppState,
-    session_uuid: &::uuid::Uuid,
-    base_dir: &str,
+    place: &recording_evidence::Place,
 ) -> Result<axum::response::Response, AppError> {
     use async_zip::base::write::ZipFileWriter;
     use async_zip::{Compression, ZipEntryBuilder};
     use axum::body::Body;
-    use axum::http::header;
-    use futures_util::io::AsyncWriteExt as FuturesAsyncWriteExt;
-    use tokio::io::{AsyncReadExt, duplex};
+    use futures_util::io::AsyncWriteExt as _;
     use tokio_util::io::ReaderStream;
 
-    let supervisor = state
-        .supervisor
-        .as_ref()
-        .ok_or_else(|| AppError::Internal(anyhow::anyhow!("Requires supervisor")))?;
-
-    // Read meta.json to discover the segment list.
-    let meta_relative = format!("{}meta.json", base_dir);
-    let meta_result = supervisor
-        .request_recording_file(&session_uuid.to_string(), &meta_relative)
-        .await
-        .map_err(|e| AppError::Internal(anyhow::anyhow!("Supervisor failed: {}", e)))?;
-
-    if !meta_result.success {
-        return Err(AppError::NotFound("meta.json missing".to_string()));
-    }
-
-    let meta_file = meta_result
-        .file
-        .ok_or_else(|| AppError::Internal(anyhow::anyhow!("No FD for meta.json")))?;
-    let mut tokio_meta = tokio::fs::File::from_std(meta_file);
-    let mut meta_buf = Vec::new();
-    tokio_meta
-        .read_to_end(&mut meta_buf)
-        .await
-        .map_err(|e| AppError::Internal(anyhow::anyhow!("read meta.json: {}", e)))?;
-
+    let meta_buf = recording_evidence::manifest(state, place).await?;
     let meta: RecordingMeta = serde_json::from_slice(&meta_buf)
         .map_err(|e| AppError::Internal(anyhow::anyhow!("invalid meta.json: {}", e)))?;
 
-    // Pre-fetch every segment FD (and the manifest content) BEFORE
-    // starting the streaming response, so a missing segment surfaces
-    // as a 404 rather than a truncated download.
-    let manifest_xml = build_mpd_xml(&session_uuid.to_string(), &meta.segments);
-
-    let mut segments: Vec<(String, std::fs::File)> = Vec::with_capacity(meta.segments.len());
+    // Every segment is opened and compared BEFORE the answer begins: a missing
+    // or an altered one is a refusal, not a truncated download.
+    let manifest_xml = build_mpd_xml(&place.session.to_string(), &meta.segments);
+    let mut segments = Vec::with_capacity(meta.segments.len());
     for seg in &meta.segments {
-        // Segment files on disk are written by `vauban-audit` with a
-        // three-digit zero-padded index (`001.mp4`, `002.mp4`, ...).
-        // See `vauban-audit/src/recording_manager.rs::compute_relative_path`
-        // and `build_mpd_xml` below, which both encode the index as
-        // `{:03}`. The ZIP entry name mirrors the on-disk layout so
-        // the archive can be re-played end-to-end with the bundled
-        // `manifest.mpd` without renaming.
-        let seg_relative = format!("{}{:03}.mp4", base_dir, seg.index);
-        let seg_result = supervisor
-            .request_recording_file(&session_uuid.to_string(), &seg_relative)
-            .await
-            .map_err(|e| AppError::Internal(anyhow::anyhow!("Supervisor failed: {}", e)))?;
-        if !seg_result.success {
-            return Err(AppError::NotFound(format!(
-                "segment {:03} missing",
-                seg.index
-            )));
-        }
-        let seg_file = seg_result.file.ok_or_else(|| {
-            AppError::Internal(anyhow::anyhow!("No FD for segment {:03}", seg.index))
-        })?;
-        segments.push((format!("{:03}.mp4", seg.index), seg_file));
+        // Three digits, as the proxy names them: the archive can be played
+        // with its `manifest.mpd` without renaming anything.
+        let name = format!("{:03}.mp4", seg.index);
+        let (file, seal) = recording_evidence::file(state, place, &name).await?;
+        let pieces = recording_evidence::pieces(state, place.session, file, seal);
+        segments.push((name, pieces));
     }
 
     // Stream the ZIP through a tokio::io::DuplexStream into the
     // response body. Capacity is generous (64 KiB) so the writer side
     // does not block on small frames.
-    let (writer, reader) = duplex(64 * 1024);
-    let session_uuid_owned = *session_uuid;
+    let (writer, reader) = tokio::io::duplex(64 * 1024);
+    let session = place.session;
     tokio::spawn(async move {
         let mut zip = ZipFileWriter::with_tokio(writer);
-
-        // 1) meta.json
-        let entry = ZipEntryBuilder::new("meta.json".into(), Compression::Stored).build();
-        if let Ok(mut e) = zip.write_entry_stream(entry).await {
-            let _ = e.write_all(&meta_buf).await;
-            let _ = e.close().await;
-        }
-
-        // 2) manifest.mpd
-        let entry = ZipEntryBuilder::new("manifest.mpd".into(), Compression::Stored).build();
-        if let Ok(mut e) = zip.write_entry_stream(entry).await {
-            let _ = e.write_all(manifest_xml.as_bytes()).await;
-            let _ = e.close().await;
-        }
-
-        // 3) Each segment NNN.mp4
-        for (name, file) in segments {
-            let entry = ZipEntryBuilder::new(name.into(), Compression::Stored).build();
-            let mut tokio_file = tokio::fs::File::from_std(file);
-            let mut buf = vec![0u8; 64 * 1024];
-            if let Ok(mut e) = zip.write_entry_stream(entry).await {
-                loop {
-                    match tokio_file.read(&mut buf).await {
-                        Ok(0) => break,
-                        Ok(n) => {
-                            if e.write_all(&buf[..n]).await.is_err() {
-                                break;
-                            }
-                        }
-                        Err(_) => break,
-                    }
-                }
+        let stored = |name: &str| ZipEntryBuilder::new(name.into(), Compression::Stored).build();
+        for (name, content) in [
+            ("meta.json", meta_buf.as_slice()),
+            ("manifest.mpd", manifest_xml.as_bytes()),
+        ] {
+            if let Ok(mut e) = zip.write_entry_stream(stored(name)).await {
+                let _ = e.write_all(content).await;
                 let _ = e.close().await;
             }
         }
-
+        for (name, pieces) in segments {
+            if !zip_file(&mut zip, stored(&name), pieces).await {
+                tracing::error!(session_uuid = %session, file = name, "rdp zip stopped");
+                return;
+            }
+        }
         let _ = zip.close().await;
-        tracing::debug!(session_uuid = %session_uuid_owned, "rdp zip stream complete");
+        tracing::debug!(session_uuid = %session, "rdp zip stream complete");
     });
 
     let stream = ReaderStream::with_capacity(reader, 64 * 1024);
-    let filename = format!("{}.zip", session_uuid);
-    axum::http::Response::builder()
-        .header(header::CONTENT_TYPE, "application/zip")
-        .header(
-            header::CONTENT_DISPOSITION,
-            format!("attachment; filename=\"{}\"", filename),
-        )
-        .body(Body::from_stream(stream))
-        .map_err(|e| AppError::Internal(anyhow::anyhow!("Response build error: {}", e)))
+    let name = format!("{}.zip", place.session);
+    attachment("application/zip", name, Body::from_stream(stream))
 }
 
 /// Stream a ZIP of `meta.json` + every `channels/NNN.pcap.gz` for an IACS session.
@@ -4268,39 +4146,14 @@ fn iacs_zip_entry_owner_rw(filename: impl Into<async_zip::ZipString>) -> async_z
 
 async fn stream_iacs_pcap_zip(
     state: &AppState,
-    session_uuid: &::uuid::Uuid,
-    base_dir: &str,
+    place: &recording_evidence::Place,
 ) -> Result<axum::response::Response, AppError> {
     use async_zip::base::write::ZipFileWriter;
     use axum::body::Body;
-    use axum::http::header;
-    use futures_util::io::AsyncWriteExt as FuturesAsyncWriteExt;
-    use tokio::io::{AsyncReadExt, duplex};
+    use futures_util::io::AsyncWriteExt as _;
     use tokio_util::io::ReaderStream;
 
-    let supervisor = state
-        .supervisor
-        .as_ref()
-        .ok_or_else(|| AppError::Internal(anyhow::anyhow!("Requires supervisor")))?;
-
-    let meta_relative = format!("{}meta.json", base_dir);
-    let meta_result = supervisor
-        .request_recording_file(&session_uuid.to_string(), &meta_relative)
-        .await
-        .map_err(|e| AppError::Internal(anyhow::anyhow!("Supervisor failed: {}", e)))?;
-    if !meta_result.success {
-        return Err(AppError::NotFound("meta.json missing".to_string()));
-    }
-    let meta_file = meta_result
-        .file
-        .ok_or_else(|| AppError::Internal(anyhow::anyhow!("No FD for meta.json")))?;
-    let mut tokio_meta = tokio::fs::File::from_std(meta_file);
-    let mut meta_buf = Vec::new();
-    tokio_meta
-        .read_to_end(&mut meta_buf)
-        .await
-        .map_err(|e| AppError::Internal(anyhow::anyhow!("read meta.json: {}", e)))?;
-
+    let meta_buf = recording_evidence::manifest(state, place).await?;
     #[derive(serde::Deserialize)]
     struct IacsChannelFile {
         file: String,
@@ -4312,27 +4165,15 @@ async fn stream_iacs_pcap_zip(
     let meta: IacsPcapBundleMeta = serde_json::from_slice(&meta_buf)
         .map_err(|e| AppError::Internal(anyhow::anyhow!("invalid meta.json: {}", e)))?;
 
-    let mut channel_files: Vec<(String, std::fs::File)> = Vec::with_capacity(meta.channels.len());
-    for ch in &meta.channels {
-        let ch_relative = format!("{}{}", base_dir, ch.file);
-        let ch_result = supervisor
-            .request_recording_file(&session_uuid.to_string(), &ch_relative)
-            .await
-            .map_err(|e| AppError::Internal(anyhow::anyhow!("Supervisor failed: {}", e)))?;
-        if !ch_result.success {
-            return Err(AppError::NotFound(format!(
-                "channel file {} missing",
-                ch.file
-            )));
-        }
-        let ch_file = ch_result
-            .file
-            .ok_or_else(|| AppError::Internal(anyhow::anyhow!("No FD for channel {}", ch.file)))?;
-        channel_files.push((ch.file.clone(), ch_file));
+    let mut channels = Vec::with_capacity(meta.channels.len());
+    for ch in meta.channels {
+        let (file, seal) = recording_evidence::file(state, place, &ch.file).await?;
+        let pieces = recording_evidence::pieces(state, place.session, file, seal);
+        channels.push((ch.file, pieces));
     }
 
-    let (writer, reader) = duplex(64 * 1024);
-    let session_uuid_owned = *session_uuid;
+    let (writer, reader) = tokio::io::duplex(64 * 1024);
+    let session = place.session;
     tokio::spawn(async move {
         let mut zip = ZipFileWriter::with_tokio(writer);
         let entry = iacs_zip_entry_owner_rw("meta.json");
@@ -4340,39 +4181,20 @@ async fn stream_iacs_pcap_zip(
             let _ = e.write_all(&meta_buf).await;
             let _ = e.close().await;
         }
-        for (name, file) in channel_files {
-            let entry = iacs_zip_entry_owner_rw(name);
-            let mut tokio_file = tokio::fs::File::from_std(file);
-            let mut buf = vec![0u8; 64 * 1024];
-            if let Ok(mut e) = zip.write_entry_stream(entry).await {
-                loop {
-                    match tokio_file.read(&mut buf).await {
-                        Ok(0) => break,
-                        Ok(n) => {
-                            if e.write_all(&buf[..n]).await.is_err() {
-                                break;
-                            }
-                        }
-                        Err(_) => break,
-                    }
-                }
-                let _ = e.close().await;
+        for (name, pieces) in channels {
+            let entry = iacs_zip_entry_owner_rw(name.clone());
+            if !zip_file(&mut zip, entry, pieces).await {
+                tracing::error!(session_uuid = %session, file = name, "iacs pcap zip stopped");
+                return;
             }
         }
         let _ = zip.close().await;
-        tracing::debug!(session_uuid = %session_uuid_owned, "iacs pcap zip stream complete");
+        tracing::debug!(session_uuid = %session, "iacs pcap zip stream complete");
     });
 
     let stream = ReaderStream::with_capacity(reader, 64 * 1024);
-    let filename = format!("{}.zip", session_uuid);
-    axum::http::Response::builder()
-        .header(header::CONTENT_TYPE, "application/zip")
-        .header(
-            header::CONTENT_DISPOSITION,
-            format!("attachment; filename=\"{}\"", filename),
-        )
-        .body(Body::from_stream(stream))
-        .map_err(|e| AppError::Internal(anyhow::anyhow!("Response build error: {}", e)))
+    let name = format!("{}.zip", place.session);
+    attachment("application/zip", name, Body::from_stream(stream))
 }
 
 // =====================================================================
@@ -4425,15 +4247,15 @@ pub struct InspectQuery {
 }
 
 /// Resolve the IACS recording identified by `session_uuid` against the
-/// caller permissions and return `(session_uuid_db, base_dir,
-/// industrial_protocol, asset_name, asset_hostname)`.
+/// caller permissions and return `(place, industrial_protocol, asset_name,
+/// asset_hostname)`.
 ///
 /// Returns the same generic 404 for every "not found / not IACS / not
 /// finalized" path so the URL space is unenumerable.
 async fn resolve_inspect_target(
     state: &AppState,
     session_uuid: ::uuid::Uuid,
-) -> Result<(::uuid::Uuid, String, String, String, String), AppError> {
+) -> Result<(recording_evidence::Place, String, String, String), AppError> {
     let mut conn = state
         .db_pool
         .get()
@@ -4471,7 +4293,10 @@ async fn resolve_inspect_target(
         .await
     {
         Ok(r) => r,
-        Err(_) => return Err(AppError::NotFound("Not found".to_string())),
+        Err(diesel::result::Error::NotFound) => {
+            return Err(AppError::NotFound("Not found".to_string()));
+        }
+        Err(e) => return Err(AppError::Database(e)),
     };
 
     let (
@@ -4497,16 +4322,8 @@ async fn resolve_inspect_target(
         return Err(AppError::NotFound("Not found".to_string()));
     }
     let recording_path = s_path.ok_or_else(|| AppError::NotFound("Not found".to_string()))?;
-    let storage_base = &state.config.recording.storage_path;
-    let base_dir = recording_path
-        .strip_prefix(storage_base)
-        .unwrap_or(&recording_path)
-        .trim_start_matches('/')
-        .to_string();
-
     Ok((
-        s_uuid,
-        base_dir,
+        recording_place(state, s_uuid, s_type, &recording_path),
         s_industrial_protocol.unwrap_or_else(|| "tcp".to_string()),
         asset_name,
         asset_hostname,
@@ -4516,73 +4333,34 @@ async fn resolve_inspect_target(
 /// Fetch and deserialize meta.json for the IACS recording.
 async fn fetch_inspect_meta(
     state: &AppState,
-    session_uuid: ::uuid::Uuid,
-    base_dir: &str,
+    place: &recording_evidence::Place,
 ) -> Result<IacsInspectMeta, AppError> {
-    use tokio::io::AsyncReadExt;
-    let supervisor = state
-        .supervisor
-        .as_ref()
-        .ok_or_else(|| AppError::Internal(anyhow::anyhow!("Requires supervisor")))?;
-    let meta_relative = format!("{}meta.json", base_dir);
-    let result = supervisor
-        .request_recording_file(&session_uuid.to_string(), &meta_relative)
-        .await
-        .map_err(|e| AppError::Internal(anyhow::anyhow!("Supervisor failed: {}", e)))?;
-    if !result.success {
-        return Err(AppError::NotFound("Not found".to_string()));
-    }
-    let std_file = result
-        .file
-        .ok_or_else(|| AppError::Internal(anyhow::anyhow!("No FD for meta.json")))?;
-    let mut tokio_file = tokio::fs::File::from_std(std_file);
-    let mut buf = Vec::new();
-    tokio_file
-        .read_to_end(&mut buf)
-        .await
-        .map_err(|e| AppError::Internal(anyhow::anyhow!("Read meta: {}", e)))?;
-    let meta: IacsInspectMeta =
-        serde_json::from_slice(&buf).map_err(|_| AppError::NotFound("Not found".to_string()))?;
-    Ok(meta)
+    let raw = recording_evidence::manifest(state, place).await?;
+    serde_json::from_slice(&raw).map_err(|_| AppError::NotFound("Not found".to_string()))
 }
 
 /// Fetch the gzipped PCAP for one channel and return the decompressed
 /// raw bytes ready for `analyze_channel_bytes` / `analyze_packet_bytes`.
 async fn fetch_inspect_channel_pcap(
     state: &AppState,
-    session_uuid: ::uuid::Uuid,
-    base_dir: &str,
+    place: &recording_evidence::Place,
     channel_file: &str,
 ) -> Result<Vec<u8>, AppError> {
     use std::io::Read as _;
-    use tokio::io::AsyncReadExt;
-    let supervisor = state
-        .supervisor
-        .as_ref()
-        .ok_or_else(|| AppError::Internal(anyhow::anyhow!("Requires supervisor")))?;
-    let relative = format!("{}{}", base_dir, channel_file);
-    let result = supervisor
-        .request_recording_file(&session_uuid.to_string(), &relative)
-        .await
-        .map_err(|e| AppError::Internal(anyhow::anyhow!("Supervisor failed: {}", e)))?;
-    if !result.success {
-        return Err(AppError::NotFound("Not found".to_string()));
-    }
-    let std_file = result
-        .file
-        .ok_or_else(|| AppError::Internal(anyhow::anyhow!("No FD for channel pcap")))?;
-    let mut tokio_file = tokio::fs::File::from_std(std_file);
-    let mut gz = Vec::new();
-    tokio_file
-        .read_to_end(&mut gz)
-        .await
-        .map_err(|e| AppError::Internal(anyhow::anyhow!("Read pcap.gz: {}", e)))?;
-    let mut decoder = flate2::read::GzDecoder::new(&gz[..]);
-    let mut decompressed = Vec::new();
-    decoder
-        .read_to_end(&mut decompressed)
-        .map_err(|_| AppError::NotFound("Not found".to_string()))?;
-    Ok(decompressed)
+    // Compared whole by `file`, then read from the same open file.
+    let (mut file, _) = recording_evidence::file(state, place, channel_file).await?;
+    let unreadable = |e| AppError::Internal(anyhow::anyhow!("Read pcap.gz: {e}"));
+    tokio::task::spawn_blocking(move || {
+        let mut gz = Vec::new();
+        file.read_to_end(&mut gz).map_err(unreadable)?;
+        let mut decompressed = Vec::new();
+        flate2::read::GzDecoder::new(&gz[..])
+            .read_to_end(&mut decompressed)
+            .map_err(|_| AppError::NotFound("Not found".to_string()))?;
+        Ok(decompressed)
+    })
+    .await
+    .map_err(|e| unreadable(std::io::Error::other(e)))?
 }
 
 fn build_filter_view(
@@ -4658,10 +4436,10 @@ pub async fn inspect_capture(
         return Err(AppError::NotFound("Not found".to_string()));
     }
 
-    let (s_uuid, base_dir, industrial_protocol, asset_name, asset_hostname) =
+    let (place, industrial_protocol, asset_name, asset_hostname) =
         resolve_inspect_target(&state, session_uuid).await?;
 
-    let meta = fetch_inspect_meta(&state, s_uuid, &base_dir).await?;
+    let meta = fetch_inspect_meta(&state, &place).await?;
     if meta.channels.is_empty() {
         return Err(AppError::NotFound("Not found".to_string()));
     }
@@ -4677,7 +4455,7 @@ pub async fn inspect_capture(
         .find(|c| c.index == selected_channel)
         .ok_or_else(|| AppError::NotFound("Not found".to_string()))?;
 
-    let pcap = fetch_inspect_channel_pcap(&state, s_uuid, &base_dir, &target_channel.file).await?;
+    let pcap = fetch_inspect_channel_pcap(&state, &place, &target_channel.file).await?;
     let profile = industrial_to_profile(&industrial_protocol);
     let summaries = analyze_channel_bytes(&pcap, profile)
         .map_err(|_| AppError::NotFound("Not found".to_string()))?;
@@ -4698,7 +4476,7 @@ pub async fn inspect_capture(
     };
 
     let page = page_summaries(summaries, filter);
-    let session_uuid_str = s_uuid.to_string();
+    let session_uuid_str = place.session.to_string();
     let initial_list =
         build_packet_list_view(page, &session_uuid_str, selected_channel, filter_view);
 
@@ -4777,15 +4555,14 @@ pub async fn inspect_capture_packet_list(
         return Err(AppError::NotFound("Not found".to_string()));
     }
 
-    let (s_uuid, base_dir, industrial_protocol, _, _) =
-        resolve_inspect_target(&state, session_uuid).await?;
-    let meta = fetch_inspect_meta(&state, s_uuid, &base_dir).await?;
+    let (place, industrial_protocol, _, _) = resolve_inspect_target(&state, session_uuid).await?;
+    let meta = fetch_inspect_meta(&state, &place).await?;
     let target = meta
         .channels
         .iter()
         .find(|c| c.index == channel)
         .ok_or_else(|| AppError::NotFound("Not found".to_string()))?;
-    let pcap = fetch_inspect_channel_pcap(&state, s_uuid, &base_dir, &target.file).await?;
+    let pcap = fetch_inspect_channel_pcap(&state, &place, &target.file).await?;
 
     let profile = industrial_to_profile(&industrial_protocol);
     let summaries = analyze_channel_bytes(&pcap, profile)
@@ -4807,7 +4584,7 @@ pub async fn inspect_capture_packet_list(
     };
 
     let page = page_summaries(summaries, filter);
-    let session_uuid_str = s_uuid.to_string();
+    let session_uuid_str = place.session.to_string();
     let list = build_packet_list_view(page, &session_uuid_str, channel, filter_view);
 
     let template = PacketListPartial { list };
@@ -4840,20 +4617,19 @@ pub async fn inspect_capture_packet_detail(
         return Err(AppError::NotFound("Not found".to_string()));
     }
 
-    let (s_uuid, base_dir, industrial_protocol, _, _) =
-        resolve_inspect_target(&state, session_uuid).await?;
-    let meta = fetch_inspect_meta(&state, s_uuid, &base_dir).await?;
+    let (place, industrial_protocol, _, _) = resolve_inspect_target(&state, session_uuid).await?;
+    let meta = fetch_inspect_meta(&state, &place).await?;
     let target = meta
         .channels
         .iter()
         .find(|c| c.index == channel)
         .ok_or_else(|| AppError::NotFound("Not found".to_string()))?;
-    let pcap = fetch_inspect_channel_pcap(&state, s_uuid, &base_dir, &target.file).await?;
+    let pcap = fetch_inspect_channel_pcap(&state, &place, &target.file).await?;
 
     let profile = industrial_to_profile(&industrial_protocol);
     let detail = analyze_packet_bytes(&pcap, profile, frame_idx)
         .ok_or_else(|| AppError::NotFound("Not found".to_string()))?;
-    let session_uuid_str = s_uuid.to_string();
+    let session_uuid_str = place.session.to_string();
     let vm = PacketDetailViewModel::from_detail(detail, &session_uuid_str, channel);
 
     let template = PacketDetailPartial { detail: vm };
@@ -4917,7 +4693,7 @@ pub async fn serve_manifest(
         .filter(dsl::uuid.eq(session_uuid))
         .first(&mut conn)
         .await
-        .map_err(|_| AppError::NotFound("Session not found".to_string()))?;
+        .map_err(no_such_session)?;
 
     if !session.is_recorded {
         return Err(AppError::NotFound(
@@ -4930,45 +4706,10 @@ pub async fn serve_manifest(
         .as_deref()
         .ok_or_else(|| AppError::NotFound("Recording path not set".to_string()))?;
 
-    let storage_base = &state.config.recording.storage_path;
-    let base_dir = recording_path
-        .strip_prefix(storage_base)
-        .unwrap_or(recording_path)
-        .trim_start_matches('/');
-    let meta_relative = format!("{}meta.json", base_dir);
-
-    let supervisor = state
-        .supervisor
-        .as_ref()
-        .ok_or_else(|| AppError::Internal(anyhow::anyhow!("Requires supervisor (SCM_RIGHTS)")))?;
-
-    let result = supervisor
-        .request_recording_file(&session.uuid.to_string(), &meta_relative)
-        .await
-        .map_err(|e| AppError::Internal(anyhow::anyhow!("Supervisor request failed: {}", e)))?;
-
-    if !result.success {
-        return Err(AppError::NotFound(format!(
-            "meta.json not available: {}",
-            result.error.unwrap_or_default()
-        )));
-    }
-
-    let meta_file = result.file.ok_or_else(|| {
-        AppError::Internal(anyhow::anyhow!("Supervisor returned success but no FD"))
-    })?;
-
-    let mut tokio_file = tokio::fs::File::from_std(meta_file);
-    let mut json_buf = String::new();
-    {
-        use tokio::io::AsyncReadExt;
-        tokio_file
-            .read_to_string(&mut json_buf)
-            .await
-            .map_err(|e| AppError::Internal(anyhow::anyhow!("Failed to read meta.json: {}", e)))?;
-    }
-
-    let meta: RecordingMeta = serde_json::from_str(&json_buf)
+    drop(conn);
+    let place = recording_place(&state, session.uuid, session.session_type, recording_path);
+    let raw = recording_evidence::manifest(&state, &place).await?;
+    let meta: RecordingMeta = serde_json::from_slice(&raw)
         .map_err(|e| AppError::Internal(anyhow::anyhow!("Invalid meta.json: {}", e)))?;
 
     let mpd = build_mpd_xml(&session_uuid_str, &meta.segments);
@@ -4976,7 +4717,7 @@ pub async fn serve_manifest(
     axum::http::Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, "application/dash+xml")
-        .header(header::CACHE_CONTROL, "private, max-age=3600")
+        .header(header::CACHE_CONTROL, "no-store")
         .body(Body::from(mpd))
         .map_err(|e| AppError::Internal(anyhow::anyhow!("Response build error: {}", e)))
 }
@@ -5057,11 +4798,6 @@ pub async fn serve_segment(
     headers: axum::http::HeaderMap,
     axum::extract::Path((session_uuid_str, segment_str)): axum::extract::Path<(String, String)>,
 ) -> Result<axum::response::Response, AppError> {
-    use axum::body::Body;
-    use axum::http::{StatusCode, header};
-    use tokio::io::{AsyncReadExt, AsyncSeekExt};
-    use tokio_util::io::ReaderStream;
-
     if !perms.admin_view {
         return Err(AppError::Authorization(
             "Only administrators can access recordings".to_string(),
@@ -5087,7 +4823,7 @@ pub async fn serve_segment(
         .filter(dsl::uuid.eq(session_uuid))
         .first(&mut conn)
         .await
-        .map_err(|_| AppError::NotFound("Session not found".to_string()))?;
+        .map_err(no_such_session)?;
 
     if !session.is_recorded {
         return Err(AppError::NotFound(
@@ -5100,95 +4836,11 @@ pub async fn serve_segment(
         .as_deref()
         .ok_or_else(|| AppError::NotFound("Recording path not set".to_string()))?;
 
-    let storage_base = &state.config.recording.storage_path;
-    let base_dir = recording_path
-        .strip_prefix(storage_base)
-        .unwrap_or(recording_path)
-        .trim_start_matches('/');
-    let segment_relative = format!("{}{}.mp4", base_dir, segment_name);
-
-    let supervisor = state
-        .supervisor
-        .as_ref()
-        .ok_or_else(|| AppError::Internal(anyhow::anyhow!("Requires supervisor (SCM_RIGHTS)")))?;
-
-    let result = supervisor
-        .request_recording_file(&session.uuid.to_string(), &segment_relative)
-        .await
-        .map_err(|e| AppError::Internal(anyhow::anyhow!("Supervisor request failed: {}", e)))?;
-
-    if !result.success {
-        return Err(AppError::NotFound(format!(
-            "Segment not available: {}",
-            result.error.unwrap_or_default()
-        )));
-    }
-
-    let std_file = result.file.ok_or_else(|| {
-        AppError::Internal(anyhow::anyhow!("Supervisor returned success but no FD"))
-    })?;
-
-    let metadata = std_file
-        .metadata()
-        .map_err(|e| AppError::Internal(anyhow::anyhow!("Failed to read file metadata: {}", e)))?;
-    let file_size = metadata.len();
-
-    let mut tokio_file = tokio::fs::File::from_std(std_file);
-
-    let range = headers
-        .get(header::RANGE)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| parse_range_header(s, file_size));
-
-    let common_headers = [
-        (header::CONTENT_TYPE, "video/mp4".to_string()),
-        (header::ACCEPT_RANGES, "bytes".to_string()),
-        (header::CACHE_CONTROL, "private, max-age=3600".to_string()),
-    ];
-
-    const CHUNK_SIZE: usize = 64 * 1024;
-
-    if let Some((start, end)) = range {
-        let length = end - start + 1;
-
-        tokio_file
-            .seek(std::io::SeekFrom::Start(start))
-            .await
-            .map_err(|e| AppError::Internal(anyhow::anyhow!("Seek failed: {}", e)))?;
-
-        let limited = tokio_file.take(length);
-        let stream = ReaderStream::with_capacity(limited, CHUNK_SIZE);
-
-        let mut builder = axum::http::Response::builder()
-            .status(StatusCode::PARTIAL_CONTENT)
-            .header(header::CONTENT_LENGTH, length.to_string())
-            .header(
-                header::CONTENT_RANGE,
-                format!("bytes {}-{}/{}", start, end, file_size),
-            );
-
-        for (k, v) in &common_headers {
-            builder = builder.header(k, v.as_str());
-        }
-
-        builder
-            .body(Body::from_stream(stream))
-            .map_err(|e| AppError::Internal(anyhow::anyhow!("Response build error: {}", e)))
-    } else {
-        let stream = ReaderStream::with_capacity(tokio_file, CHUNK_SIZE);
-
-        let mut builder = axum::http::Response::builder()
-            .status(StatusCode::OK)
-            .header(header::CONTENT_LENGTH, file_size.to_string());
-
-        for (k, v) in &common_headers {
-            builder = builder.header(k, v.as_str());
-        }
-
-        builder
-            .body(Body::from_stream(stream))
-            .map_err(|e| AppError::Internal(anyhow::anyhow!("Response build error: {}", e)))
-    }
+    drop(conn);
+    let place = recording_place(&state, session.uuid, session.session_type, recording_path);
+    // Whole, before any piece of it: a player asks for pieces.
+    let segment = recording_evidence::file(&state, &place, &format!("{segment_name}.mp4")).await?;
+    video_answer(&state, session.uuid, segment, &headers, None).await
 }
 
 /// Serve an SSH asciicast recording file (.cast).
@@ -5200,9 +4852,7 @@ pub async fn serve_ssh_recording(
     perms: crate::auth::PermissionContext,
     axum::extract::Path(session_uuid_str): axum::extract::Path<String>,
 ) -> Result<axum::response::Response, AppError> {
-    use axum::body::Body;
     use axum::http::header;
-    use tokio_util::io::ReaderStream;
 
     if !perms.admin_view {
         return Err(AppError::Authorization(
@@ -5224,7 +4874,7 @@ pub async fn serve_ssh_recording(
         .filter(dsl::uuid.eq(session_uuid))
         .first(&mut conn)
         .await
-        .map_err(|_| AppError::NotFound("Session not found".to_string()))?;
+        .map_err(no_such_session)?;
 
     if !session.is_recorded {
         return Err(AppError::NotFound(
@@ -5237,52 +4887,18 @@ pub async fn serve_ssh_recording(
         .as_deref()
         .ok_or_else(|| AppError::NotFound("Recording path not set".to_string()))?;
 
-    let storage_base = &state.config.recording.storage_path;
-    let base_dir = recording_path
-        .strip_prefix(storage_base)
-        .unwrap_or(recording_path)
-        .trim_start_matches('/');
-    if session.session_type == SessionType::Mcp {
-        drop(conn);
-        let body =
-            mcp_evidence::body(&state, session.uuid, base_dir, mcp_evidence::Part::Replay).await?;
-        // Checked at each reading, so never kept by the browser.
-        return axum::http::Response::builder()
-            .header(header::CONTENT_TYPE, "application/x-asciicast")
-            .header(header::CACHE_CONTROL, "no-store")
-            .body(body)
-            .map_err(|e| AppError::Internal(anyhow::anyhow!("Response build error: {}", e)));
-    }
-    let cast_relative = format!("{}session.cast", base_dir);
-
-    let supervisor = state
-        .supervisor
-        .as_ref()
-        .ok_or_else(|| AppError::Internal(anyhow::anyhow!("Requires supervisor (SCM_RIGHTS)")))?;
-
-    let result = supervisor
-        .request_recording_file(&session.uuid.to_string(), &cast_relative)
-        .await
-        .map_err(|e| AppError::Internal(anyhow::anyhow!("Supervisor request failed: {}", e)))?;
-
-    if !result.success {
-        return Err(AppError::NotFound(format!(
-            "Recording not available: {}",
-            result.error.unwrap_or_default()
-        )));
-    }
-
-    let std_file = result.file.ok_or_else(|| {
-        AppError::Internal(anyhow::anyhow!("Supervisor returned success but no FD"))
-    })?;
-
-    let tokio_file = tokio::fs::File::from_std(std_file);
-    let stream = ReaderStream::with_capacity(tokio_file, 64 * 1024);
-
+    drop(conn);
+    let place = recording_place(&state, session.uuid, session.session_type, recording_path);
+    let body = if session.session_type == SessionType::Mcp {
+        mcp_evidence::body(&state, session.uuid, &place.dir, mcp_evidence::Part::Replay).await?
+    } else {
+        recording_evidence::body(&state, &place, "session.cast").await?
+    };
+    // Checked at each reading, so never kept by the browser.
     axum::http::Response::builder()
         .header(header::CONTENT_TYPE, "application/x-asciicast")
-        .header(header::CACHE_CONTROL, "private, max-age=3600")
-        .body(Body::from_stream(stream))
+        .header(header::CACHE_CONTROL, "no-store")
+        .body(body)
         .map_err(|e| AppError::Internal(anyhow::anyhow!("Response build error: {}", e)))
 }
 

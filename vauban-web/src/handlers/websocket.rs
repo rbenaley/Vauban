@@ -2342,13 +2342,19 @@ async fn handle_terminal_socket(
             use crate::schema::proxy_sessions::dsl;
             if let Ok(session_uuid) = ::uuid::Uuid::parse_str(&session_id) {
                 if is_recording {
-                    let recording_path = format!(
-                        "{}/{}/{:02}/{}/",
-                        state.config.recording.storage_path,
-                        now.format("%Y"),
-                        now.format("%m"),
-                        session_id
-                    );
+                    // The proxy names the folder after the month the session
+                    // began, which may not be the one it ends in.
+                    let began = dsl::proxy_sessions
+                        .filter(dsl::uuid.eq(session_uuid))
+                        .select(dsl::connected_at)
+                        .first::<Option<chrono::DateTime<chrono::Utc>>>(&mut conn)
+                        .await;
+                    let recording_path =
+                        crate::services::recording_hydrator::recording_dir_for_session(
+                            &state.config.recording.storage_path,
+                            &session_id,
+                            began.ok().flatten().unwrap_or(now),
+                        );
                     let update_result = diesel::update(
                         dsl::proxy_sessions
                             .filter(dsl::uuid.eq(session_uuid))
@@ -3017,13 +3023,19 @@ async fn handle_rdp_socket(
             use crate::schema::proxy_sessions::dsl;
             if let Ok(session_uuid) = ::uuid::Uuid::parse_str(&session_id) {
                 if is_recording {
-                    let recording_path = format!(
-                        "{}/{}/{:02}/{}/",
-                        state.config.recording.storage_path,
-                        now.format("%Y"),
-                        now.format("%m"),
-                        session_id
-                    );
+                    // The proxy names the folder after the month the session
+                    // began, which may not be the one it ends in.
+                    let began = dsl::proxy_sessions
+                        .filter(dsl::uuid.eq(session_uuid))
+                        .select(dsl::connected_at)
+                        .first::<Option<chrono::DateTime<chrono::Utc>>>(&mut conn)
+                        .await;
+                    let recording_path =
+                        crate::services::recording_hydrator::recording_dir_for_session(
+                            &state.config.recording.storage_path,
+                            &session_id,
+                            began.ok().flatten().unwrap_or(now),
+                        );
                     let update_result = diesel::update(
                         dsl::proxy_sessions
                             .filter(dsl::uuid.eq(session_uuid))

@@ -318,8 +318,13 @@ impl TestBroker {
         let handle = thread::spawn(move || {
             // Hold the SCM_RIGHTS socket end open for the broker's lifetime.
             let fd_raw: RawFd = fd_sock.as_raw_fd();
+            // macOS may close a descriptor that is on its way when the sender
+            // closes its own copy: the directory then read an end of file.
+            // The copies are kept until the receiver has long had its own.
+            let mut sent: Vec<(Instant, TcpStream)> = Vec::new();
 
             while !stop_t.load(Ordering::Relaxed) {
+                sent.retain(|(at, _)| at.elapsed() < Duration::from_millis(500));
                 match poll_readable(&[channel.read_fd()], 50) {
                     Ok(ready) if !ready.is_empty() => {}
                     Ok(_) => continue,
@@ -355,8 +360,7 @@ impl TestBroker {
                                 success: true,
                                 error: None,
                             });
-                            // The receiver now owns a dup; our copy can close.
-                            drop(stream);
+                            sent.push((Instant::now(), stream));
                         }
                         Err(e) => {
                             let _ = channel.send(&Message::TcpConnectResponse {

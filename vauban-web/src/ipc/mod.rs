@@ -26,7 +26,7 @@ pub use correlated::{
 };
 
 pub use access::{AccessIpcClient, IssuedSessionToken};
-pub use audit::{AuditClient, AuditEvent, CRITICAL_ACK_TIMEOUT_SECS};
+pub use audit::{AuditClient, AuditEvent, CRITICAL_ACK_TIMEOUT_SECS, SealedRecording};
 pub use auth::AuthIpcClient;
 pub use clients::*;
 pub use mcp_hitl_queue::{HitlOutcome, SentDecision};

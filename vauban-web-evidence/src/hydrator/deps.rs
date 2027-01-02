@@ -39,6 +39,9 @@ pub struct MetaOpen {
     pub json: String,
 }
 
+/// Where a pass stopped.
+pub type Cursor = (DateTime<Utc>, i32);
+
 /// Outcome of a supervisor FD read for `meta.json`.
 #[derive(Debug, Clone)]
 pub enum MetaFdOutcome {
@@ -53,8 +56,11 @@ pub enum MetaFdOutcome {
 
 #[async_trait]
 pub trait HydratorDb: Send + Sync {
+    /// Recordings of ended sessions not finalized yet, oldest first, from
+    /// `after` on (the creation date and the id of the last one looked at).
     async fn load_pending_candidates(
         &self,
+        after: Option<Cursor>,
         batch_size: i64,
     ) -> Result<Vec<PendingCandidate>, String>;
     async fn load_pending_by_id(&self, session_id: i32)
@@ -71,7 +77,7 @@ pub trait MetaFd: Send + Sync {
         &self,
         session_uuid: &Uuid,
         meta_relative: &str,
-        most_bytes: Option<u64>,
+        most_bytes: u64,
     ) -> Result<MetaFdOutcome, String>;
 
     /// The visit has no seal and none will come (its proxy died): seal

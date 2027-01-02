@@ -45,7 +45,8 @@ on a `proxy_sessions` row. The helper:
    `RecordingHydrator::hydrate_session_id(id)`.
 3. `hydrate_session_id` SELECTs the row by id (gated by `is_recorded
    = true AND recording_path IS NOT NULL AND recording_finalized_at
-   IS NULL`), requests `meta.json` from the supervisor, parses, and
+   IS NULL AND disconnected_at IS NOT NULL`: a tunnel open for hours has
+   its folder and no seal yet), requests `meta.json` from the supervisor, parses, and
    UPDATEs the integrity columns -- all idempotent under concurrent
    enqueues.
 
@@ -259,11 +260,34 @@ All under the `recording.*` prefix:
 | Key | Default | Effect |
 |---|---|---|
 | `hydration_enabled` | `true` | Spawn the bootstrap + per-call-site enqueue + daily cron at boot |
-| `hydration_batch_size` | `50` | Max rows per bootstrap/cron pass |
+| `hydration_batch_size` | `50` | Rows looked at in one pass. Each pass begins after the last row of the one before, so recordings that cannot be finalized do not hide the others |
 | `hydration_missing_meta_grace_secs` | `300` | After this delay, missing `meta.json` flips from "retry" to "marked lost"; an MCP recording that has a journal is sealed by web as incomplete instead |
 | `hydration_enqueue_delay_secs` | `5` | PRIMARY grace between `UPDATE disconnected_at` and the actual hydrate call |
 | `recording_daily_cron_timezone` | `Europe/Brussels` | IANA timezone shared by hydrator + reaper SAFETY crons |
 | `hydration_daily_cron_hour` | `4` | Local hour (0..=23) at which the SAFETY reconciliation runs |
+
+## Recordings that were never finalized
+
+Before each run the hydrator writes the place of the recording of every ended
+session that has none: a session closed by the periodic cleanup did not say where
+its files are. One whose files are gone is then marked lost: it is counted as
+*lost* on the dashboard, no longer as *hydrating*.
+
+A `meta.json` the supervisor cannot open (too many open files, disk error) is not
+a missing one: the recording is looked at again at the next pass.
+
+## *This recording was changed after it was sealed*
+
+The files of a recording, or its `meta.json`, are not what was sealed. Nothing of
+it is shown, and the audit log has a `RecordingAltered` line with the file.
+
+1. Keep the folder as it is, and a copy of the audit log.
+2. Compare: the `RecordingSealed` line of the session, in the audit log, gives the
+   digest of each file (`b3sum <file>`), and `vauban-audit verify --pubkey` says
+   whether the log is whole.
+3. Look for who can write in the recordings: nobody but the supervisor should.
+
+The mark is never taken away, even when the file is put back.
 
 ## Related references
 

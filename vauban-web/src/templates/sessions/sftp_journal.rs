@@ -102,14 +102,19 @@ pub struct SftpJournalTemplate {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::services::sftp_journal::{PAGE_SIZE, check_integrity, parse};
+    use crate::services::sftp_journal::{PAGE_SIZE, parse};
     use crate::templates::base::BaseTemplate;
 
     const HEADER: &str = r#"{"format":"sftp-jsonl-v1","session_id":"5b0f2a3c-1111-4222-8333-444455556666","started":"2026-11-29T10:05:01.000000Z"}"#;
 
     fn render(journal_text: &str, seal: Option<&str>, page: usize) -> String {
         let journal = parse(journal_text.as_bytes());
-        let integrity = check_integrity(journal_text.as_bytes(), seal, false);
+        let digest = blake3::hash(journal_text.as_bytes()).to_hex();
+        let integrity = match seal {
+            None => Integrity::NotSealed,
+            Some(seal) if digest.as_str() == seal => Integrity::Verified,
+            Some(_) => Integrity::Altered,
+        };
         let view = SftpJournalView::new(
             uuid::Uuid::nil(),
             "alice".to_string(),
@@ -215,10 +220,10 @@ mod tests {
     fn integrity_banner_follows_the_seal() {
         let text = format!("{HEADER}\n{}\n", line("SSH_FXP_STAT", "/a", "SSH_FX_OK"));
         let seal = blake3::hash(text.as_bytes()).to_hex().to_string();
-        assert!(render(&text, Some(&seal), 1).contains("Integrity verified"));
+        assert!(render(&text, Some(&seal), 1).contains("Verified: the files are what was sealed"));
         let other = "0".repeat(64);
-        assert!(render(&text, Some(&other), 1).contains("Integrity check FAILED"));
-        assert!(render(&text, None, 1).contains("no integrity seal yet"));
+        assert!(render(&text, Some(&other), 1).contains("changed after it was sealed"));
+        assert!(render(&text, None, 1).contains("no digest was kept"));
     }
 
     #[test]

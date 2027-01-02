@@ -1298,6 +1298,7 @@ async fn async_main() -> Result<bool, Box<dyn std::error::Error>> {
             storage_base: config.recording.storage_path.clone(),
             cron_tz,
             cron_hour: config.recording.retention_daily_cron_hour,
+            audit: app_state.audit_client.clone(),
         };
         std::mem::drop(vauban_web::tasks::run_bootstrap_retention(
             &handle,
@@ -1333,6 +1334,18 @@ async fn async_main() -> Result<bool, Box<dyn std::error::Error>> {
             Arc::clone(expiry),
         )
         .await;
+    }
+
+    // The seals of recordings, those that came while web was starting first.
+    if let Some(seals) = app_state
+        .audit_client
+        .as_ref()
+        .and_then(|audit| audit.take_seals())
+    {
+        tokio::spawn(vauban_web::services::recording_evidence::follow(
+            app_state.clone(),
+            seals,
+        ));
     }
 
     // Build application router

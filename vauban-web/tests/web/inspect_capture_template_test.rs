@@ -389,7 +389,8 @@ mod recording_visibility {
                 String::new()
             },
             recording_lossy: false,
-            mcp_check: None,
+            check: None,
+            audited: true,
         }
     }
 

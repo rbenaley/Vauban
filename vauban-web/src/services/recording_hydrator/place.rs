@@ -1,9 +1,13 @@
-//! Where the recording of an ended MCP visit is, written on its row.
+//! Where the recording of an ended session is, written on its row.
 //!
-//! The proxy names the directory after the visit; web writes it on the row
-//! when the visit ends. An end that did not (a visit the proxy ended by
-//! itself, a caller that hung up) would leave a sealed recording no page
-//! and no reconciliation pass ever looks at.
+//! A proxy names the folder after the session and the month it began; web
+//! writes it on the row when the session ends. An end that did not (a session
+//! closed by the periodic cleanup, a visit its proxy ended by itself, a caller
+//! that hung up) would leave a sealed recording no page and no reconciliation
+//! pass ever looks at, counted as on its way for ever.
+//!
+//! SFTP and SQL connections are not here: their proxy names their folder when
+//! they open.
 
 use diesel::prelude::*;
 use diesel_async::RunQueryDsl;
@@ -21,16 +25,21 @@ type Unplaced = (
     chrono::DateTime<chrono::Utc>,
 );
 
-/// Write the place of the recording on every ended MCP visit that lacks it,
-/// or on `only` that one. Returns how many rows were completed.
-pub async fn place_recordings_of_ended_visits(
+/// Write the place of the recording on every ended session that lacks it, or
+/// on `only` that one. Returns how many rows were completed.
+pub async fn place_recordings_of_ended_sessions(
     pool: &DbPool,
     storage_base: &str,
     only: Option<i32>,
 ) -> Result<usize, String> {
     let mut conn = pool.get().await.map_err(|e| format!("pool: {e}"))?;
     let mut ended = dsl::proxy_sessions
-        .filter(dsl::session_type.eq(SessionType::Mcp))
+        .filter(dsl::session_type.eq_any([
+            SessionType::Ssh,
+            SessionType::Rdp,
+            SessionType::IacsTunnel,
+            SessionType::Mcp,
+        ]))
         .filter(dsl::status.ne_all(SessionStatus::OPEN_AS_STR))
         .filter(dsl::is_recorded.eq(true))
         .filter(dsl::disconnected_at.is_not_null())

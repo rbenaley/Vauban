@@ -9,7 +9,9 @@ use serde::Deserialize;
 use tracing::{debug, error, info, warn};
 use uuid::Uuid;
 
-use super::deps::{HydratorDb, MetaFd, MetaFdOutcome, Notify, PendingCandidate, SessionKind};
+use super::deps::{
+    Cursor, HydratorDb, MetaFd, MetaFdOutcome, Notify, PendingCandidate, SessionKind,
+};
 use super::mcp_pace::McpPace;
 
 /// Stable identifier used by [`shared::tasks::spawn_periodic`] for
@@ -56,6 +58,10 @@ struct RdpSegment {
 
 #[derive(Debug, Deserialize)]
 struct RdpMeta {
+    /// `file` when the digests are those of the files. Absent from older
+    /// recordings: they are those of the pictures, before they were put in one.
+    #[serde(default)]
+    digest_of: Option<String>,
     segments: Vec<RdpSegment>,
 }
 
@@ -132,6 +138,8 @@ pub struct IntegrityBundle {
     pub incomplete: bool,
     /// Digest of the replay file next to the journal (MCP only).
     pub replay_blake3: Option<String>,
+    /// Digest of the `meta.json` all this was read from.
+    pub manifest_blake3: Option<String>,
 }
 
 /// Outcome of a single tick (used by tests and metrics).
@@ -144,14 +152,6 @@ pub struct HydrationReport {
     pub marked_finalized_legacy_flat: usize,
     pub marked_finalized_corrupt: usize,
     pub errored: usize,
-}
-
-impl HydrationReport {
-    /// Another tick now would only meet the same rows again.
-    #[must_use]
-    pub fn made_no_progress(&self) -> bool {
-        self.scanned == self.skipped_missing_meta + self.errored
-    }
 }
 
 /// Errors raised by the hydrator's tick loop.
@@ -172,6 +172,9 @@ pub struct RecordingHydrator<D, F, N> {
     missing_meta_grace: Duration,
     notify: Option<Arc<N>>,
     mcp_pace: tokio::sync::Mutex<McpPace>,
+    /// The next pass begins after the last row of this one: recordings that
+    /// cannot be finalized for now do not hide the ones behind them.
+    cursor: std::sync::Mutex<Option<Cursor>>,
 }
 
 impl<D, F, N> RecordingHydrator<D, F, N>
@@ -196,15 +199,20 @@ where
             missing_meta_grace,
             notify,
             mcp_pace: tokio::sync::Mutex::default(),
+            cursor: std::sync::Mutex::default(),
         }
     }
 
     pub async fn tick(&self) -> Result<HydrationReport, HydrationError> {
+        let after = *self.cursor.lock().unwrap_or_else(|e| e.into_inner());
         let candidates = self
             .db
-            .load_pending_candidates(self.batch_size)
+            .load_pending_candidates(after, self.batch_size)
             .await
             .map_err(HydrationError::Database)?;
+        // None left: the next pass begins again with the oldest.
+        *self.cursor.lock().unwrap_or_else(|e| e.into_inner()) =
+            candidates.last().map(|c| (c.created_at, c.id));
 
         let mut report = HydrationReport {
             scanned: candidates.len(),
@@ -440,9 +448,11 @@ where
             }
         };
 
-        // `meta.json` of a visit is written by its proxy: never read past
-        // the most a seal needs.
-        let most = (session_kind == SessionKind::Mcp).then_some(MCP_META_MAX_BYTES);
+        // Never read past the most a seal needs, whoever wrote the file.
+        let most = match session_kind {
+            SessionKind::Mcp => MCP_META_MAX_BYTES,
+            _ => META_MAX_BYTES,
+        };
         let outcome = match self.meta_fd.read_meta(uuid, &meta_relative, most).await {
             Ok(o) => o,
             Err(e) => return HydrationOutcome::Error(format!("meta fd: {e}")),
@@ -450,17 +460,15 @@ where
 
         let json = match outcome {
             MetaFdOutcome::Found(open) => open.json,
-            // An MCP recording is never given up, nor sealed a second time, on
-            // a refusal: it is looked at again.
-            MetaFdOutcome::Refused(e) if session_kind == SessionKind::Mcp => {
+            // A recording is never given up, nor sealed a second time, on a
+            // refusal: it is looked at again.
+            MetaFdOutcome::Refused(e) => {
                 return HydrationOutcome::Error(format!("meta fd: {e}"));
             }
-            MetaFdOutcome::Missing | MetaFdOutcome::Refused(_) => {
-                return HydrationOutcome::MissingMeta;
-            }
+            MetaFdOutcome::Missing => return HydrationOutcome::MissingMeta,
             MetaFdOutcome::TooLarge => {
                 return HydrationOutcome::CorruptMeta(format!(
-                    "meta.json larger than {MCP_META_MAX_BYTES} bytes"
+                    "meta.json larger than {most} bytes"
                 ));
             }
         };
@@ -472,7 +480,11 @@ where
         }
 
         match parse_meta(session_kind, &json) {
-            Ok(bundle) => HydrationOutcome::Bundle(bundle),
+            Ok(mut bundle) => {
+                let digest = blake3::hash(json.as_bytes()).to_hex().to_string();
+                bundle.manifest_blake3 = Some(digest);
+                HydrationOutcome::Bundle(bundle)
+            }
             Err(reason) => HydrationOutcome::CorruptMeta(reason),
         }
     }
@@ -512,6 +524,10 @@ impl Drop for Sealing {
 
 /// Largest `meta.json` of an MCP visit read: a real one is under a kibibyte.
 pub const MCP_META_MAX_BYTES: u64 = 64 * 1024;
+
+/// Largest `meta.json` of another recording read. A list of ten thousand files
+/// is a few mebibytes.
+pub const META_MAX_BYTES: u64 = 8 * 1024 * 1024;
 
 enum HydrationOutcome {
     Bundle(IntegrityBundle),
@@ -570,6 +586,7 @@ pub fn parse_meta(session_kind: SessionKind, buf: &str) -> Result<IntegrityBundl
                 codec: None,
                 incomplete: false,
                 replay_blake3: None,
+                manifest_blake3: None,
             })
         }
         SessionKind::Rdp => {
@@ -612,6 +629,7 @@ pub fn parse_meta(session_kind: SessionKind, buf: &str) -> Result<IntegrityBundl
                 codec: Some(first.codec_string.clone()),
                 incomplete: false,
                 replay_blake3: None,
+                manifest_blake3: None,
             })
         }
         SessionKind::Iacs => {
@@ -638,6 +656,7 @@ pub fn parse_meta(session_kind: SessionKind, buf: &str) -> Result<IntegrityBundl
                 codec: None,
                 incomplete: false,
                 replay_blake3: None,
+                manifest_blake3: None,
             })
         }
         SessionKind::Mcp => {
@@ -664,6 +683,7 @@ pub fn parse_meta(session_kind: SessionKind, buf: &str) -> Result<IntegrityBundl
                     || meta.refused_events > 0
                     || meta.equivalence_verified == Some(false),
                 replay_blake3: Some(meta.cast_blake3_hex).filter(|h| is_valid_blake3_hex(h)),
+                manifest_blake3: None,
             })
         }
         SessionKind::Sftp => {
@@ -689,6 +709,7 @@ pub fn parse_meta(session_kind: SessionKind, buf: &str) -> Result<IntegrityBundl
                 codec: None,
                 incomplete: false,
                 replay_blake3: None,
+                manifest_blake3: None,
             })
         }
         SessionKind::Mysql | SessionKind::Postgres => {
@@ -719,21 +740,84 @@ pub fn parse_meta(session_kind: SessionKind, buf: &str) -> Result<IntegrityBundl
                 codec: None,
                 incomplete: false,
                 replay_blake3: None,
+                manifest_blake3: None,
             })
         }
     }
 }
 
+/// The digest of a recording, and its files but `meta.json`, each with its
+/// digest, as that file gives them. `None`: what it gives is not the digest of
+/// the file.
+pub fn sealed_files(kind: SessionKind, json: &str) -> Result<SealedFiles, String> {
+    let bundle = parse_meta(kind, json)?;
+    let only = |name: &str| vec![(name.to_string(), Some(bundle.blake3_hex.clone()))];
+    let files = match kind {
+        SessionKind::Ssh => only("session.cast"),
+        SessionKind::Sftp => only("session.sftp.jsonl"),
+        SessionKind::Mysql => only("session.mysql.jsonl"),
+        SessionKind::Postgres => only("session.postgres.jsonl"),
+        SessionKind::Rdp => {
+            let meta: RdpMeta = serde_json::from_str(json).map_err(|e| e.to_string())?;
+            let of_files = meta.digest_of.as_deref() == Some("file");
+            let digest = |s: &RdpSegment| of_files.then(|| s.blake3_hex.clone());
+            meta.segments
+                .iter()
+                .map(|s| (format!("{:03}.mp4", s.index), digest(s)))
+                .collect()
+        }
+        SessionKind::Iacs => {
+            let meta: IacsPcapMeta = serde_json::from_str(json).map_err(|e| e.to_string())?;
+            // Nobody has checked that the digest of the whole is the one of
+            // its parts.
+            if aggregate_rdp_blake3(&meta.channels) != bundle.blake3_hex {
+                return Err("the digest of the channels is not the one of the capture".to_string());
+            }
+            meta.channels
+                .into_iter()
+                .filter(|c| !c.blake3_hex.is_empty())
+                .map(|c| (c.file, Some(c.blake3_hex)))
+                .collect()
+        }
+        SessionKind::Mcp => return Err("an MCP visit has its own seal".to_string()),
+    };
+    let well_formed = |(name, digest): &(String, Option<String>)| {
+        let none = || "0".repeat(64);
+        shared::recording_seal::is_well_formed(&shared::messages::SealedFile {
+            name: name.clone(),
+            blake3: digest.clone().unwrap_or_else(none),
+        })
+    };
+    if !files.iter().all(well_formed) {
+        return Err("a file of the recording is not well described".to_string());
+    }
+    Ok((bundle.blake3_hex, files))
+}
+
+/// See [`sealed_files`].
+pub type SealedFiles = (String, Vec<(String, Option<String>)>);
+
 pub fn aggregate_rdp_blake3<S: HasSegmentHash>(segments: &[S]) -> String {
+    aggregate_blake3(segments.iter().map(HasSegmentHash::blake3_hex))
+}
+
+/// The digest of a whole from the digests of its parts, in their order.
+pub fn aggregate_blake3<'a>(digests: impl IntoIterator<Item = &'a str>) -> String {
     let mut hasher = Hasher::new();
-    for s in segments {
-        hasher.update(s.blake3_hex().as_bytes());
+    for digest in digests {
+        hasher.update(digest.as_bytes());
     }
     hasher.finalize().to_hex().to_string()
 }
 
 pub trait HasSegmentHash {
     fn blake3_hex(&self) -> &str;
+}
+
+impl HasSegmentHash for IacsChannelMeta {
+    fn blake3_hex(&self) -> &str {
+        &self.blake3_hex
+    }
 }
 
 impl HasSegmentHash for RdpSegment {
@@ -1338,17 +1422,12 @@ mod unsealed_tests {
         meta: Option<&'static str>,
         seal: Result<Option<IntegrityBundle>, String>,
         asked: Mutex<Vec<String>>,
-        most: Mutex<Vec<Option<u64>>>,
+        most: Mutex<Vec<u64>>,
     }
 
     #[async_trait::async_trait]
     impl MetaFd for Files {
-        async fn read_meta(
-            &self,
-            _: &Uuid,
-            _: &str,
-            most: Option<u64>,
-        ) -> Result<MetaFdOutcome, String> {
+        async fn read_meta(&self, _: &Uuid, _: &str, most: u64) -> Result<MetaFdOutcome, String> {
             self.most.lock().unwrap().push(most);
             Ok(match self.meta {
                 Some(HUGE) => MetaFdOutcome::TooLarge,
@@ -1379,7 +1458,11 @@ mod unsealed_tests {
 
     #[async_trait::async_trait]
     impl HydratorDb for Db {
-        async fn load_pending_candidates(&self, _: i64) -> Result<Vec<PendingCandidate>, String> {
+        async fn load_pending_candidates(
+            &self,
+            _: Option<Cursor>,
+            _: i64,
+        ) -> Result<Vec<PendingCandidate>, String> {
             Ok(self.candidate.lock().unwrap().iter().cloned().collect())
         }
         async fn load_pending_by_id(&self, _: i32) -> Result<Option<PendingCandidate>, String> {
@@ -1428,6 +1511,7 @@ mod unsealed_tests {
             codec: None,
             incomplete: true,
             replay_blake3: None,
+            manifest_blake3: None,
         }
     }
 
@@ -1437,7 +1521,7 @@ mod unsealed_tests {
         lost: usize,
         told: usize,
         asked: Vec<String>,
-        most: Vec<Option<u64>>,
+        most: Vec<u64>,
     }
 
     async fn hydrate(
@@ -1531,13 +1615,23 @@ mod unsealed_tests {
             assert_eq!((seen.report.errored, seen.lost, seen.told), (1, 0, 0));
             assert!(seen.asked.is_empty() && seen.persisted.is_empty());
         }
-        let seen = hydrate(SessionKind::Ssh, 301, Some(REFUSED), Ok(None), false).await;
-        assert_eq!((seen.report.marked_finalized_lost, seen.lost), (1, 1));
+        for kind in [
+            SessionKind::Ssh,
+            SessionKind::Rdp,
+            SessionKind::Iacs,
+            SessionKind::Sftp,
+            SessionKind::Mysql,
+            SessionKind::Postgres,
+        ] {
+            let seen = hydrate(kind, 301, Some(REFUSED), Ok(None), false).await;
+            assert_eq!((seen.report.errored, seen.lost), (1, 0), "{kind:?}");
+        }
     }
 
     /// Attack: a proxy writes a `meta.json` without end. It is asked for
     /// bounded, refused as corrupt, and its row leaves the list of those
-    /// looked at again. The other kinds are read as before.
+    /// looked at again. The other kinds are
+    /// bounded too.
     #[tokio::test]
     async fn attack_a_huge_meta_json_leaves_the_pending_list() {
         let seal = Ok(Some(sealed()));
@@ -1545,9 +1639,12 @@ mod unsealed_tests {
         let corrupt = seen.report.marked_finalized_corrupt;
         assert_eq!((corrupt, seen.lost, seen.told), (1, 1, 1));
         assert!(seen.asked.is_empty() && seen.persisted.is_empty());
-        assert_eq!(seen.most, [Some(MCP_META_MAX_BYTES)]);
-        let seen = hydrate(SessionKind::Ssh, 60, Some("{}"), Ok(None), false).await;
-        assert_eq!(seen.most, [None]);
+        assert_eq!(seen.most, [MCP_META_MAX_BYTES]);
+        for kind in [SessionKind::Ssh, SessionKind::Rdp, SessionKind::Iacs] {
+            let seen = hydrate(kind, 60, Some(HUGE), Ok(None), false).await;
+            assert_eq!(seen.report.marked_finalized_corrupt, 1, "{kind:?}");
+            assert_eq!(seen.most, [META_MAX_BYTES]);
+        }
     }
 
     /// Files whose sealing lasts until the test lets it end.
@@ -1559,12 +1656,7 @@ mod unsealed_tests {
 
     #[async_trait::async_trait]
     impl MetaFd for SlowSeal {
-        async fn read_meta(
-            &self,
-            _: &Uuid,
-            _: &str,
-            _: Option<u64>,
-        ) -> Result<MetaFdOutcome, String> {
+        async fn read_meta(&self, _: &Uuid, _: &str, _: u64) -> Result<MetaFdOutcome, String> {
             Ok(MetaFdOutcome::Missing)
         }
         async fn seal_journal(&self, _: &Uuid, _: &str) -> Result<Option<IntegrityBundle>, String> {
@@ -1678,19 +1770,116 @@ mod unsealed_tests {
         }
     }
 
-    /// Rows that can only be met again end a run of ticks.
-    #[test]
-    fn a_report_without_progress_says_so() {
-        let report = |scanned, finalized, skipped_missing_meta, errored| HydrationReport {
-            scanned,
-            finalized,
-            skipped_missing_meta,
-            errored,
-            ..HydrationReport::default()
+    /// SECURITY: fifty recordings that cannot be finalized do not hide the one
+    /// behind them: each pass begins where the last one stopped, and the next
+    /// run begins again with the oldest.
+    #[tokio::test]
+    async fn attack_blocked_recordings_do_not_hide_the_others() {
+        struct Rows(Vec<PendingCandidate>, Mutex<Vec<i32>>);
+        #[async_trait::async_trait]
+        impl HydratorDb for Rows {
+            async fn load_pending_candidates(
+                &self,
+                after: Option<Cursor>,
+                n: i64,
+            ) -> Result<Vec<PendingCandidate>, String> {
+                let next = |c: &&PendingCandidate| after.is_none_or(|a| (c.created_at, c.id) > a);
+                Ok(self
+                    .0
+                    .iter()
+                    .filter(next)
+                    .take(n as usize)
+                    .cloned()
+                    .collect())
+            }
+            async fn load_pending_by_id(&self, _: i32) -> Result<Option<PendingCandidate>, String> {
+                Ok(None)
+            }
+            async fn persist_bundle(&self, id: i32, _: &IntegrityBundle) -> Result<(), String> {
+                self.1.lock().unwrap().push(id);
+                // The last one alone can be written.
+                if id == 120 {
+                    Ok(())
+                } else {
+                    Err("refused".into())
+                }
+            }
+            async fn mark_finalized_corrupt(&self, _: i32) -> Result<(), String> {
+                Err("refused".into())
+            }
+            async fn mark_finalized_legacy_flat(&self, _: i32) -> Result<(), String> {
+                Ok(())
+            }
+        }
+        let created = Utc::now();
+        let row = |id: i32| PendingCandidate {
+            id,
+            uuid: Uuid::new_v4(),
+            session_kind: SessionKind::Ssh,
+            recording_path: "/rec/2026/12/x/".into(),
+            disconnected_at: Some(created),
+            // Several rows of one instant are told apart by their id.
+            created_at: created + chrono::Duration::seconds(i64::from(id / 10)),
         };
-        assert!(report(0, 0, 0, 0).made_no_progress());
-        assert!(report(3, 0, 1, 2).made_no_progress());
-        assert!(!report(3, 1, 1, 1).made_no_progress());
+        const META: &str = r#"{"blake3_hex":"abababababababababababababababababababababababababababababababab","total_bytes":1,"total_events":1,"duration_secs":1.0,"width":80,"height":24}"#;
+        let files = Files {
+            meta: Some(META),
+            seal: Ok(None),
+            asked: Mutex::default(),
+            most: Mutex::default(),
+        };
+        let rows = Rows((1..=120).map(row).collect(), Mutex::default());
+        let grace = Duration::from_secs(300);
+        let hydrator =
+            RecordingHydrator::new(rows, files, 50, "/rec".into(), grace, None::<Arc<Told>>);
+        let mut scanned = Vec::new();
+        for _ in 0..5 {
+            let report = hydrator.tick().await.unwrap();
+            scanned.push((report.scanned, report.finalized));
+        }
+        assert_eq!(scanned, [(50, 0), (50, 0), (20, 1), (0, 0), (50, 0)]);
+        let seen = hydrator.db.1.lock().unwrap();
+        assert_eq!(seen[..120], (1..=120).collect::<Vec<_>>()[..]);
+    }
+
+    /// The files a `meta.json` describes, each with its digest.
+    #[test]
+    fn attack_a_capture_whose_parts_are_not_its_whole_is_rejected() {
+        let (a, b) = ("aa".repeat(32), "bb".repeat(32));
+        let channel = |index: u32, digest: &str| {
+            serde_json::json!({"index": index, "target_host": "192.0.2.1", "target_port": 502,
+                "file": format!("channels/{index:03}.pcap.gz"), "blake3_hex": digest,
+                "file_size": 1, "packet_count": 1})
+        };
+        let whole = aggregate_rdp_blake3(&[
+            serde_json::from_value::<IacsChannelMeta>(channel(2, &b)).unwrap(),
+            serde_json::from_value::<IacsChannelMeta>(channel(1, &a)).unwrap(),
+        ]);
+        let capture = |digest: &str, channels: Vec<serde_json::Value>| {
+            serde_json::json!({"format": FORMAT_PCAP_BUNDLE, "blake3_hex": digest,
+                "total_bytes": 2, "total_packets": 2, "duration_ms": 1, "channels": channels})
+            .to_string()
+        };
+        // In the order the channels were closed, which is not the one of names.
+        let good = capture(&whole, vec![channel(2, &b), channel(1, &a)]);
+        let (digest, files) = sealed_files(SessionKind::Iacs, &good).unwrap();
+        assert_eq!(digest, whole);
+        assert_eq!(
+            files,
+            [
+                ("channels/002.pcap.gz".to_string(), Some(b.clone())),
+                ("channels/001.pcap.gz".to_string(), Some(a.clone()))
+            ]
+        );
+        // One digest changed, the whole left as it was.
+        let forged = capture(&whole, vec![channel(2, &a), channel(1, &a)]);
+        assert!(sealed_files(SessionKind::Iacs, &forged).is_err());
+        let mut outside = channel(1, &a);
+        outside["file"] = "../../other/001.pcap.gz".into();
+        let one = serde_json::from_value::<IacsChannelMeta>(outside.clone()).unwrap();
+        let outside = capture(&aggregate_rdp_blake3(&[one]), vec![outside]);
+        assert!(sealed_files(SessionKind::Iacs, &outside).is_err());
+        assert!(sealed_files(SessionKind::Mcp, "{}").is_err());
     }
 
     /// Many MCP recordings in a row leave the supervisor alone in between;
@@ -1700,12 +1889,7 @@ mod unsealed_tests {
         struct Slow;
         #[async_trait::async_trait]
         impl MetaFd for Slow {
-            async fn read_meta(
-                &self,
-                _: &Uuid,
-                _: &str,
-                _: Option<u64>,
-            ) -> Result<MetaFdOutcome, String> {
+            async fn read_meta(&self, _: &Uuid, _: &str, _: u64) -> Result<MetaFdOutcome, String> {
                 std::thread::sleep(super::super::mcp_pace::BURST / 10);
                 Ok(MetaFdOutcome::Missing)
             }
@@ -1722,6 +1906,7 @@ mod unsealed_tests {
         impl HydratorDb for Many {
             async fn load_pending_candidates(
                 &self,
+                _: Option<Cursor>,
                 n: i64,
             ) -> Result<Vec<PendingCandidate>, String> {
                 let one = |id| PendingCandidate {

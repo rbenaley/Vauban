@@ -114,9 +114,12 @@ pub struct RecordingDetailViewModel {
     pub inspect_url: String,
     /// Sticky SSH/RDP audit drop latch.
     pub recording_lossy: bool,
-    /// The files of an MCP visit against their seal (`None`: another
-    /// protocol, or no seal yet).
-    pub mcp_check: Option<crate::services::mcp_evidence::Integrity>,
+    /// What the audit log has of this recording: its seal, when the service
+    /// that writes it gave one.
+    pub audited: bool,
+    /// The files against their seal, in words, and the colours of the
+    /// sentence (`None`: not indexed yet).
+    pub check: Option<(&'static str, &'static str)>,
 }
 
 impl RecordingDetailViewModel {
@@ -298,7 +301,8 @@ mod tests {
             show_inspect_capture: false,
             inspect_url: String::new(),
             recording_lossy: false,
-            mcp_check: None,
+            check: None,
+            audited: true,
         }
     }
 
@@ -321,8 +325,8 @@ mod tests {
     }
 
     /// Audit: an incomplete MCP recording was shown with every check. It
-    /// says so, and is not said to be sealed at the session's end. The
-    /// other protocols read as before.
+    /// says so, and is not said to be sealed at the session's end. Nor is
+    /// one of the other protocols.
     #[test]
     fn an_incomplete_mcp_recording_says_so() {
         let page = |kind: &str, lossy: bool| {
@@ -353,7 +357,9 @@ mod tests {
         assert!(!html.contains(said) && html.contains(sealed));
         let html = page("ssh", true);
         assert!(html.contains("Incomplete capture: a local recording write"));
-        assert!(!html.contains(said) && html.contains(sealed));
+        // Written in part: whatever its kind, it is not said to be whole.
+        assert!(!html.contains(said) && !html.contains(sealed));
+        assert!(page("ssh", false).contains(sealed));
     }
 
     #[test]
