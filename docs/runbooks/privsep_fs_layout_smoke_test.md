@@ -23,7 +23,7 @@ Related:
 bash vauban-supervisor/scripts/check_privsep_fs_layout.sh
 rtk cargo fmt -p vauban-supervisor -- --check
 rtk cargo clippy -p vauban-supervisor --all-targets -- -D warnings
-rtk cargo test -p vauban-supervisor -- privsep_fs respawn_decision pkg_privsep -- --test-threads=1
+rtk cargo test -p vauban-supervisor -- privsep_fs respawn_decision pkg_privsep --test-threads=1
 ```
 
 ## Lab prerequisites

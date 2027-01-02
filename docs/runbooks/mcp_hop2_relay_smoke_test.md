@@ -22,8 +22,8 @@ Related:
 rtk cargo fmt --all -- --check
 rtk cargo clippy -p shared -p vauban-proxy-mcp -p vauban-supervisor -p vauban-web --all-targets -- -D warnings
 bash vauban-proxy-mcp/scripts/check_mcp_no_lab_escape.sh
-rtk cargo test -p shared -p vauban-proxy-mcp -p vauban-supervisor -p vauban-web -- mcp_relay -- --test-threads=1
-rtk cargo test -p vauban-proxy-mcp -- data_pipe seal -- --test-threads=1
+rtk cargo test -p shared -p vauban-proxy-mcp -p vauban-supervisor -p vauban-web -- mcp_relay --test-threads=1
+rtk cargo test -p vauban-proxy-mcp -- data_pipe seal --test-threads=1
 rtk cargo test -p vauban-proxy-mcp --test leaf_identity_boot_e2e_test -- --test-threads=1
 rtk cargo test -p vauban-mcp -- --test-threads=1
 bash shared/scripts/check_test_seams.sh

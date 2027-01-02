@@ -28,8 +28,8 @@ rtk cargo fmt --all -- --check
 rtk cargo clippy -p shared -p vauban-mailer -p vauban-web --all-targets -- -D warnings
 bash vauban-web/scripts/check_mailer_sealed.sh
 bash vauban-web/scripts/check_responsive_templates.sh
-rtk cargo test -p vauban-mailer -- outbox -- --test-threads=1
-rtk cargo test -p vauban-web -- mail -- --test-threads=1
+rtk cargo test -p vauban-mailer -- outbox --test-threads=1
+rtk cargo test -p vauban-web -- mail --test-threads=1
 # hand-off:
 rtk cargo test --workspace -- --test-threads=1
 rtk cargo test -p vauban-proxy-rdp -- --test-threads=1

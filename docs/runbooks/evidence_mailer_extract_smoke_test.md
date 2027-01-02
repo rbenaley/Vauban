@@ -36,8 +36,8 @@ rtk cargo clippy -p vauban-web-evidence -p vauban-mailer -p vauban-web -p vauban
 bash vauban-web/scripts/check_web_evidence_crate.sh
 bash vauban-web/scripts/check_mailer_sealed.sh
 bash vauban-web/scripts/check_users_usable_filters.sh
-rtk cargo test -p shared -- sandbox -- --test-threads=1
-rtk cargo test -p vauban-web-evidence -p vauban-mailer -p vauban-web -p vauban-supervisor -- evidence_mailer -- --test-threads=1
+rtk cargo test -p shared -- sandbox --test-threads=1
+rtk cargo test -p vauban-web-evidence -p vauban-mailer -p vauban-web -p vauban-supervisor -- evidence_mailer --test-threads=1
 # hand-off:
 rtk cargo test --workspace -- --test-threads=1
 rtk cargo test -p vauban-proxy-rdp -- --test-threads=1

@@ -226,7 +226,7 @@ code.
 | Smoke runbook | [authz_gaps_smoke_test.md](../runbooks/authz_gaps_smoke_test.md) |
 
 ```bash
-rtk cargo test -p vauban-web --all-features --test integration_tests -- authz_gaps -- --test-threads=1
+rtk cargo test -p vauban-web --all-features --test integration_tests -- authz_gaps --test-threads=1
 ```
 
 What the tests do not prove: the WebSocket tests never complete an

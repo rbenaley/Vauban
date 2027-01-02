@@ -20,7 +20,7 @@ Related:
 ```bash
 rtk cargo fmt --all -- --check
 rtk cargo clippy -p vauban-web --all-targets -- -D warnings
-rtk cargo test -p vauban-web -- crypto hybrid_pqc zeroize -- --test-threads=1
+rtk cargo test -p vauban-web -- crypto hybrid_pqc zeroize --test-threads=1
 just deny
 # workspace lock must not retain PQClean:
 rg -n 'name = "pqcrypto' Cargo.lock; test $? -eq 1
@@ -48,7 +48,7 @@ Pass: `just deny` exits 0; no `pqcrypto*` in the workspace lock.
 
 ## B -- Hybrid unit / E2E on the host
 
-1. Run `rtk cargo test -p vauban-web -- crypto hybrid_pqc -- --test-threads=1`.
+1. Run `rtk cargo test -p vauban-web -- crypto hybrid_pqc --test-threads=1`.
 2. Expect `test_hybrid_kem_encapsulate_decapsulate_same_secret`,
    `forged_hybrid_signature_is_rejected`,
    `e2e_hybrid_kem_round_trip_via_public_api`, and

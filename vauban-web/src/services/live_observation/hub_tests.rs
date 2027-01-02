@@ -1305,7 +1305,10 @@ proptest! {
                 }
                 Op::Ack { session } => {
                     if let Some(owner) = &owners[session] {
-                        owner.ack(owner.notice_rx.borrow().generation);
+                        // Copied first: `ack` waits for the state of the
+                        // session, and must not hold the notice meanwhile.
+                        let generation = owner.notice_rx.borrow().generation;
+                        owner.ack(generation);
                     }
                 }
                 Op::Publish { session, len } => {

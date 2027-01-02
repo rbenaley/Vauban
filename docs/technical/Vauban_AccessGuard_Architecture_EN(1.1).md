@@ -22,6 +22,16 @@
 > `vauban-access` for each tunnel and each SQL connection with verbs
 > of its own, and receives the token with the authorization. See
 > [Vauban_DB_Architecture_EN(1.0).md](Vauban_DB_Architecture_EN(1.0).md).
+>
+> **Amended 31 December 2026 (crates 1.0.0-rc.1, no version bump):** the
+> asset of the token now has two more uses. A secret is stored with a
+> label that names its asset and its use: a proxy opens it only for the
+> asset of the token it holds (ADR 016). And pushing or testing the SSH
+> key of an asset takes a diagnostic token of the kind `ssh-fetch` for
+> that asset; the token of a session, or of another diagnostic, opens no
+> stored secret there. The supervisor also keeps, next to the service a
+> token named for a session, the folder of its first recording lease:
+> see [Vauban_Privsep_Architecture_EN(1.5).md](Vauban_Privsep_Architecture_EN(1.5).md).
 
 ---
 

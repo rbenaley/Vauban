@@ -118,7 +118,10 @@ impl Cluster {
 
         let pwfile = dir.join("pw");
         std::fs::write(&pwfile, "admin-password\n").unwrap();
+        // Whatever the language of the machine: macOS refuses to start without
+        // one.
         let init = Command::new(bindir.join("initdb"))
+            .env("LC_ALL", "C")
             .args(["-U", "postgres", "-E", "UTF8", "--no-sync"])
             .args(["--auth-local=trust", "--auth-host=scram-sha-256"])
             .arg(format!("--pwfile={}", pwfile.display()))
@@ -168,6 +171,7 @@ impl Cluster {
             cert_pin,
         };
         let start = Command::new(cluster.bindir.join("pg_ctl"))
+            .env("LC_ALL", "C")
             .arg("-D")
             .arg(&data)
             .arg("-l")
@@ -702,6 +706,12 @@ impl Proxy {
             self.outcomes.lock().unwrap()
         );
     }
+}
+
+/// What a journal may say of rows sent by `COPY ... FROM STDIN`: `psql` before
+/// version 18 sends the `\\.` that ends them too.
+pub fn as_copied(rows: &[u8]) -> [Vec<u8>; 2] {
+    [rows.to_vec(), [rows, b"\\.\n"].concat()]
 }
 
 /// Run a blocking `psql` without holding a runtime worker.

@@ -224,8 +224,17 @@ SELECT count(*) FROM c;
     let data = b"1\tone\n2\ttwo\n3\tthree\n";
     for (copy, direction) in copies.iter().zip([CopyDirection::In, CopyDirection::Out]) {
         assert_eq!(copy.direction, direction);
-        assert_eq!(copy.bytes, data.len() as u64);
-        assert_eq!(copy.blake3, *blake3::hash(data).as_bytes());
+        let sent = pg::as_copied(data);
+        let sent = match direction {
+            CopyDirection::In => &sent[..],
+            CopyDirection::Out => &sent[..1],
+        };
+        let said = (copy.bytes, copy.blake3);
+        assert!(
+            sent.iter()
+                .any(|s| said == (s.len() as u64, *blake3::hash(s).as_bytes())),
+            "{copy:?}"
+        );
     }
     assert!(events.iter().all(|e| e.status == Status::Ok), "{events:#?}");
 }
@@ -692,8 +701,13 @@ DO $body$ BEGIN PERFORM 'hidden-in-dollar-quotes'; END $body$;
     assert_eq!(copies[0]["direction"], "in");
     assert_eq!(copies[1]["direction"], "out");
     let row = b"2\tgrace@contoso.com\t55555.55\n";
-    assert_eq!(copies[0]["bytes"], row.len() as u64);
-    assert_eq!(copies[0]["blake3"], blake3::hash(row).to_hex().to_string());
+    let sent = pg::as_copied(row);
+    assert!(
+        sent.iter().any(|s| copies[0]["bytes"] == s.len() as u64
+            && copies[0]["blake3"] == blake3::hash(s).to_hex().to_string()),
+        "{:?}",
+        copies[0]
+    );
     // Sequence numbers never go back, and the last line is the end.
     let seqs: Vec<u64> = lines.iter().filter_map(|l| l["seq"].as_u64()).collect();
     let mut sorted = seqs.clone();

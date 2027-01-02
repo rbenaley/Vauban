@@ -28,8 +28,8 @@ rtk cargo fmt --all -- --check
 rtk cargo clippy -p shared -p vauban-web --all-targets -- -D warnings
 bash vauban-web/scripts/check_ipc_correlated_core.sh
 bash vauban-web/scripts/check_supervisor_ipc_pending_guard.sh
-rtk cargo test -p shared -p vauban-web -- correlated -- --test-threads=1
-rtk cargo test -p shared --features access-guard -- access_guard -- --test-threads=1
+rtk cargo test -p shared -p vauban-web -- correlated --test-threads=1
+rtk cargo test -p shared --features access-guard -- access_guard --test-threads=1
 # before hand-off / merge:
 rtk cargo test --workspace -- --test-threads=1
 rtk cargo test -p vauban-proxy-rdp -- --test-threads=1

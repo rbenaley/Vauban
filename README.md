@@ -629,8 +629,8 @@ just test --lib
 cargo test -p vauban-web --test integration_tests -- --test-threads=1
 
 # Subset by module name (examples)
-cargo test -p vauban-web --test integration_tests -- web::login_post_expiry_test -- --test-threads=1
-cargo test -p vauban-web --test integration_tests -- api::api_key_auth_test -- --test-threads=1
+cargo test -p vauban-web --test integration_tests -- web::login_post_expiry_test --test-threads=1
+cargo test -p vauban-web --test integration_tests -- api::api_key_auth_test --test-threads=1
 
 # Run tests with output
 just test -- --nocapture

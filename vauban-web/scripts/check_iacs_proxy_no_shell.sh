@@ -54,7 +54,7 @@ if [[ -n "$forbidden_forward" ]]; then
         ln="${line%%:*}"
         end=$((ln + 30))
         body=$(sed -n "${ln},${end}p" "$HANDLER")
-        if echo "$body" | grep -qE 'Ok\(true\)'; then
+        if grep -qE 'Ok\(true\)' <<<"$body"; then
             echo "FAIL: $HANDLER: forward handler at line $ln returns Ok(true)" >&2
             fail=1
         fi
@@ -74,15 +74,15 @@ for fn in channel_open_session channel_open_x11 channel_open_forwarded_tcpip cha
         ln="${line%%:*}"
         # Body = up to the next `async fn` (exclusive).
         body=$(awk -v s="$ln" 'NR > s && /^[[:space:]]*async fn /{exit} NR > s {print}' "$HANDLER")
-        if echo "$body" | grep -qE '\.accept\(|Ok\(true\)'; then
+        if grep -qE '\.accept\(|Ok\(true\)' <<<"$body"; then
             echo "FAIL: $HANDLER: ${fn} at line $ln accepts the channel" >&2
             fail=1
         fi
-        if ! echo "$body" | grep -qE '\.reject\('; then
+        if ! grep -qE '\.reject\(' <<<"$body"; then
             echo "FAIL: $HANDLER: ${fn} at line $ln does not call reply.reject()" >&2
             fail=1
         fi
-        if ! echo "$body" | grep -qE 'Result<\(\), Self::Error>'; then
+        if ! grep -qE 'Result<\(\), Self::Error>' <<<"$body"; then
             echo "FAIL: $HANDLER: ${fn} at line $ln does not have the russh >= 0.62 signature" >&2
             fail=1
         fi
@@ -122,7 +122,7 @@ for fn in pty_request shell_request exec_request subsystem_request agent_request
             ln="${line%%:*}"
             end=$((ln + 30))
             body=$(sed -n "${ln},${end}p" "$HANDLER")
-            if echo "$body" | grep -q 'channel_success'; then
+            if grep -q 'channel_success' <<<"$body"; then
                 echo "FAIL: $HANDLER: ${fn} at line $ln calls channel_success (should call channel_failure)" >&2
                 fail=1
             fi
@@ -138,7 +138,7 @@ for fn in pty_request shell_request exec_request subsystem_request; do
             ln="${line%%:*}"
             end=$((ln + 30))
             body=$(sed -n "${ln},${end}p" "$HANDLER")
-            if ! echo "$body" | grep -q 'channel_failure'; then
+            if ! grep -q 'channel_failure' <<<"$body"; then
                 echo "FAIL: $HANDLER: ${fn} at line $ln does not call channel_failure" >&2
                 fail=1
             fi
@@ -168,7 +168,7 @@ for fn in auth_password auth_keyboard_interactive; do
         ln="${line%%:*}"
         end=$((ln + 15))
         body=$(sed -n "${ln},${end}p" "$HANDLER")
-        if ! echo "$body" | grep -q 'Auth::reject'; then
+        if ! grep -q 'Auth::reject' <<<"$body"; then
             echo "FAIL: $HANDLER: ${fn} at line $ln does not return Auth::reject()" >&2
             fail=1
         fi

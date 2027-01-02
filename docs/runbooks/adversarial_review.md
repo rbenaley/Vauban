@@ -18,8 +18,8 @@ Related:
 
 ```bash
 just lint
-rtk cargo test -p shared -p vauban-auth -p vauban-audit -- ldap_dn -- --test-threads=1
-rtk cargo test -p vauban-audit -- forged_seal -- --test-threads=1
+rtk cargo test -p shared -p vauban-auth -p vauban-audit -- ldap_dn --test-threads=1
+rtk cargo test -p vauban-audit -- forged_seal --test-threads=1
 ```
 
 ## When to run

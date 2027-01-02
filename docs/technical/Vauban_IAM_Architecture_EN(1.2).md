@@ -79,7 +79,7 @@ The migration was driven by three goals:
 
 2. **Centralized Policy Engine**: Replace inline role guards with a Casbin-based RBAC engine that enforces a single policy file, making authorization auditable and configurable without code changes.
 
-3. **Instance-Level Access Control**: Introduce fine-grained authorization linking user groups to asset groups with per-protocol granularity, time-based validity windows, MFA requirements, and priority-based evaluation.
+3. **Instance-Level Access Control**: Introduce fine-grained authorization linking user groups to asset groups with per-protocol granularity, time-based validity windows and MFA requirements.
 
 ### 1.3 Evolution Timeline
 
@@ -697,7 +697,7 @@ flowchart LR
 | `require_approval` | bool | Whether admin approval (JIT) is required before connection |
 | `max_session_duration` | int | Maximum session duration in minutes (NULL = unlimited) |
 | `is_active` | bool | Whether the rule is currently active |
-| `priority` | int | Priority for conflict resolution (higher = more important) |
+| `priority` | int | Order of the rules in the lists, highest first. It decides nothing: every rule that matches counts (section 6.3) |
 
 ### 6.3 Evaluation Logic
 
@@ -2608,7 +2608,7 @@ Tests in `vauban-web/tests/`:
 | SensitiveString | Custom zeroizing wrapper | Prevent credential leaks in logs and memory dumps |
 | Drop FK for DB separation | `ALTER TABLE assets DROP CONSTRAINT` | Enable separate PostgreSQL instances for web and access data |
 | No dual fallback mode | Casbin mandatory at runtime | Avoid drift between dev and prod; Casbin is the single source of truth |
-| Priority-based rules | `priority` column | Explicit conflict resolution for overlapping access rules |
+| Order of the rules | `priority` column | Sorts the lists; overlapping rules are evaluated together, none wins over another |
 | Protocol-level granularity | `text[]` column | Single rule can grant SSH but not RDP (or vice versa) |
 
 ### 14.2 Why Not Separate RBAC and Instance-Level Services?

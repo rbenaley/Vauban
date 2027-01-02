@@ -3697,6 +3697,34 @@ mod tests {
         }
     }
 
+    /// Run one test alone, in a process of its own, with this secret in its
+    /// environment: the environment is shared by every test of a process, and
+    /// each of them that loads the configuration takes the secret away. `true`
+    /// in that process.
+    fn alone_with_secret(test: &str, secret: Option<&str>) -> bool {
+        const ALONE: &str = "VAUBAN_TEST_ALONE";
+        if std::env::var_os(ALONE).is_some() {
+            return true;
+        }
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+        child
+            .args(["--exact", &format!("config::tests::{test}"), "--nocapture"])
+            .env(ALONE, "1")
+            .env_remove("VAUBAN_SECRET_KEY");
+        if let Some(secret) = secret {
+            child.env("VAUBAN_SECRET_KEY", secret);
+        }
+        let out = child.output().unwrap();
+        let said = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success(),
+            "{said}{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(said.contains("1 passed"), "the test ran: {said}");
+        false
+    }
+
     // ==================== VAUBAN_SECRET_KEY env-var clearing Tests ====================
 
     #[test]
@@ -3706,9 +3734,8 @@ mod tests {
         // (a) use its value as secret_key, then (b) remove it from the environment.
         let env_secret = "env-secret-for-m4-clearing-test!";
 
-        // Set the env var (single-threaded context, guarded by #[serial])
-        unsafe {
-            std::env::set_var("VAUBAN_SECRET_KEY", env_secret);
+        if !alone_with_secret("test_env_var_cleared_after_config_load", Some(env_secret)) {
+            return;
         }
         assert!(
             std::env::var("VAUBAN_SECRET_KEY").is_ok(),
@@ -3741,8 +3768,8 @@ mod tests {
         //
         // This is the most important test: we must not break the
         // TOML-based secret_key loading that is the primary usage today.
-        unsafe {
-            std::env::remove_var("VAUBAN_SECRET_KEY");
+        if !alone_with_secret("test_toml_secret_key_still_works_without_env_var", None) {
+            return;
         }
         assert!(
             std::env::var("VAUBAN_SECRET_KEY").is_err(),
@@ -3767,8 +3794,8 @@ mod tests {
         // When both TOML and env var provide secret_key, the env var wins.
         let env_secret = "env-override-takes-priority-ok!!";
 
-        unsafe {
-            std::env::set_var("VAUBAN_SECRET_KEY", env_secret);
+        if !alone_with_secret("test_env_var_overrides_toml_secret_key", Some(env_secret)) {
+            return;
         }
 
         let config =

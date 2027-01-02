@@ -23,9 +23,9 @@ Related:
 ```bash
 bash shared/scripts/check_untrusted_interpolation.sh
 bash shared/scripts/check_security_claims.sh
-rtk cargo test -p shared -- ldap_mapping ldap_filter -- --test-threads=1
-rtk cargo test -p vauban-auth -- ldap_bind ldap_search -- --test-threads=1
-rtk cargo test -p vauban-web -- ldap_aggregation ldap_login -- --test-threads=1
+rtk cargo test -p shared -- ldap_mapping ldap_filter --test-threads=1
+rtk cargo test -p vauban-auth -- ldap_bind ldap_search --test-threads=1
+rtk cargo test -p vauban-web -- ldap_aggregation ldap_login --test-threads=1
 # hand-off:
 rtk cargo clippy --workspace --all-targets -- -D warnings
 rtk cargo clippy -p vauban-proxy-rdp --all-targets -- -D warnings

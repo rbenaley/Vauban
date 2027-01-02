@@ -69,7 +69,7 @@ rtk cargo fmt --all -- --check
 rtk cargo clippy --workspace --all-targets -- -D warnings
 bash vauban-web/scripts/check_connection_config_writes.sh
 rtk cargo test -p vauban-web --all-features --lib -- models::asset ssh_open_failure tasks::acme
-rtk cargo test -p vauban-web --all-features --test integration_tests -- config_patch trust_anchor_flag -- --test-threads=1
+rtk cargo test -p vauban-web --all-features --test integration_tests -- config_patch trust_anchor_flag --test-threads=1
 rtk cargo test -p vauban-supervisor --all-features -- attack_ session_owner session_claim
 rtk cargo test -p vauban-proxy-ssh --all-features
 ```

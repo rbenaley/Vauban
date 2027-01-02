@@ -41,7 +41,7 @@ while IFS= read -r hit; do
     fi
     end=$((line + 5))
     window="$(sed -n "${start},${end}p" "$file")"
-    if ! echo "$window" | grep -Eq 'is_deleted\.eq\(false\)'; then
+    if ! grep -Eq 'is_deleted\.eq\(false\)' <<<"$window"; then
         fail "$file:$line users is_active=true without is_deleted=false in ±20 lines"
     fi
 done < "${RAW_FILE}"

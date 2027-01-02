@@ -638,12 +638,17 @@ async fn permission_context_load_perf_budget() {
     // Warm-up
     let _ = PermissionContext::load(&state, &user).await;
 
-    let iterations = 100;
-    let started = Instant::now();
-    for _ in 0..iterations {
-        let _ = PermissionContext::load(&state, &user).await;
+    // The best of ten batches: another process may take the machine for a
+    // while, and says nothing of this code.
+    let iterations = 10;
+    let mut elapsed = std::time::Duration::MAX;
+    for _ in 0..10 {
+        let started = Instant::now();
+        for _ in 0..iterations {
+            let _ = PermissionContext::load(&state, &user).await;
+        }
+        elapsed = elapsed.min(started.elapsed());
     }
-    let elapsed = started.elapsed();
     let per_call_us = elapsed.as_micros() / iterations as u128;
 
     println!(
@@ -652,7 +657,7 @@ async fn permission_context_load_perf_budget() {
     );
 
     assert!(
-        elapsed.as_millis() < 200,
+        elapsed.as_millis() < 20,
         "PermissionContext::load is regressing: {iterations} fallback loads took {elapsed:?}"
     );
 }

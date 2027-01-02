@@ -588,7 +588,10 @@ async fn drift_mails_are_grouped_per_server() {
         create_test_session_with_uuid(&mut conn, approver.user.id, asset.id, "mcp", "active").await;
     let other =
         create_admin_user(&mut conn, &app.auth_service, &unique_name("test_dgrp_oth")).await;
-    let state = enabled_mailer_state(app);
+    let mut state = enabled_mailer_state(app);
+    // Longer than both reports take on a busy machine: the second one must come
+    // before the mail of the first leaves.
+    state.config.mcp.drift_mail_grouping_seconds = 4;
     handle_drift(&state, tool_report(session, &asset))
         .await
         .unwrap();

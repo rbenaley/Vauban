@@ -22,8 +22,8 @@ Related:
 
 ```bash
 bash vauban-auth/scripts/check_ldap_dn_escaping.sh
-rtk cargo test -p shared -p vauban-auth -- ldap_dn -- --test-threads=1
-rtk cargo test -p vauban-auth -- comma_in_username -- --test-threads=1
+rtk cargo test -p shared -p vauban-auth -- ldap_dn --test-threads=1
+rtk cargo test -p vauban-auth -- comma_in_username --test-threads=1
 ```
 
 ## Lab prerequisites

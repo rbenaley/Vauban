@@ -27,11 +27,11 @@ Related:
 bash vauban-web/scripts/check_iacs_asset_type_exhaustive.sh
 bash vauban-proxy-iacs/scripts/check_iacs_protocol_gate.sh
 rtk cargo clippy -p shared -p vauban-web-evidence -p vauban-proxy-iacs -p vauban-web --all-targets -- -D warnings
-rtk cargo test -p shared -p vauban-web-evidence -p vauban-proxy-iacs -p vauban-web -- iacs_protocol -- --test-threads=1
-rtk cargo test -p vauban-web -- enip -- --test-threads=1
-rtk cargo test -p vauban-web -- dnp3 -- --test-threads=1
-rtk cargo test -p vauban-web -- bacnet -- --test-threads=1
-rtk cargo test -p vauban-web -- iec61850 -- --test-threads=1
+rtk cargo test -p shared -p vauban-web-evidence -p vauban-proxy-iacs -p vauban-web -- iacs_protocol --test-threads=1
+rtk cargo test -p vauban-web -- enip --test-threads=1
+rtk cargo test -p vauban-web -- dnp3 --test-threads=1
+rtk cargo test -p vauban-web -- bacnet --test-threads=1
+rtk cargo test -p vauban-web -- iec61850 --test-threads=1
 ```
 
 ## Lab prerequisites

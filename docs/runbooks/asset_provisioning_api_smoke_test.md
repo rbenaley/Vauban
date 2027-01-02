@@ -34,7 +34,7 @@ bash vauban-web/scripts/check_connection_config_writes.sh
 bash shared/scripts/check_security_claims.sh
 rtk cargo test -p vauban-db --all-features
 rtk cargo test -p vauban-web --all-features --lib -- asset_credentials connection_test api_key
-rtk cargo test -p vauban-web --all-features --test integration_tests -- provision -- --test-threads=1
+rtk cargo test -p vauban-web --all-features --test integration_tests -- provision --test-threads=1
 ```
 
 ## Lab prerequisites

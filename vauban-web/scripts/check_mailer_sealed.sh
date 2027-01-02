@@ -81,7 +81,7 @@ if [ "$WARM_OFF" -ge "$SEAL_OFF" ]; then
 fi
 # No Pool::builder after the seal call in main.rs.
 AFTER_SEAL=$(awk "/setup_service_sandbox_extended/{p=1} p" "$MAILER_MAIN")
-if echo "$AFTER_SEAL" | grep -Eq 'Pool::builder'; then
+if grep -Eq 'Pool::builder' <<<"$AFTER_SEAL"; then
     fail "vauban-mailer must not build a DB pool after the Capsicum seal"
 fi
 
@@ -94,10 +94,10 @@ if [ -z "$QUEUED_LINE" ]; then
     fail "Mailer::queue must keep an Email queued debug breadcrumb"
 fi
 QUEUED_WINDOW=$(sed -n "$((QUEUED_LINE - 8)),${QUEUED_LINE}p" "$ROOT/vauban-web/src/services/mailer.rs")
-if echo "$QUEUED_WINDOW" | grep -q 'info!'; then
+if grep -q 'info!' <<<"$QUEUED_WINDOW"; then
     fail "Mailer::queue must not info-log Email queued per recipient"
 fi
-if ! echo "$QUEUED_WINDOW" | grep -q 'debug!'; then
+if ! grep -q 'debug!' <<<"$QUEUED_WINDOW"; then
     fail "Mailer::queue Email queued breadcrumb must be debug!"
 fi
 if ! grep -Eq 'log_emails_queued' "$ROOT/vauban-web/src/handlers/web/sessions.rs"; then
@@ -155,7 +155,7 @@ if ! grep -Eq 'try_recv\(\)' "$ROOT/vauban-mailer/src/outbox.rs"; then
     fail "vauban-mailer control poll must use try_recv (non-blocking)"
 fi
 PROD_BROKER=$(awk 'BEGIN{p=1} /^#\[cfg\(test\)\]/{p=0} p' "$ROOT/vauban-mailer/src/broker.rs")
-if echo "$PROD_BROKER" | grep -Eq '\| ControlMessage::Shutdown => \{\}'; then
+if grep -Eq '\| ControlMessage::Shutdown => \{\}' <<<"$PROD_BROKER"; then
     fail "vauban-mailer must not swallow Shutdown in answer_control"
 fi
 if ! grep -Eq 'shutdown\.store\(true, Ordering::SeqCst\)' "$ROOT/vauban-mailer/src/broker.rs"; then

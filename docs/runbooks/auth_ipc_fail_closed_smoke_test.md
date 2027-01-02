@@ -21,10 +21,10 @@ Related:
 rtk cargo fmt --all -- --check
 rtk cargo clippy -p vauban-web -p vauban-auth -p vauban-supervisor --all-targets -- -D warnings
 bash vauban-web/scripts/check_auth_ipc_mandatory.sh
-rtk cargo test -p vauban-web --bin vauban-web -- auth_ipc -- --test-threads=1
-rtk cargo test -p vauban-web --lib -- password_via_auth -- --test-threads=1
-rtk cargo test -p vauban-auth --bin vauban-auth -- argon2 -- --test-threads=1
-rtk cargo test -p vauban-web --test integration_tests -- auth_ipc -- --test-threads=1
+rtk cargo test -p vauban-web --bin vauban-web -- auth_ipc --test-threads=1
+rtk cargo test -p vauban-web --lib -- password_via_auth --test-threads=1
+rtk cargo test -p vauban-auth --bin vauban-auth -- argon2 --test-threads=1
+rtk cargo test -p vauban-web --test integration_tests -- auth_ipc --test-threads=1
 ```
 
 ## Lab prerequisites

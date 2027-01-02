@@ -39,7 +39,7 @@ bash pkg/check-db-pkg.sh
 rtk cargo test -p shared --all-features db_
 rtk cargo test -p vauban-proxy-db --all-features
 rtk cargo test --all-features -p vauban-access -p vauban-supervisor -p vauban-web -- db_ --test-threads=1
-rtk cargo test --all-features -p vauban-web -- asset_list_identity -- --test-threads=1
+rtk cargo test --all-features -p vauban-web -- asset_list_identity --test-threads=1
 # hand-off:
 just validate
 ```

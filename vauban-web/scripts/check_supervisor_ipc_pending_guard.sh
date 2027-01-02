@@ -45,7 +45,7 @@ fi
 
 # Forbidden: AsyncFd rewrite in production body (ignore #[cfg(test)] tail)
 prod="$(sed '/^#\[cfg(test)\]/,$d' "${SUP}")"
-if echo "${prod}" | grep -qE "AsyncFd::|\.process_loop\("; then
+if grep -qE "AsyncFd::|\.process_loop\(" <<<"${prod}"; then
     echo "[lint] supervisor.rs must not use AsyncFd / process_loop" >&2
     fail=1
 fi
@@ -53,8 +53,8 @@ fi
 # Manual pending_*.remove in production request paths is forbidden
 # (PendingGuard Drop / CorrelatedIpcCore::deliver own GC).
 while IFS= read -r hit; do
-    if echo "${hit}" | grep -q "pending_tcp_connects\|pending_recording_files\|pending_recording_deletes"; then
-        if echo "${hit}" | grep -q "\.remove("; then
+    if grep -q "pending_tcp_connects\|pending_recording_files\|pending_recording_deletes" <<<"${hit}"; then
+        if grep -q "\.remove(" <<<"${hit}"; then
             echo "[lint] manual pending map remove (use PendingGuard Drop / deliver): ${hit}" >&2
             fail=1
         fi

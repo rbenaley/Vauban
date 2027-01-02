@@ -61,12 +61,12 @@ while IFS= read -r line; do
     # Skip the line itself if it is annotated. The annotation may
     # appear on the same line OR on the line immediately above
     # (handlers prefer the latter for readability).
-    if echo "${content}" | grep -q 'allow-global-scope'; then
+    if grep -q 'allow-global-scope' <<<"${content}"; then
         continue
     fi
     if [ "${lineno}" -gt 1 ]; then
         prev=$(sed -n "$((lineno - 1))p" "${file}")
-        if echo "${prev}" | grep -q 'allow-global-scope'; then
+        if grep -q 'allow-global-scope' <<<"${prev}"; then
             continue
         fi
     fi
@@ -94,13 +94,13 @@ while IFS= read -r line; do
     fi
 
     sig_text="${sig_line#*:}"
-    if ! echo "${sig_text}" | grep -q 'scope'; then
+    if ! grep -q 'scope' <<<"${sig_text}"; then
         # The signature might be multi-line. Grab a 5-line window
         # starting at the fn declaration so a parameter on the next
         # line still matches.
         sig_no="${sig_line%%:*}"
         window=$(sed -n "${sig_no},$((sig_no + 6))p" "${file}")
-        if ! echo "${window}" | grep -q 'scope'; then
+        if ! grep -q 'scope' <<<"${window}"; then
             echo "VIOLATION: ${file}:${lineno} touches proxy_sessions::table"
             echo "           but the enclosing function does not accept a"
             echo "           'scope: DashboardScope' parameter."

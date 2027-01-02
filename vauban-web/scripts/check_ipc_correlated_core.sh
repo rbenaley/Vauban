@@ -108,7 +108,7 @@ done
 SUP="${ROOT}/src/ipc/supervisor.rs"
 if [[ -f "${SUP}" ]]; then
     prod="$(sed '/^#\[cfg(test)\]/,$d' "${SUP}")"
-    if echo "${prod}" | grep -qE "\.process_loop\(|AsyncFd::"; then
+    if grep -qE "\.process_loop\(|AsyncFd::" <<<"${prod}"; then
         echo "[lint] supervisor.rs must NOT use AsyncFd process_loop (PendingGuard only)" >&2
         fail=1
     fi

@@ -26,13 +26,13 @@ rtk cargo fmt --all -- --check
 rtk cargo clippy -p shared -p vauban-web -p vauban-mailer -p vauban-supervisor \
   --all-targets -- -D warnings
 # session-token unit / proptest / battle (feature-gated on shared)
-rtk cargo test -p shared --features session-token -- replay_cache -- --test-threads=1
-rtk cargo test -p shared -- recording_blake3 -- --test-threads=1
-rtk cargo test -p shared -- recording_paths -- --test-threads=1
+rtk cargo test -p shared --features session-token -- replay_cache --test-threads=1
+rtk cargo test -p shared -- recording_blake3 --test-threads=1
+rtk cargo test -p shared -- recording_paths --test-threads=1
 rtk cargo test -p vauban-web -- \
   cleanup_expired|pending_mfa|rate_limit|recording_retention|legacy_flat_rdp \
   -- --test-threads=1
-rtk cargo test -p vauban-mailer -- backoff_cap -- --test-threads=1
+rtk cargo test -p vauban-mailer -- backoff_cap --test-threads=1
 # hand-off:
 rtk cargo test --workspace -- --test-threads=1
 rtk cargo test -p vauban-proxy-rdp \

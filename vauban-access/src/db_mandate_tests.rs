@@ -240,9 +240,20 @@ async fn insert_approval(
         .unwrap();
 }
 
+/// A proxy that starts closes every open transport of the table. The tests of
+/// that run alone; the others, which open transports, run together.
+static OPEN_TRANSPORTS: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
+
+enum Transports {
+    Shared(#[allow(dead_code)] tokio::sync::RwLockReadGuard<'static, ()>),
+    Alone(#[allow(dead_code)] tokio::sync::RwLockWriteGuard<'static, ()>),
+}
+
 /// A user, a PostgreSQL asset on a direct route, and a rule granting
 /// `postgres`.
 struct Scenario {
+    /// Held for the whole test, see [`OPEN_TRANSPORTS`].
+    _transports: Transports,
     pool: DbPool,
     user_id: i32,
     user_uuid: Uuid,
@@ -256,16 +267,40 @@ impl Scenario {
         Self::with(RuleSpec::default(), None).await
     }
 
+    /// The only test that touches transports while it runs.
+    async fn alone() -> Self {
+        // Never in the queue of the lock: a test that has one scenario and asks
+        // for a second would wait behind this one, which waits for it.
+        let alone = loop {
+            if let Ok(alone) = OPEN_TRANSPORTS.try_write() {
+                break Transports::Alone(alone);
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        };
+        Self::holding(alone, pool_sized(2), RuleSpec::default(), None).await
+    }
+
     async fn with(spec: RuleSpec<'_>, gateway: Option<i32>) -> Self {
         let pool = pool_sized(2);
         Self::in_pool(pool, spec, gateway).await
     }
 
     async fn in_pool(pool: DbPool, spec: RuleSpec<'_>, gateway: Option<i32>) -> Self {
+        let shared = Transports::Shared(OPEN_TRANSPORTS.read().await);
+        Self::holding(shared, pool, spec, gateway).await
+    }
+
+    async fn holding(
+        transports: Transports,
+        pool: DbPool,
+        spec: RuleSpec<'_>,
+        gateway: Option<i32>,
+    ) -> Self {
         let (user_id, user_uuid) = insert_user(&pool).await;
         let (asset_id, asset_uuid) = insert_sql_asset(&pool, "postgres", gateway).await;
         let rule_id = link_rule(&pool, user_id, asset_id, spec).await;
         Self {
+            _transports: transports,
             pool,
             user_id,
             user_uuid,
@@ -1980,7 +2015,7 @@ async fn attack_cancel_for_a_connection_that_is_not_live_or_not_yours_is_refused
 /// SQL connection is not touched.
 #[tokio::test]
 async fn sql_connections_of_a_previous_proxy_instance_are_closed_with_its_transports() {
-    let s = Scenario::new().await;
+    let s = Scenario::alone().await;
     let (issuer, _) = key();
     let mut conn = s.pool.get().await.unwrap();
     let _ = handle_close_orphan_transports(&mut conn, Utc::now()).await;
@@ -2101,7 +2136,7 @@ async fn sql_connections_of_a_previous_proxy_instance_are_closed_with_its_transp
 /// authorized on an orphan.
 #[tokio::test]
 async fn transports_of_a_previous_proxy_instance_are_closed_at_its_restart() {
-    let s = Scenario::new().await;
+    let s = Scenario::alone().await;
     let (issuer, _) = key();
     // Other tests may have left open rows in the shared database:
     // start from a table with none.

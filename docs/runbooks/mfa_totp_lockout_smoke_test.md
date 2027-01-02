@@ -20,7 +20,7 @@ Related:
 rtk cargo fmt --all -- --check
 rtk cargo clippy -p vauban-web --all-targets -- -D warnings
 bash shared/scripts/check_security_claims.sh
-rtk cargo test -p vauban-web -- mfa_rate_key consumed_totp off_window e2e_api_login e2e_web_login attack_repeated_totp attack_consumed_totp battle_concurrent_totp -- --test-threads=1
+rtk cargo test -p vauban-web -- mfa_rate_key consumed_totp off_window e2e_api_login e2e_web_login attack_repeated_totp attack_consumed_totp battle_concurrent_totp --test-threads=1
 ```
 
 ## A -- Wrong code then right code

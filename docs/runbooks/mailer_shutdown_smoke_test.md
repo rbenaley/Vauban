@@ -22,8 +22,8 @@ Related:
 rtk cargo fmt --all -- --check
 rtk cargo clippy -p vauban-mailer -p vauban-supervisor -p shared --all-targets -- -D warnings
 bash vauban-web/scripts/check_mailer_sealed.sh
-rtk cargo test -p vauban-mailer -- shutdown -- --test-threads=1
-rtk cargo test -p vauban-web -- inv_mailer_shutdown -- --test-threads=1
+rtk cargo test -p vauban-mailer -- shutdown --test-threads=1
+rtk cargo test -p vauban-web -- inv_mailer_shutdown --test-threads=1
 # hand-off:
 rtk cargo test --workspace -- --test-threads=1
 rtk cargo test -p vauban-proxy-rdp -- --test-threads=1

@@ -289,10 +289,19 @@ it is shown, and the audit log has a `RecordingAltered` line with the file.
 
 The mark is never taken away, even when the file is put back.
 
+## A recording shorter than its session
+
+The session lasts from the opening of its page to its end. Its recording lasts
+from the first to the last event of the terminal or the screen: the time before
+the target answers, and the silence before the end, are not in it. A difference
+of some seconds, or of the whole time nobody typed, is normal. A recording that
+lost something says *Incomplete capture*.
+
 ## Related references
 
 - [Recording Architecture v1.7 -- Hydration & persistence (§8)](../technical/Vauban_Recording_Architecture_EN(1.8).md#8-hydration--persistence)
 - Migration: `vauban-db/migrations/20260430000000_recording_integrity_metadata`
-- Source (pipeline): `vauban-web/src/services/recording_hydrator.rs`
+- Source (pipeline): `vauban-web-evidence/src/hydrator/pipeline.rs` (wired in
+  `vauban-web/src/services/recording_hydrator/mod.rs`)
 - Source (scheduler): `vauban-web/src/tasks/recording_hydrator.rs`
 - Tests: `vauban-web/tests/services/recording_hydrator_test.rs`

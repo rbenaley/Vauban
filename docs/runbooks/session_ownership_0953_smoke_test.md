@@ -57,7 +57,7 @@ rtk cargo test -p shared --all-features --lib -- recording_open log_line
 rtk cargo test -p vauban-supervisor --all-features -- attack_ session_owner file_broker
 rtk cargo test -p vauban-audit --all-features --bin vauban-audit -- lease_source meta_path non_meta
 rtk cargo test -p vauban-proxy-ssh --all-features -- host_key open_failure error_text
-rtk cargo test -p vauban-web --all-features --test integration_tests -- trust_anchor_flag ssh_host_key_mismatch -- --test-threads=1
+rtk cargo test -p vauban-web --all-features --test integration_tests -- trust_anchor_flag ssh_host_key_mismatch --test-threads=1
 ```
 
 ## Lab prerequisites

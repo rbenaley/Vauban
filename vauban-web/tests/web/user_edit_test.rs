@@ -1219,7 +1219,12 @@ async fn test_mfa_replay_attack_rejected() {
     let csrf = app.generate_csrf_token();
     drop(conn);
 
-    // First successful rotation consumes the code.
+    // First successful rotation consumes the code. Both tries need the same
+    // thirty seconds: at the end of them, the next ones are waited for.
+    let left = 30 - chrono::Utc::now().timestamp() % 30;
+    if left < 6 {
+        tokio::time::sleep(std::time::Duration::from_secs(left as u64)).await;
+    }
     let totp = current_totp_code(&mfa_secret);
     let r1 = post_edit_user_form(
         app,

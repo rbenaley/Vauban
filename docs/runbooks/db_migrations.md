@@ -217,3 +217,8 @@ clears `is_recorded` on SSH and RDP sessions that were never connected:
 they had no recording and were counted as hydrating. The digests of older
 recordings are kept the first time each is read. Reverting the migration
 drops the digests.
+
+Reverting `20260817000000_iacs_protocol_profiles` deletes the assets of
+type EtherNet/IP, BACnet/SC, DNP3 and IEC 61850, with their sessions:
+they have no type to go back to. Before, it failed as soon as there was
+one, and it forgot the type `mcp`.

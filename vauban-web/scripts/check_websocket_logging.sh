@@ -99,7 +99,7 @@ done
 single_line_connected=$(grep -nE 'info!\([^)]*"WebSocket connected"' "${HANDLERS_FILE}" || true)
 if [[ -n "${single_line_connected}" ]]; then
     while IFS= read -r line; do
-        if ! echo "${line}" | grep -q 'channel = '; then
+        if ! grep -q 'channel = ' <<<"${line}"; then
             echo "[lint] Single-line \`WebSocket connected\` info!() must carry the \`channel = \` field:" >&2
             echo "${line}" >&2
             fail=1
@@ -111,7 +111,7 @@ fi
 single_line_closed=$(grep -nE 'info!\([^)]*"WebSocket closed"' "${HANDLERS_FILE}" || true)
 if [[ -n "${single_line_closed}" ]]; then
     while IFS= read -r line; do
-        if ! echo "${line}" | grep -q 'cause = '; then
+        if ! grep -q 'cause = ' <<<"${line}"; then
             echo "[lint] Single-line \`WebSocket closed\` info!() must carry the \`cause = \` field:" >&2
             echo "${line}" >&2
             fail=1

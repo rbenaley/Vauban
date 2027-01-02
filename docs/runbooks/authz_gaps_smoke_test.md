@@ -26,8 +26,8 @@ bash vauban-web/scripts/check_session_access_centralized.sh
 bash vauban-web/scripts/check_no_handler_role_gates.sh
 bash vauban-web/scripts/check_websocket_logging.sh
 bash shared/scripts/check_security_claims.sh
-rtk cargo test -p vauban-web --all-features --lib -- role_invariants access_request -- --test-threads=1
-rtk cargo test -p vauban-web --all-features --test integration_tests -- authz_gaps -- --test-threads=1
+rtk cargo test -p vauban-web --all-features --lib -- role_invariants access_request --test-threads=1
+rtk cargo test -p vauban-web --all-features --test integration_tests -- authz_gaps --test-threads=1
 ```
 
 ## Lab prerequisites
