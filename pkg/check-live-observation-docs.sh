@@ -8,7 +8,8 @@
 # package ship:
 #
 # - the four documents exist, link each other, and the README links
-#   the architecture document and the user guide;
+#   the latest revision of the architecture document (latest-doc.sh)
+#   and the user guide;
 # - the decision record is listed in the index;
 # - the shipped policy grants sessions:observe to staff and not to
 #   plain users, and the guide tells a site with its own policy which
@@ -28,7 +29,9 @@ root=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
 fail() { echo "live observation docs: $*"; exit 1; }
 
 readme="$root/README.md"
-arch="docs/technical/Vauban_Live_Session_Monitoring_Architecture_EN(1.0).md"
+# The latest revision, which README.md must link.
+arch_file=$(sh "$root/pkg/latest-doc.sh" Vauban_Live_Session_Monitoring_Architecture_EN) || fail "no usable revision of Vauban_Live_Session_Monitoring_Architecture_EN"
+arch="docs/technical/$arch_file"
 guide="docs/user/Vauban_Live_Session_Monitoring_User_Guide_EN.md"
 runbook="docs/runbooks/live_session_monitoring_smoke_test.md"
 adr="docs/adr/014-live-session-monitoring.md"
@@ -40,19 +43,18 @@ for f in "$arch" "$guide" "$runbook" "$adr"; do
   test -f "$root/$f" || fail "missing $f"
 done
 
-# 2. The README links the two entry documents.
-grep -qF "$arch" "$readme" || fail "README.md: no link to $arch"
+# 2. The README links the user guide.
 grep -qF "$guide" "$readme" || fail "README.md: no link to $guide"
 
 # 3. The documents link each other and the decision record.
 grep -qF 'Vauban_Live_Session_Monitoring_User_Guide_EN.md' "$root/$arch" || fail "$arch: no link to the user guide"
 grep -qF 'live_session_monitoring_smoke_test.md' "$root/$arch" || fail "$arch: no link to the runbook"
 grep -qF '014-live-session-monitoring.md' "$root/$arch" || fail "$arch: no link to ADR 014"
-grep -qF 'Vauban_Live_Session_Monitoring_Architecture_EN(1.0).md' "$root/$guide" || fail "$guide: no link to the architecture"
+grep -qF "$arch_file" "$root/$guide" || fail "$guide: no link to $arch_file"
 grep -qF 'live_session_monitoring_smoke_test.md' "$root/$guide" || fail "$guide: no link to the runbook"
-grep -qF 'Vauban_Live_Session_Monitoring_Architecture_EN(1.0).md' "$root/$runbook" || fail "$runbook: no link to the architecture"
+grep -qF "$arch_file" "$root/$runbook" || fail "$runbook: no link to $arch_file"
 grep -qF 'Vauban_Live_Session_Monitoring_User_Guide_EN.md' "$root/$runbook" || fail "$runbook: no link to the user guide"
-grep -qF 'Vauban_Live_Session_Monitoring_Architecture_EN(1.0).md' "$root/$adr" || fail "$adr: no link to the architecture"
+grep -qF "$arch_file" "$root/$adr" || fail "$adr: no link to $arch_file"
 grep -qF '014-live-session-monitoring.md' "$root/docs/adr/README.md" || fail "docs/adr/README.md: ADR 014 is not listed"
 
 # 4. The shipped policy grants the permission to staff only, and the

@@ -5,8 +5,9 @@
 # documentation is found by a reader the day it matters. This script
 # ties the documents to what the code and the package say:
 #
-# - the README names the crate and links the architecture document
-#   and the user guide, and those files exist;
+# - the README names the crate and links the latest revision of the
+#   architecture document (latest-doc.sh) and the user guide, and
+#   those files exist;
 # - the three documents of SQL access link each other and the
 #   decision record;
 # - every service the supervisor can start is named in the README and
@@ -23,7 +24,9 @@ root=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
 fail() { echo "db docs: $*"; exit 1; }
 
 readme="$root/README.md"
-arch="docs/technical/Vauban_DB_Architecture_EN(1.0).md"
+# The latest revision, which README.md must link.
+arch_file=$(sh "$root/pkg/latest-doc.sh" Vauban_DB_Architecture_EN) || fail "no usable revision of Vauban_DB_Architecture_EN"
+arch="docs/technical/$arch_file"
 guide="docs/user/Vauban_DB_User_Guide_EN.md"
 runbook="docs/runbooks/db_mandate_smoke_test.md"
 adr="docs/adr/012-db-mandate.md"
@@ -34,18 +37,17 @@ for f in "$arch" "$guide" "$runbook" "$adr"; do
   test -f "$root/$f" || fail "missing $f"
 done
 
-# 2. The README names the crate and links the two entry documents.
+# 2. The README names the crate and links the user guide.
 grep -q 'vauban-proxy-db/' "$readme" || fail "README.md: vauban-proxy-db/ is not in the project structure"
-grep -qF "$arch" "$readme" || fail "README.md: no link to $arch"
 grep -qF "$guide" "$readme" || fail "README.md: no link to $guide"
 
 # 3. The three documents link each other and the decision record.
 grep -qF 'Vauban_DB_User_Guide_EN.md' "$root/$arch" || fail "$arch: no link to the user guide"
 grep -qF 'db_mandate_smoke_test.md' "$root/$arch" || fail "$arch: no link to the runbook"
 grep -qF '012-db-mandate.md' "$root/$arch" || fail "$arch: no link to ADR 012"
-grep -qF 'Vauban_DB_Architecture_EN(1.0).md' "$root/$guide" || fail "$guide: no link to the architecture"
+grep -qF "$arch_file" "$root/$guide" || fail "$guide: no link to $arch_file"
 grep -qF 'db_mandate_smoke_test.md' "$root/$guide" || fail "$guide: no link to the runbook"
-grep -qF 'Vauban_DB_Architecture_EN(1.0).md' "$root/$runbook" || fail "$runbook: no link to the architecture"
+grep -qF "$arch_file" "$root/$runbook" || fail "$runbook: no link to $arch_file"
 grep -qF 'Vauban_DB_User_Guide_EN.md' "$root/$runbook" || fail "$runbook: no link to the user guide"
 grep -qF '012-db-mandate.md' "$root/docs/adr/README.md" || fail "docs/adr/README.md: ADR 012 is not listed"
 
