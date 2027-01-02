@@ -18,6 +18,8 @@ pub struct UserDetail {
     pub mfa_enabled: bool,
     pub auth_source: String,
     pub last_login: Option<String>,
+    /// The end of the lock, while there is one.
+    pub locked_until: Option<String>,
     pub created_at: String,
 }
 
@@ -56,6 +58,7 @@ mod tests {
             mfa_enabled: true,
             auth_source: "local".to_string(),
             last_login: Some("2026-01-03 10:00:00".to_string()),
+            locked_until: None,
             created_at: "2026-01-01 00:00:00".to_string(),
         }
     }

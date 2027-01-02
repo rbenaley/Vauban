@@ -133,8 +133,13 @@ pub async fn groups_taken(state: &AppState, user_id: i32) -> Result<BTreeSet<i32
 }
 
 /// Whether a drift deleted the account `login_name` (any case), under the
-/// name it had here or the one the directory knows it by.
-pub async fn account_deleted(conn: &mut AsyncPgConnection, login_name: &str) -> QueryResult<bool> {
+/// name it had here, the one the directory knows it by, or the identifier the
+/// directory never changes.
+pub async fn account_deleted(
+    conn: &mut AsyncPgConnection,
+    login_name: &str,
+    directory_id: Option<&str>,
+) -> QueryResult<bool> {
     #[derive(QueryableByName)]
     struct Found {
         #[diesel(sql_type = diesel::sql_types::Bool)]
@@ -145,10 +150,12 @@ pub async fn account_deleted(conn: &mut AsyncPgConnection, login_name: &str) -> 
              SELECT 1 FROM users u JOIN proxy_sessions s ON s.user_id = u.id \
              WHERE u.is_deleted AND s.session_type = 'mcp' \
                AND s.metadata->>$2::text IS NOT NULL \
-               AND lower($1) IN (lower(s.metadata->>$2::text), lower(u.external_id))) AS found",
+               AND (lower($1) IN (lower(s.metadata->>$2::text), lower(u.external_id)) \
+                    OR u.directory_id = $3)) AS found",
     )
     .bind::<Text, _>(shared::username::normalize_username(login_name))
     .bind::<Text, _>(META_DRIFT_ACCOUNT_DELETED)
+    .bind::<diesel::sql_types::Nullable<Text>, _>(directory_id)
     .get_result(conn)
     .await?;
     Ok(row.found)

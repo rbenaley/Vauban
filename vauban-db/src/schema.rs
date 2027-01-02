@@ -68,6 +68,7 @@ diesel::table! {
         expires_at -> Nullable<Timestamptz>,
         is_active -> Bool,
         created_at -> Timestamptz,
+        revoked_at -> Nullable<Timestamptz>,
     }
 }
 
@@ -285,6 +286,31 @@ diesel::table! {
         expires_at -> Timestamptz,
         updated_at -> Timestamptz,
         version -> Int8,
+    }
+}
+
+diesel::table! {
+    directory_account_holds (uuid) {
+        uuid -> Uuid,
+        #[max_length = 150]
+        username -> Varchar,
+        #[max_length = 255]
+        login_name -> Varchar,
+        #[max_length = 64]
+        directory_id -> Nullable<Varchar>,
+        #[max_length = 150]
+        held_by -> Varchar,
+        held_at -> Timestamptz,
+    }
+}
+
+diesel::table! {
+    directory_group_holds (user_id, group_id) {
+        user_id -> Int4,
+        group_id -> Int4,
+        #[max_length = 150]
+        held_by -> Varchar,
+        held_at -> Timestamptz,
     }
 }
 
@@ -537,6 +563,8 @@ diesel::table! {
         is_deleted -> Bool,
         deleted_at -> Nullable<Timestamptz>,
         last_totp_used_window -> Nullable<Int8>,
+        #[max_length = 64]
+        directory_id -> Nullable<Varchar>,
     }
 }
 
@@ -581,6 +609,8 @@ diesel::joinable!(api_keys -> users (user_id));
 diesel::joinable!(asset_asset_groups -> asset_groups (asset_group_id));
 diesel::joinable!(asset_asset_groups -> assets (asset_id));
 diesel::joinable!(auth_sessions -> users (user_id));
+diesel::joinable!(directory_group_holds -> users (user_id));
+diesel::joinable!(directory_group_holds -> vauban_groups (group_id));
 diesel::joinable!(proxy_sessions -> assets (asset_id));
 diesel::joinable!(proxy_sessions -> sftp_mandates (sftp_mandate_id));
 diesel::joinable!(sftp_mandates -> assets (asset_id));
@@ -607,6 +637,8 @@ diesel::allow_tables_to_appear_in_same_query!(
     auth_sessions,
     db_mandates,
     db_transports,
+    directory_account_holds,
+    directory_group_holds,
     email_outbox,
     ews,
     ews_audit_log,

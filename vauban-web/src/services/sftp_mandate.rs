@@ -328,16 +328,17 @@ pub async fn try_revoke(
 /// connection it opened is still open. A mandate whose window closed
 /// can still hold a transfer; it is revoked too, so that the transfer
 /// ends as `mandate_revoked` now and not at the next re-check.
+///
+/// An error says that some may be left: asked again, it takes those only.
 pub async fn revoke_for(
     state: &AppState,
-    conn: &mut Conn,
     user_id: Option<i32>,
     asset_id: Option<i32>,
     actor_uuid: &str,
-) -> usize {
+) -> Result<usize, String> {
     use crate::schema::sftp_mandates as m;
     if user_id.is_none() && asset_id.is_none() {
-        return 0;
+        return Ok(0);
     }
     use crate::schema::proxy_sessions as ps;
     let holding_a_connection = ps::table
@@ -359,14 +360,23 @@ pub async fn revoke_for(
     if let Some(asset_id) = asset_id {
         query = query.filter(m::asset_id.eq(asset_id));
     }
-    let live: Vec<Uuid> = query.load(conn).await.unwrap_or_default();
-    let mut revoked = 0;
+    // Given back before vauban-access is asked anything.
+    let live: Vec<Uuid> = {
+        let mut conn = state.db_pool.get().await.map_err(|e| e.to_string())?;
+        query.load(&mut conn).await.map_err(|e| e.to_string())?
+    };
+    let (mut revoked, mut left) = (0, 0);
     for uuid in live {
-        if revoke(state, &uuid.to_string(), actor_uuid, Revoker::Policy).await {
-            revoked += 1;
+        match try_revoke(state, &uuid.to_string(), actor_uuid, Revoker::Policy).await {
+            Ok(true) => revoked += 1,
+            Ok(false) => {}
+            Err(RevokeNotRecorded) => left += 1,
         }
     }
-    revoked
+    match left {
+        0 => Ok(revoked),
+        left => Err(format!("{left} SFTP mandates not recorded as revoked")),
+    }
 }
 
 /// For each SSH asset shown to `user_id`: what its SFTP button offers.

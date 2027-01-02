@@ -292,6 +292,9 @@ mapping or a missing `resolve` line is visible without waiting for
 the case C counter -- case A **resets** that counter, so an
 always-empty complete read would otherwise hide the regression.
 
+The directory gives back neither a group nor an account somebody took: see
+section 5.6. Such groups are named in `withheld`.
+
 ### 5.5 When LDAP I/O runs
 
 | Event | Bind + search? | Why |
@@ -309,6 +312,28 @@ identity would require storing the password or opening an
 unauthenticated search -- both rejected. Phase 2 introduces a
 vault-held read identity and a periodic job if that bound is
 required. See ADR 007.
+
+### 5.6 Who the user is, and what was taken from them
+
+After a successful bind, `vauban-auth` reads `objectGUID`, else `entryUUID`, of
+the entry it bound as. The login does not depend on it: a directory that gives
+none, or a bind by `user@domain` that names no entry, changes nothing.
+
+- The first login that brings an identifier writes it on the account
+  (`users.directory_id`).
+- A name Vauban does not know, with a known identifier, opens the account the
+  person already has. Nobody gets a second account from a second name.
+- A known name with **another** identifier is refused: the directory gave that
+  name to somebody else, who must not inherit the account. Delete the old
+  account, then allow the name again.
+
+What an administrator takes stays taken (`directory_group_holds`,
+`directory_account_holds`): a login gives back neither a group the user was
+removed from nor an account that was deleted, under any of its names, until an
+administrator allows it on `/accounts/users/directory`.
+
+The groups the directory took are removed before the catalogue of groups is
+read: a catalogue that cannot be read spares none of them.
 
 ---
 
@@ -596,8 +621,8 @@ After successful bind
               -> at threshold: purge user_groups, do NOT deactivate
               -> raise one ops signal (Notifications / Bastion Watch
                  tile -- radar stays read-only)
-              -> audit ldap_aggregation_purged_failsafe at the
-                 threshold crossing only
+              -> audit ldap_aggregation_purged_failsafe for each
+                 user it takes groups from
 ```
 
 Case (B) must not deactivate. Case (C) must not deactivate.
@@ -613,9 +638,9 @@ counter (the search never ran).
 | Parameter | Default | Notes |
 |---|---|---|
 | Consecutive incomplete resolutions before purge | 3 | Reset on any case A (including an empty complete set) |
-| Storage | In-memory in `vauban-web` (`AtomicU32` per LDAP source) | Not persisted; a supervisor/web restart zeroes the counter |
-| Granularity | Per LDAP source for the counter and the alert; purge applied to the user whose login just failed the search | Phase 1 has one directory |
-| Alert | Latch on **crossing** the threshold | Not one notification per failed login |
+| Storage | In-memory in `vauban-web` (one count per user) | Not persisted; a supervisor/web restart zeroes the counter |
+| Granularity | Per user, for the counter and the purge | The searches of one person that fail take nothing from another |
+| Audit line | One for each user who loses groups, and one at the threshold for a user who has none | Not one per failed login |
 | Configurable | `[auth.ldaps].aggregation_fail_closed_threshold` | `0` disables purge (keep last groups forever on search errors) -- allowed for break-glass labs; production default is 3 |
 
 Because Phase 1 search runs at login only, three failures means
@@ -963,6 +988,7 @@ Phase 2:
 | 1.1 (amended, no version bump) | 22 August 2026 | Case B no longer deactivates (same hold path as C); AD `memberOf;range=` is case C; key-list caps 1024 / 192 KiB / search PDU 256 KiB; mapping provision is raw bytes + shared parser; web derives `aggregation_enabled` from provision; audit events; `\` rejected in the mapping file |
 | 1.1 (amended, no version bump) | 22 August 2026 | `resolve` + `static` / `match` in one file; `groups_base_dn` removed from `vauban.conf`; shipped commented catalogue; Appendix B vendor coverage |
 | 1.1 (amended, no version bump) | 24 August 2026 | Aggregation audit `details` / web `info!` carry User Group **names** (`added` / `removed` / `unmapped`), not UUIDs or directory DNs |
+| 1.1 (amended, no version bump) | 1 January 2027 | Stable identifier of the user; manual removals hold; removals before the catalogue; failure count and audit line per user |
 
 ---
 

@@ -145,14 +145,19 @@ fn iacs_handler_rolls_back_on_proxy_iacs_failure() {
     // `waiting_client` entries that the watchdog would later expire
     // anyway, but it's cleaner to fail fast here.
     // Fail-closed: mint failure, proxy refusal, IPC failure, and
-    // missing proxy client all DELETE the waiting_client row. Match on
-    // the delete call site (formatting-independent).
-    let rollback_count = src.matches("diesel::delete(").count();
+    // missing proxy client all DELETE the waiting_client row.
     assert!(
-        rollback_count >= 2,
+        src.contains("async fn roll_back(") && src.matches("diesel::delete(").count() == 1,
+        "one place deletes the row"
+    );
+    let rollback_count = src
+        .matches("roll_back(&state, session_uuid).await;")
+        .count();
+    assert!(
+        rollback_count >= 4,
         "the IACS handler must roll back the proxy_session row on \
          BOTH session-token mint failure AND proxy-iacs open \
-         refusal. Found {} diesel::delete( site(s).",
+         refusal. Found {} roll_back( site(s).",
         rollback_count
     );
 }

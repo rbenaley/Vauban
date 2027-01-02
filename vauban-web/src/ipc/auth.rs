@@ -27,10 +27,12 @@ enum AuthResponse {
     },
     LdapBind {
         outcome: LdapBindOutcome,
+        directory_id: Option<String>,
     },
     LdapBindAndSearch {
         outcome: LdapBindAndSearchOutcome,
         group_keys: Vec<String>,
+        directory_id: Option<String>,
     },
 }
 
@@ -41,6 +43,8 @@ pub struct LdapBindAndSearchReply {
     pub outcome: LdapBindAndSearchOutcome,
     /// Directory keys collected on [`LdapBindAndSearchOutcome::Complete`].
     pub group_keys: Vec<String>,
+    /// What the directory never changes of this user, when it says it.
+    pub directory_id: Option<String>,
 }
 
 pub struct AuthIpcClient {
@@ -118,9 +122,11 @@ impl AuthIpcClient {
             AuthResponse::LdapBindAndSearch {
                 outcome,
                 group_keys,
+                directory_id,
             } => Ok(LdapBindAndSearchReply {
                 outcome,
                 group_keys,
+                directory_id,
             }),
             _ => Err(AppError::Ipc("unexpected auth response type".to_string())),
         }
@@ -133,7 +139,13 @@ impl AuthIpcClient {
     /// root TCB. The returned [`LdapBindOutcome`] is coarse on purpose: callers
     /// MUST collapse every non-`Success` variant into a single generic
     /// "invalid credentials" response to avoid directory enumeration.
-    pub async fn ldap_bind(&self, username: &str, password: &str) -> AppResult<LdapBindOutcome> {
+    /// With a success comes what the directory never changes of the user,
+    /// when it says it.
+    pub async fn ldap_bind(
+        &self,
+        username: &str,
+        password: &str,
+    ) -> AppResult<(LdapBindOutcome, Option<String>)> {
         let request_id = self.core.alloc_id();
         let msg = Message::AuthLdapBind {
             request_id,
@@ -142,7 +154,10 @@ impl AuthIpcClient {
         };
         debug!(request_id, "AuthLdapBind request sent");
         match self.call(msg, request_id).await? {
-            AuthResponse::LdapBind { outcome } => Ok(outcome),
+            AuthResponse::LdapBind {
+                outcome,
+                directory_id,
+            } => Ok((outcome, directory_id)),
             _ => Err(AppError::Ipc("unexpected auth response type".to_string())),
         }
     }
@@ -168,14 +183,23 @@ impl AuthIpcClient {
             Message::AuthHashPasswordResponse { hash, error, .. } => {
                 AuthResponse::Hash { hash, error }
             }
-            Message::AuthLdapBindResponse { outcome, .. } => AuthResponse::LdapBind { outcome },
+            Message::AuthLdapBindResponse {
+                outcome,
+                directory_id,
+                ..
+            } => AuthResponse::LdapBind {
+                outcome,
+                directory_id,
+            },
             Message::AuthLdapBindAndSearchResponse {
                 outcome,
                 group_keys,
+                directory_id,
                 ..
             } => AuthResponse::LdapBindAndSearch {
                 outcome,
                 group_keys,
+                directory_id,
             },
             other => {
                 warn!("Unexpected message from Auth service: {:?}", other);

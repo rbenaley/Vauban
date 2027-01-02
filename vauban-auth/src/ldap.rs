@@ -424,8 +424,31 @@ impl SearchEntry {
     }
 }
 
-/// Decode a SearchResultEntry protocolOp.
+/// An attribute as the directory sends it: its type and the bytes of each
+/// value (`objectGUID` is no text).
+pub type RawAttribute = (String, Vec<Vec<u8>>);
+
+/// Decode a SearchResultEntry protocolOp whose values are all text.
 pub fn parse_search_result_entry(message: &[u8]) -> io::Result<SearchEntry> {
+    let (object_name, raw) = parse_search_result_entry_raw(message)?;
+    let attributes = raw
+        .into_iter()
+        .map(|(type_, values)| {
+            let values = values
+                .into_iter()
+                .map(|v| String::from_utf8(v).map_err(|_| invalid("attr value is not UTF-8")))
+                .collect::<io::Result<_>>()?;
+            Ok(PartialAttribute { type_, values })
+        })
+        .collect::<io::Result<_>>()?;
+    Ok(SearchEntry {
+        object_name,
+        attributes,
+    })
+}
+
+/// Decode a SearchResultEntry protocolOp: its name and its attributes.
+pub fn parse_search_result_entry_raw(message: &[u8]) -> io::Result<(String, Vec<RawAttribute>)> {
     let (tag, content, _) = read_tlv(message)?;
     if tag != TAG_SEQUENCE {
         return Err(invalid("expected LDAPMessage SEQUENCE"));
@@ -472,18 +495,13 @@ pub fn parse_search_result_entry(message: &[u8]) -> io::Result<SearchEntry> {
             if v_tag != TAG_OCTET_STRING {
                 return Err(invalid("expected AttributeValue OCTET STRING"));
             }
-            let s =
-                String::from_utf8(v.to_vec()).map_err(|_| invalid("attr value is not UTF-8"))?;
-            values.push(s);
+            values.push(v.to_vec());
             sc = vrest;
         }
-        attributes.push(PartialAttribute { type_, values });
+        attributes.push((type_, values));
         cur = rest;
     }
-    Ok(SearchEntry {
-        object_name,
-        attributes,
-    })
+    Ok((object_name, attributes))
 }
 
 /// Decode SearchResultDone `resultCode`.
@@ -538,15 +556,33 @@ pub fn search_pdu_kind(message: &[u8]) -> io::Result<SearchPduKind> {
 /// Encode a SearchResultEntry (test directory).
 #[must_use]
 pub fn encode_search_result_entry(message_id: i64, entry: &SearchEntry) -> Vec<u8> {
+    let raw: Vec<RawAttribute> = entry
+        .attributes
+        .iter()
+        .map(|attr| {
+            let values = attr.values.iter().map(|v| v.as_bytes().to_vec()).collect();
+            (attr.type_.clone(), values)
+        })
+        .collect();
+    encode_search_result_entry_raw(message_id, &entry.object_name, &raw)
+}
+
+/// Encode a SearchResultEntry whose values are bytes (test directory).
+#[must_use]
+pub fn encode_search_result_entry_raw(
+    message_id: i64,
+    object_name: &str,
+    attributes: &[RawAttribute],
+) -> Vec<u8> {
     let mut body = Vec::new();
-    body.extend_from_slice(&encode_tlv(TAG_OCTET_STRING, entry.object_name.as_bytes()));
+    body.extend_from_slice(&encode_tlv(TAG_OCTET_STRING, object_name.as_bytes()));
     let mut list = Vec::new();
-    for attr in &entry.attributes {
+    for (type_, values) in attributes {
         let mut one = Vec::new();
-        one.extend_from_slice(&encode_tlv(TAG_OCTET_STRING, attr.type_.as_bytes()));
+        one.extend_from_slice(&encode_tlv(TAG_OCTET_STRING, type_.as_bytes()));
         let mut set = Vec::new();
-        for v in &attr.values {
-            set.extend_from_slice(&encode_tlv(TAG_OCTET_STRING, v.as_bytes()));
+        for v in values {
+            set.extend_from_slice(&encode_tlv(TAG_OCTET_STRING, v));
         }
         one.extend_from_slice(&encode_tlv(TAG_SET, &set));
         list.extend_from_slice(&encode_tlv(TAG_SEQUENCE, &one));
@@ -781,6 +817,72 @@ pub fn collect_resolve_plan<S: Read + Write>(
         return Ok(SearchCollect::IncompleteNotFound);
     }
     Ok(SearchCollect::Complete(keys))
+}
+
+/// The attributes that name an entry for ever, whatever its DN and its
+/// login name become: Active Directory's, then the one of RFC 4530.
+pub const DIRECTORY_ID_ATTRIBUTES: [&str; 2] = ["objectGUID", "entryUUID"];
+
+/// The stable identifier among the attributes of an entry. Anything that is
+/// not exactly one well-formed value is no identifier.
+#[must_use]
+pub fn directory_id_of(attributes: &[RawAttribute]) -> Option<String> {
+    let only = |name: &str| {
+        let mut named = attributes
+            .iter()
+            .filter(|(type_, _)| type_.split(';').next().unwrap_or(type_) == name);
+        match (named.next(), named.next()) {
+            (Some((_, values)), None) if values.len() == 1 => values.first().cloned(),
+            _ => None,
+        }
+    };
+    if let Some(guid) = only("objectGUID").filter(|guid| guid.len() == 16) {
+        let hex: String = guid.iter().map(|b| format!("{b:02x}")).collect();
+        return Some(format!("guid:{hex}"));
+    }
+    let uuid = String::from_utf8(only("entryUUID")?)
+        .ok()?
+        .to_ascii_lowercase();
+    let formed = uuid.len() == 36
+        && uuid.char_indices().all(|(i, c)| match i {
+            8 | 13 | 18 | 23 => c == '-',
+            _ => c.is_ascii_hexdigit(),
+        });
+    formed.then(|| format!("uuid:{uuid}"))
+}
+
+/// Ask the directory for the stable identifier of the user that just logged
+/// in. `None` when it says none, cannot be asked by this name (a bind by
+/// `user@domain`), or stops answering: the login does not depend on it.
+pub fn read_directory_id<S: Read + Write>(
+    stream: &mut S,
+    message_id: i64,
+    user_dn: &str,
+) -> Option<String> {
+    let filter = SearchFilter::Present("objectClass".into());
+    let req = encode_search_request(
+        message_id,
+        user_dn,
+        false,
+        &filter,
+        &DIRECTORY_ID_ATTRIBUTES,
+    );
+    stream.write_all(&req).and_then(|()| stream.flush()).ok()?;
+    let mut found = None;
+    // One entry and its end; a directory that sends more is not believed.
+    for _ in 0..4 {
+        let pdu = read_ldap_message_max(stream, MAX_LDAP_MESSAGE).ok()?;
+        match search_pdu_kind(&pdu).ok()? {
+            SearchPduKind::Entry if found.is_none() => {
+                let (_, attributes) = parse_search_result_entry_raw(&pdu).ok()?;
+                found = Some(directory_id_of(&attributes));
+            }
+            SearchPduKind::Reference => {}
+            SearchPduKind::Done => return found.flatten(),
+            SearchPduKind::Entry | SearchPduKind::Other => return None,
+        }
+    }
+    None
 }
 
 /// Push `candidate` into `keys` honouring the 1024 / 192 KiB / 512 B caps.
@@ -1126,5 +1228,71 @@ mod tests {
         ));
         keys = (0..MAX_GROUP_KEYS).map(|i| format!("k{i}")).collect();
         assert!(!push_group_key(&mut keys, "overflow"));
+    }
+
+    fn entry(attributes: &[(&str, &[&[u8]])]) -> Vec<RawAttribute> {
+        attributes
+            .iter()
+            .map(|(name, values)| {
+                let values = values.iter().map(|v| v.to_vec()).collect();
+                ((*name).to_string(), values)
+            })
+            .collect()
+    }
+
+    const GUID: &[u8] = &[0xff; 16];
+    const ENTRY_UUID: &[u8] = b"00000000-0000-4000-8000-0000000000AB";
+
+    #[test]
+    fn the_identifier_of_an_entry_is_read_as_it_is_written() {
+        let guid = format!("guid:{}", "ff".repeat(16));
+        let uuid = "uuid:00000000-0000-4000-8000-0000000000ab".to_string();
+        for (attributes, want) in [
+            (entry(&[("objectGUID", &[GUID])]), Some(guid.clone())),
+            (entry(&[("entryUUID", &[ENTRY_UUID])]), Some(uuid)),
+            (
+                entry(&[("entryUUID", &[ENTRY_UUID]), ("objectGUID", &[GUID])]),
+                Some(guid),
+            ),
+            (entry(&[]), None),
+            (entry(&[("objectGUID", &[])]), None),
+        ] {
+            assert_eq!(directory_id_of(&attributes), want);
+            let wire = encode_search_result_entry_raw(3, "uid=alice,dc=x", &attributes);
+            let (name, back) = parse_search_result_entry_raw(&wire).unwrap();
+            assert_eq!((name.as_str(), back), ("uid=alice,dc=x", attributes));
+        }
+    }
+
+    /// Two values, two attributes of one name, or a malformed one: nobody
+    /// is recognized by it.
+    #[test]
+    fn forged_directory_identifier_is_rejected() {
+        for attributes in [
+            entry(&[("objectGUID", &[GUID, &[1; 16]])]),
+            entry(&[("objectGUID", &[GUID]), ("objectGUID;x", &[&[1; 16]])]),
+            entry(&[("objectGUID", &[&[1; 15]])]),
+            entry(&[("entryUUID", &[b"00000000-0000-4000-8000-0000000000a"])]),
+            entry(&[("entryUUID", &[b"' OR 1=1 --' OR 1=1 --' OR 1=1 --' O"])]),
+            entry(&[("entryUUID", &[&[0xff; 36]])]),
+        ] {
+            assert_eq!(directory_id_of(&attributes), None, "{attributes:?}");
+        }
+    }
+
+    proptest::proptest! {
+        /// Whatever a directory sends, an identifier fits its column and
+        /// holds nothing but what it is made of.
+        #[test]
+        fn an_identifier_is_always_well_formed(
+            value in proptest::collection::vec(proptest::prelude::any::<u8>(), 0..40),
+            guid in proptest::prelude::any::<bool>(),
+        ) {
+            let name = if guid { "objectGUID" } else { "entryUUID" };
+            if let Some(id) = directory_id_of(&entry(&[(name, &[&value])])) {
+                proptest::prop_assert!(id.len() <= 64);
+                proptest::prop_assert!(id.chars().all(|c| c.is_ascii_hexdigit() || "-:guid".contains(c)));
+            }
+        }
     }
 }

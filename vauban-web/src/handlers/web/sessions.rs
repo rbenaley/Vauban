@@ -1595,10 +1595,12 @@ pub async fn submit_access_request(
         );
     }
 
+    // No connection is held while vauban-access or the vault answers.
+    drop(conn);
     let access_result = {
         let result = crate::services::access::can_access_asset(
             &state.access_client,
-            &mut conn,
+            &state.db_pool,
             user_id,
             asset.id,
             &form.session_type,
@@ -1641,24 +1643,37 @@ pub async fn submit_access_request(
                         return htmx_or_redirect(is_htmx, "Invalid user session", "/assets");
                     }
                 };
+                let Ok(mut conn) = state.db_pool.get().await else {
+                    return htmx_or_redirect(is_htmx, "Database connection error", "/assets");
+                };
                 let mfa_secret_opt: Option<String> = crate::schema::users::table
                     .filter(crate::schema::users::uuid.eq(user_uuid_parsed))
                     .select(crate::schema::users::mfa_secret)
                     .first::<Option<String>>(&mut conn)
                     .await
                     .unwrap_or(None);
+                drop(conn);
 
                 match mfa_secret_opt {
                     Some(secret) => {
-                        let valid = if let Some(ref vault) = state.vault_client
-                            && is_encrypted(&secret)
-                        {
-                            vault.mfa_verify(&secret, code).await.unwrap_or(false)
-                        } else {
-                            crate::services::auth::AuthService::verify_totp(&secret, code)
-                        };
-                        if !valid {
-                            return htmx_or_redirect(is_htmx, "Invalid MFA code", "/assets");
+                        use crate::services::auth::{CODE_EXPIRED, TotpCheck, check_totp};
+                        let vault = state.vault_client.as_deref();
+                        match check_totp(vault, &secret, code).await {
+                            Ok(TotpCheck::Valid) => {}
+                            Ok(TotpCheck::Expired) => {
+                                return htmx_or_redirect(is_htmx, CODE_EXPIRED, "/assets");
+                            }
+                            Ok(TotpCheck::Wrong) => {
+                                return htmx_or_redirect(is_htmx, "Invalid MFA code", "/assets");
+                            }
+                            Err(e) => {
+                                tracing::error!(error = %e, "access request: code not checked");
+                                return htmx_or_redirect(
+                                    is_htmx,
+                                    "MFA backend is temporarily unavailable. Please try again.",
+                                    "/assets",
+                                );
+                            }
                         }
                     }
                     None => {
@@ -1676,6 +1691,9 @@ pub async fn submit_access_request(
         }
     }
 
+    let Ok(mut conn) = state.db_pool.get().await else {
+        return htmx_or_redirect(is_htmx, "Database connection error", "/assets");
+    };
     // Create pending session
     let session_uuid = ::uuid::Uuid::new_v4();
     let trusted = state.config.security.parsed_trusted_proxies();

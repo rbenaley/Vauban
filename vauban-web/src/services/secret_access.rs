@@ -14,7 +14,7 @@
 /// SECURITY: there is NO `read_all`-style bypass. Even a superuser must
 /// be covered by an explicit rule to read a secret value.
 use diesel::prelude::*;
-use diesel_async::{AsyncPgConnection, RunQueryDsl};
+use diesel_async::RunQueryDsl;
 use std::sync::Arc;
 
 use crate::error::AppError;
@@ -35,7 +35,7 @@ use crate::ipc::AccessIpcClient;
 /// empty list the caller could mistake for absence-of-grant.
 pub async fn list_accessible_secret_ids(
     access_client: &Arc<AccessIpcClient>,
-    conn: &mut AsyncPgConnection,
+    pool: &crate::db::DbPool,
     user_id: i32,
     source_asset_id: i32,
 ) -> Result<Vec<i32>, AppError> {
@@ -57,6 +57,9 @@ pub async fn list_accessible_secret_ids(
         }
     };
 
+    // Taken once vauban-access has answered: none is held meanwhile.
+    let mut conn = crate::db::get_connection(pool).await?;
+    let conn = &mut conn;
     let mut all_ids = Vec::new();
     for entry in entries {
         // The virtual "All secrets" group has zero junction rows by

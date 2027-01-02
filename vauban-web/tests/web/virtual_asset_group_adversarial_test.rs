@@ -350,8 +350,7 @@ async fn a51_concurrency_under_churn() {
         let budget = conn_budget.clone();
         readers.push(tokio::spawn(async move {
             let _permit = budget.acquire().await.expect("conn budget");
-            let mut conn = pool.get().await.expect("conn");
-            let res = access::list_accessible_asset_ids(&access_client, &mut conn, user_id).await;
+            let res = access::list_accessible_asset_ids(&access_client, &pool, user_id).await;
             (i, res)
         }));
     }
@@ -430,8 +429,7 @@ async fn a52_race_new_assets_eventually_visible() {
                 .await;
         created.push(id);
 
-        let mut c = pool.get().await.expect("conn");
-        let visible = access::list_accessible_asset_ids(&access_client, &mut c, user_id)
+        let visible = access::list_accessible_asset_ids(&access_client, &pool, user_id)
             .await
             .unwrap();
         for prev in &created {

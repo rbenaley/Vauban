@@ -234,6 +234,7 @@ pub fn denied_response(msg: &Message) -> Option<Message> {
         Message::VaultMfaVerify { request_id, .. } => Some(Message::VaultMfaVerifyResponse {
             request_id: *request_id,
             valid: false,
+            expired: false,
             error: err(),
         }),
         Message::VaultMfaGetSecret { request_id, .. } => Some(Message::VaultMfaGetSecretResponse {
@@ -576,6 +577,7 @@ mod tests {
             Some(Message::VaultMfaVerifyResponse {
                 request_id: 4,
                 valid: false,
+                expired: false,
                 error: Some(_),
             }) => {}
             other => panic!("expected denied MfaVerifyResponse, got {other:?}"),

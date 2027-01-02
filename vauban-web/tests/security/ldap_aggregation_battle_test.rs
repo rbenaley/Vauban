@@ -66,9 +66,9 @@ fn hx_redirect(response: &axum_test::TestResponse) -> Option<String> {
         .map(|s| s.to_string())
 }
 
-fn incomplete_streak(app: &TestApp) -> u32 {
+fn incomplete_streak(app: &TestApp, user: &User) -> u32 {
     let rt = app.app_state.ldap_mapping.as_ref().expect("runtime");
-    std::sync::atomic::AtomicU32::load(&rt.incomplete_streak, std::sync::atomic::Ordering::SeqCst)
+    rt.incomplete_streak(user.id)
 }
 
 fn reset_aggregation(app: &TestApp) {
@@ -130,15 +130,15 @@ async fn battle_two_users_replace_set_in_parallel() {
 
 #[tokio::test]
 #[serial]
-async fn battle_two_incomplete_increment_streak_by_two() {
+async fn battle_two_incomplete_logins_count_each_for_its_user() {
     let app = TestApp::spawn_ldap_aggregation().await;
     reset_aggregation(app);
     let mut conn = app.get_conn().await;
 
     let ua = unique_name("test_ldap_battle_c1");
     let ub = unique_name("test_ldap_battle_c2");
-    insert_ldap_user(&mut conn, &ua).await;
-    insert_ldap_user(&mut conn, &ub).await;
+    let user_a = insert_ldap_user(&mut conn, &ua).await;
+    let user_b = insert_ldap_user(&mut conn, &ub).await;
 
     set_stub_search(StubSearchMode::IncompleteUnreachable, Vec::new());
     let (ra, rb) = tokio::join!(
@@ -147,7 +147,8 @@ async fn battle_two_incomplete_increment_streak_by_two() {
     );
     assert_eq!(hx_redirect(&ra).as_deref(), Some("/mfa/setup"));
     assert_eq!(hx_redirect(&rb).as_deref(), Some("/mfa/setup"));
-    assert_eq!(incomplete_streak(app), 2);
+    assert_eq!(incomplete_streak(app, &user_a), 1);
+    assert_eq!(incomplete_streak(app, &user_b), 1);
 
     reset_aggregation(app);
     test_db::cleanup(&mut conn).await;

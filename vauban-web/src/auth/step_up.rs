@@ -30,10 +30,7 @@ use diesel_async::RunQueryDsl;
 use shared::totp::TOTP_STEP;
 
 use crate::AppState;
-use crate::services::auth::{AuthService, is_encrypted_mfa_secret};
-
-/// Database connection alias used by handler-side code paths.
-type Conn = diesel_async::pooled_connection::deadpool::Object<diesel_async::AsyncPgConnection>;
+use crate::services::auth::{AuthService, TotpCheck, is_encrypted_mfa_secret};
 
 /// Reasons a step-up TOTP enforcement can fail.
 ///
@@ -57,6 +54,8 @@ pub enum StepUpError {
     /// The TOTP code does not match the current 30-second window for the
     /// operator's secret.
     CodeInvalid,
+    /// The code is the one of the 30 seconds before: it came too late.
+    CodeExpired,
     /// The code matched but a code from this window (or later) has already
     /// been consumed by this operator. RFC 6238 §5.2 requires we reject.
     CodeReplayed,
@@ -95,6 +94,7 @@ impl StepUpError {
                 "Please enter your authenticator code to confirm this action."
             }
             StepUpError::CodeInvalid => "Authenticator code is incorrect.",
+            StepUpError::CodeExpired => crate::services::auth::CODE_EXPIRED,
             StepUpError::CodeReplayed => {
                 "Authenticator code has already been used. \
                  Please wait for the next code from your authenticator app."
@@ -120,13 +120,15 @@ impl StepUpError {
 /// `operator_uuid_str` is the raw string from
 /// [`crate::middleware::auth::WebAuthUser::uuid`]; we parse it here so the
 /// caller does not need to.
+///
+/// It takes connections of its own and holds none while the vault answers:
+/// hold none either.
 pub async fn enforce_totp_step_up(
     state: &AppState,
-    conn: &mut Conn,
     operator_uuid_str: &str,
     totp_code: &str,
 ) -> Result<(), StepUpError> {
-    let result = enforce_totp_step_up_inner(state, conn, operator_uuid_str, totp_code).await;
+    let result = enforce_totp_step_up_inner(state, operator_uuid_str, totp_code).await;
     if let Err(ref err) = result {
         // Centralized AccessDenied for every step-up refusal (wrong code,
         // replay, missing factor, ...). Fire-and-forget: never block the
@@ -145,7 +147,6 @@ pub async fn enforce_totp_step_up(
 
 async fn enforce_totp_step_up_inner(
     state: &AppState,
-    conn: &mut Conn,
     operator_uuid_str: &str,
     totp_code: &str,
 ) -> Result<(), StepUpError> {
@@ -164,6 +165,11 @@ async fn enforce_totp_step_up_inner(
         StepUpError::OperatorIdentityMalformed
     })?;
 
+    let away = |err: diesel_async::pooled_connection::deadpool::PoolError| {
+        tracing::error!(operator = %operator_uuid_str, error = %err, "step_up: no database connection");
+        StepUpError::DatabaseError
+    };
+    let mut conn = state.db_pool.get().await.map_err(away)?;
     let operator_state: Option<(i32, bool, Option<String>, Option<i64>)> = users::table
         .filter(users::uuid.eq(operator_uuid))
         .filter(users::is_deleted.eq(false))
@@ -173,7 +179,7 @@ async fn enforce_totp_step_up_inner(
             users::mfa_secret,
             users::last_totp_used_window,
         ))
-        .first(conn)
+        .first(&mut conn)
         .await
         .optional()
         .map_err(|err| {
@@ -184,6 +190,7 @@ async fn enforce_totp_step_up_inner(
             );
             StepUpError::DatabaseError
         })?;
+    drop(conn);
 
     let (operator_id, mfa_enabled, mfa_secret, last_window) = match operator_state {
         Some(state) => state,
@@ -218,7 +225,7 @@ async fn enforce_totp_step_up_inner(
     // which would silently always return `false` (the ciphertext is not
     // valid base32) and surface as a permanent "Authenticator code is
     // incorrect" -- this is exactly the regression that landed in #11.
-    let code_is_valid = if is_encrypted_mfa_secret(&secret) {
+    let checked = if is_encrypted_mfa_secret(&secret) {
         let Some(vault) = state.vault_client.as_ref() else {
             tracing::error!(
                 operator = %operator_uuid_str,
@@ -227,21 +234,28 @@ async fn enforce_totp_step_up_inner(
             return Err(StepUpError::VaultUnavailable);
         };
         vault
-            .mfa_verify(&secret, trimmed_code)
+            .mfa_check(&secret, trimmed_code)
             .await
             .map_err(|err| {
                 tracing::error!(
                     operator = %operator_uuid_str,
                     error = %err,
-                    "step_up: vault.mfa_verify returned an IPC error"
+                    "step_up: vault.mfa_check returned an IPC error"
                 );
                 StepUpError::VaultError
             })?
     } else {
-        AuthService::verify_totp(&secret, trimmed_code)
+        AuthService::check_totp(&secret, trimmed_code)
     };
 
-    if !code_is_valid {
+    if checked == TotpCheck::Expired {
+        tracing::info!(
+            operator = %operator_uuid_str,
+            "step_up: rejected -- TOTP code of the previous window"
+        );
+        return Err(StepUpError::CodeExpired);
+    }
+    if checked != TotpCheck::Valid {
         tracing::info!(
             operator = %operator_uuid_str,
             "step_up: rejected -- TOTP code is invalid for current window"
@@ -268,9 +282,15 @@ async fn enforce_totp_step_up_inner(
         return Err(StepUpError::CodeReplayed);
     }
 
-    diesel::update(users::table.filter(users::id.eq(operator_id)))
+    // Judged again in the write: of two requests that bring the same code at
+    // the same time, one is refused.
+    let mut conn = state.db_pool.get().await.map_err(away)?;
+    let fresh = users::last_totp_used_window
+        .is_null()
+        .or(users::last_totp_used_window.lt(window));
+    let consumed = diesel::update(users::table.filter(users::id.eq(operator_id)).filter(fresh))
         .set(users::last_totp_used_window.eq(window))
-        .execute(conn)
+        .execute(&mut conn)
         .await
         .map_err(|err| {
             tracing::error!(
@@ -280,6 +300,9 @@ async fn enforce_totp_step_up_inner(
             );
             StepUpError::DatabaseError
         })?;
+    if consumed == 0 {
+        return Err(StepUpError::CodeReplayed);
+    }
 
     Ok(())
 }
@@ -351,8 +374,8 @@ mod tests {
              encrypted/plaintext dispatch is gone (issue #11 regression risk)"
         );
         assert!(
-            src.contains("vault.mfa_verify(&secret, trimmed_code)")
-                || src.contains("vault\n            .mfa_verify(&secret, trimmed_code)"),
+            src.contains("vault.mfa_check(&secret, trimmed_code)")
+                || src.contains("vault\n            .mfa_check(&secret, trimmed_code)"),
             "step_up.rs no longer routes encrypted secrets through \
              vault.mfa_verify (issue #11 regression risk)"
         );

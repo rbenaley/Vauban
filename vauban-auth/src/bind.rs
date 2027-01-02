@@ -40,27 +40,29 @@ pub struct LdapRuntime {
     pub resolve_plan: shared::ldap_mapping::ResolvePlan,
 }
 
-/// Run one LDAP bind. `on_control` is invoked for every
-/// [`ControlMessage`] observed on the supervisor channel while waiting for the
-/// broker response, so the caller can keep answering heartbeats during the
-/// (brief) blocking window. Returns a coarse [`LdapBindOutcome`]; the web layer
-/// collapses all non-success variants to a single generic response.
-pub fn brokered_bind<F: FnMut(ControlMessage)>(
+/// Why the directory was not asked.
+enum NotConnected {
+    NameRefused,
+    Unreachable,
+}
+
+/// A connection to the directory, opened by the supervisor, with the DN of
+/// `username`. `on_control` is invoked for every [`ControlMessage`] observed
+/// on the supervisor channel while waiting for the broker response, so the
+/// caller can keep answering heartbeats during the (brief) blocking window.
+/// What is left of the time budget bounds every read and write.
+fn connect<F: FnMut(ControlMessage)>(
     supervisor: &IpcChannel,
     rt: &LdapRuntime,
     username: &str,
-    password: &str,
     mut on_control: F,
-) -> LdapBindOutcome {
+) -> Result<(String, std::net::TcpStream), NotConnected> {
     // Fail-closed BEFORE any broker / TLS work: a username that is not
     // allowlisted must never reach the directory as a bind DN.
-    let dn = match shared::ldap_dn::substitute_bind_dn(&rt.dn_template, username) {
-        Ok(dn) => dn,
-        Err(e) => {
-            warn!(error = %e, "LDAP bind DN rejected (illegal username or template)");
-            return LdapBindOutcome::InvalidCredentials;
-        }
-    };
+    let dn = shared::ldap_dn::substitute_bind_dn(&rt.dn_template, username).map_err(|e| {
+        warn!(error = %e, "LDAP bind DN rejected (illegal username or template)");
+        NotConnected::NameRefused
+    })?;
 
     let started = Instant::now();
     let session_id = format!("ldap-{:016x}", rand::random::<u64>());
@@ -77,10 +79,10 @@ pub fn brokered_bind<F: FnMut(ControlMessage)>(
         target_service: Service::Auth,
         session_token: Vec::new(),
     };
-    if let Err(e) = supervisor.send(&request) {
+    supervisor.send(&request).map_err(|e| {
         warn!("LDAP broker request send failed: {e}");
-        return LdapBindOutcome::Unreachable;
-    }
+        NotConnected::Unreachable
+    })?;
 
     // Step 2: wait for the supervisor's TcpConnectResponse. The FD is sent via
     // SCM_RIGHTS BEFORE this response, so by the time it arrives the FD is
@@ -89,38 +91,51 @@ pub fn brokered_bind<F: FnMut(ControlMessage)>(
         Some(true) => {}
         Some(false) => {
             warn!(host = %rt.host, port = rt.port, "supervisor refused LDAP broker connect");
-            return LdapBindOutcome::Unreachable;
+            return Err(NotConnected::Unreachable);
         }
         None => {
             warn!("timed out awaiting LDAP broker response");
-            return LdapBindOutcome::Unreachable;
+            return Err(NotConnected::Unreachable);
         }
     }
 
     // Step 3: receive the connected FD (non-blocking: poll then a single
     // recv_fd). Never block the mono-thread loop on a missing FD.
-    let owned_fd = match receive_brokered_fd(rt.fd_passing_socket) {
-        Some(fd) => fd,
-        None => {
-            warn!("no brokered FD available after successful broker response");
-            return LdapBindOutcome::Unreachable;
-        }
+    let Some(owned_fd) = receive_brokered_fd(rt.fd_passing_socket) else {
+        warn!("no brokered FD available after successful broker response");
+        return Err(NotConnected::Unreachable);
     };
-
     // SAFETY: the FD was just received via SCM_RIGHTS and is exclusively owned.
-    let mut tcp = unsafe { std::net::TcpStream::from_raw_fd(owned_fd.into_raw_fd()) };
+    let tcp = unsafe { std::net::TcpStream::from_raw_fd(owned_fd.into_raw_fd()) };
 
     // Apply the remaining time budget so the TLS handshake + bind cannot wedge
     // the loop.
     let remaining = rt.timeout.saturating_sub(started.elapsed());
     if remaining.is_zero() {
         warn!("LDAP timeout budget exhausted before TLS handshake");
-        return LdapBindOutcome::Unreachable;
+        return Err(NotConnected::Unreachable);
     }
     let _ = tcp.set_read_timeout(Some(remaining));
     let _ = tcp.set_write_timeout(Some(remaining));
+    Ok((dn, tcp))
+}
 
-    // Step 4: TLS (SNI/hostname = configured host, chain validated against the
+/// Run one LDAP bind, and read the stable identifier of the user it accepts.
+/// Returns a coarse [`LdapBindOutcome`]; the web layer collapses all
+/// non-success variants to a single generic response.
+pub fn brokered_bind<F: FnMut(ControlMessage)>(
+    supervisor: &IpcChannel,
+    rt: &LdapRuntime,
+    username: &str,
+    password: &str,
+    on_control: F,
+) -> (LdapBindOutcome, Option<String>) {
+    let (dn, mut tcp) = match connect(supervisor, rt, username, on_control) {
+        Ok(connected) => connected,
+        Err(NotConnected::NameRefused) => return (LdapBindOutcome::InvalidCredentials, None),
+        Err(NotConnected::Unreachable) => return (LdapBindOutcome::Unreachable, None),
+    };
+    // TLS (SNI/hostname = configured host, chain validated against the
     // provisioned CA) + LDAP simple bind.
     match tls::simple_bind_over_tls(
         Arc::clone(&rt.client_config),
@@ -129,73 +144,27 @@ pub fn brokered_bind<F: FnMut(ControlMessage)>(
         &dn,
         password.as_bytes(),
     ) {
-        Ok(code) => outcome_from_result_code(code),
-        Err(e) => classify_bind_error(&e),
+        Ok((code, id)) => (outcome_from_result_code(code), id),
+        Err(e) => (classify_bind_error(&e), None),
     }
 }
 
-/// Bind then collect group keys on the same brokered TLS stream.
+/// Bind then collect group keys, and the stable identifier of the user, on
+/// the same brokered TLS stream.
 pub fn brokered_bind_and_search<F: FnMut(ControlMessage)>(
     supervisor: &IpcChannel,
     rt: &LdapRuntime,
     username: &str,
     password: &str,
-    mut on_control: F,
-) -> (LdapBindAndSearchOutcome, Vec<String>) {
-    let dn = match shared::ldap_dn::substitute_bind_dn(&rt.dn_template, username) {
-        Ok(dn) => dn,
-        Err(e) => {
-            warn!(error = %e, "LDAP bind DN rejected (illegal username or template)");
-            return (LdapBindAndSearchOutcome::BindInvalidCredentials, Vec::new());
-        }
+    on_control: F,
+) -> (LdapBindAndSearchOutcome, Vec<String>, Option<String>) {
+    use LdapBindAndSearchOutcome as Outcome;
+    let none = |outcome| (outcome, Vec::new(), None);
+    let (dn, mut tcp) = match connect(supervisor, rt, username, on_control) {
+        Ok(connected) => connected,
+        Err(NotConnected::NameRefused) => return none(Outcome::BindInvalidCredentials),
+        Err(NotConnected::Unreachable) => return none(Outcome::BindUnreachable),
     };
-
-    let started = Instant::now();
-    let session_id = format!("ldap-{:016x}", rand::random::<u64>());
-    let broker_request_id: u64 = rand::random();
-
-    let request = Message::TcpConnectRequest {
-        request_id: broker_request_id,
-        session_id: session_id.clone(),
-        host: rt.host.clone(),
-        port: rt.port,
-        target_service: Service::Auth,
-        session_token: Vec::new(),
-    };
-    if let Err(e) = supervisor.send(&request) {
-        warn!("LDAP broker request send failed: {e}");
-        return (LdapBindAndSearchOutcome::BindUnreachable, Vec::new());
-    }
-
-    match wait_for_tcp_connect_response(supervisor, &session_id, rt.timeout, &mut on_control) {
-        Some(true) => {}
-        Some(false) => {
-            warn!(host = %rt.host, port = rt.port, "supervisor refused LDAP broker connect");
-            return (LdapBindAndSearchOutcome::BindUnreachable, Vec::new());
-        }
-        None => {
-            warn!("timed out awaiting LDAP broker response");
-            return (LdapBindAndSearchOutcome::BindUnreachable, Vec::new());
-        }
-    }
-
-    let owned_fd = match receive_brokered_fd(rt.fd_passing_socket) {
-        Some(fd) => fd,
-        None => {
-            warn!("no brokered FD available after successful broker response");
-            return (LdapBindAndSearchOutcome::BindUnreachable, Vec::new());
-        }
-    };
-
-    let mut tcp = unsafe { std::net::TcpStream::from_raw_fd(owned_fd.into_raw_fd()) };
-    let remaining = rt.timeout.saturating_sub(started.elapsed());
-    if remaining.is_zero() {
-        warn!("LDAP timeout budget exhausted before TLS handshake");
-        return (LdapBindAndSearchOutcome::BindUnreachable, Vec::new());
-    }
-    let _ = tcp.set_read_timeout(Some(remaining));
-    let _ = tcp.set_write_timeout(Some(remaining));
-
     match tls::bind_and_search_over_tls(
         Arc::clone(&rt.client_config),
         &rt.host,
@@ -204,23 +173,19 @@ pub fn brokered_bind_and_search<F: FnMut(ControlMessage)>(
         password.as_bytes(),
         &rt.resolve_plan,
     ) {
-        Ok((code, collect)) => {
-            if code != crate::ldap::LDAP_SUCCESS {
-                return (bind_code_to_search_outcome(code), Vec::new());
-            }
-            match collect {
-                crate::ldap::SearchCollect::Complete(keys) => {
-                    (LdapBindAndSearchOutcome::Complete, keys)
-                }
-                crate::ldap::SearchCollect::IncompleteNotFound => {
-                    (LdapBindAndSearchOutcome::IncompleteNotFound, Vec::new())
-                }
-                crate::ldap::SearchCollect::IncompleteUnreachable => {
-                    (LdapBindAndSearchOutcome::IncompleteUnreachable, Vec::new())
-                }
-            }
+        Ok((code, _, _)) if code != crate::ldap::LDAP_SUCCESS => {
+            none(bind_code_to_search_outcome(code))
         }
-        Err(e) => (classify_bind_error_as_search(&e), Vec::new()),
+        Ok((_, collected, id)) => match collected {
+            crate::ldap::SearchCollect::Complete(keys) => (Outcome::Complete, keys, id),
+            crate::ldap::SearchCollect::IncompleteNotFound => {
+                (Outcome::IncompleteNotFound, Vec::new(), id)
+            }
+            crate::ldap::SearchCollect::IncompleteUnreachable => {
+                (Outcome::IncompleteUnreachable, Vec::new(), id)
+            }
+        },
+        Err(e) => none(classify_bind_error_as_search(&e)),
     }
 }
 

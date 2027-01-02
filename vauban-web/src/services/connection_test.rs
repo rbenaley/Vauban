@@ -159,19 +159,12 @@ pub async fn ssh_key(
         if crate::services::ssh_open_failure::of_error(&e)
             == Some(shared::messages::SshOpenFailure::HostKeyMismatch)
         {
-            match state.db_pool.get().await {
-                Ok(mut conn) => {
-                    crate::handlers::web::flag_ssh_host_key_mismatch(
-                        &mut conn,
-                        asset.uuid,
-                        &asset.connection_config,
-                    )
-                    .await;
-                }
-                Err(e) => {
-                    tracing::error!(asset_uuid = %asset.uuid, error = %e, "Mismatch not recorded");
-                }
-            }
+            crate::handlers::web::flag_ssh_host_key_mismatch(
+                state,
+                asset.uuid,
+                &asset.connection_config,
+            )
+            .await;
         }
         return Err(SshKeyTestRefusal::Failed(e));
     }
@@ -246,19 +239,12 @@ async fn rdp_certificate(
     {
         Ok((presented, _)) if presented == pinned => Ok(()),
         Ok(_) => {
-            match state.db_pool.get().await {
-                Ok(mut conn) => {
-                    crate::handlers::web::flag_rdp_cert_mismatch(
-                        &mut conn,
-                        asset.uuid,
-                        &asset.connection_config,
-                    )
-                    .await;
-                }
-                Err(e) => {
-                    tracing::error!(asset_uuid = %asset.uuid, error = %e, "Mismatch not recorded");
-                }
-            }
+            crate::handlers::web::flag_rdp_cert_mismatch(
+                state,
+                asset.uuid,
+                &asset.connection_config,
+            )
+            .await;
             Err(RdpOpenFailure::ServerCertificateMismatch.as_str())
         }
         Err(e) => {

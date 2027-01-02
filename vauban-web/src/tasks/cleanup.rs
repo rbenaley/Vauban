@@ -94,7 +94,7 @@ pub async fn run_cleanup_pass(state: &AppState, idle_timeout_secs: u64) {
     }
 
     // Cleanup expired and inactive API keys
-    match cleanup_expired_api_keys(db_pool).await {
+    match cleanup_expired_api_keys(state).await {
         Ok(count) => {
             if count > 0 {
                 info!(deleted = count, "Cleaned up expired/inactive API keys");
@@ -290,38 +290,50 @@ async fn cleanup_expired_or_idle_sessions(
     Ok(deleted)
 }
 
-/// Delete expired and inactive API keys from the database.
-/// Deletes keys that are either:
-/// - Expired (expires_at < now)
-/// - Marked as inactive (is_active = false)
+/// Days a dead key stays listed, for whoever asks what it was.
+pub const DEAD_KEY_KEPT_DAYS: i64 = 90;
+
+/// Delete the API keys dead for more than [`DEAD_KEY_KEPT_DAYS`]: revoked,
+/// or expired and never revoked. The date of the revocation counts when
+/// there is one.
 ///
 /// A key that opened an MCP visit still open is kept until that visit ends:
 /// the check that ends it reads there whether the key expired or was revoked.
-async fn cleanup_expired_api_keys(db_pool: &DbPool) -> Result<usize, String> {
+pub async fn cleanup_expired_api_keys(state: &AppState) -> Result<usize, String> {
     use diesel_async::RunQueryDsl;
 
-    let mut conn = db_pool.get().await.map_err(|e| e.to_string())?;
-
-    // Delete expired API keys (where expires_at is set and in the past)
-    // OR inactive API keys
-    let deleted = diesel::delete(
-        api_keys::table
-            .filter(
-                api_keys::is_active
-                    .eq(false)
-                    .or(api_keys::expires_at.lt(Some(Utc::now()))),
-            )
-            .filter(diesel::dsl::sql::<diesel::sql_types::Bool>(
-                "NOT EXISTS (SELECT 1 FROM proxy_sessions s WHERE s.session_type = 'mcp' \
+    let purged: Vec<uuid::Uuid> = {
+        let mut conn = state.db_pool.get().await.map_err(|e| e.to_string())?;
+        let before = Utc::now() - chrono::Duration::days(DEAD_KEY_KEPT_DAYS);
+        let dead = api_keys::revoked_at
+            .lt(Some(before))
+            .or(api_keys::revoked_at
+                .is_null()
+                .and(api_keys::expires_at.lt(Some(before))));
+        diesel::delete(api_keys::table.filter(dead).filter(diesel::dsl::sql::<
+            diesel::sql_types::Bool,
+        >(
+            "NOT EXISTS (SELECT 1 FROM proxy_sessions s WHERE s.session_type = 'mcp' \
              AND s.status IN ('connecting', 'active', 'suspended', 'approved') \
              AND s.metadata->>'api_key_id' = api_keys.uuid::text)",
-            )),
-    )
-    .execute(&mut conn)
-    .await
-    .map_err(|e| e.to_string())?;
+        )))
+        .returning(api_keys::uuid)
+        .get_results(&mut conn)
+        .await
+        .map_err(|e| e.to_string())?
+    };
 
-    Ok(deleted)
+    for key in &purged {
+        // Removed by nobody: the line is sent again until it is written.
+        let details = serde_json::json!({
+            "api_key_id": key, "reason": "dead_key_kept_long_enough",
+            "kept_days": DEAD_KEY_KEPT_DAYS,
+        });
+        let kind = shared::messages::AuditEventType::ApiKeyPurged;
+        let line = crate::ipc::AuditEvent::new(kind, details.to_string());
+        crate::services::audit::correct_apart(state, line);
+    }
+    Ok(purged.len())
 }
 
 /// Terminate active proxy sessions that have exceeded their max_session_duration.

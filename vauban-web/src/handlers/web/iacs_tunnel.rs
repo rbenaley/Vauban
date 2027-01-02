@@ -62,6 +62,21 @@ fn validate_csrf(state: &AppState, jar: &CookieJar, token: &str) -> bool {
 /// HTMX-aware error response. The asset list `Connect` button posts
 /// with `hx-post`, so a 4xx body is invisible -- we surface the
 /// error as a toast trigger instead.
+/// Take back the row of a tunnel that does not open. It takes its own
+/// connection: hold none.
+async fn roll_back(state: &AppState, session_uuid: Uuid) {
+    let deleted = async {
+        let mut conn = state.db_pool.get().await.map_err(|e| e.to_string())?;
+        diesel::delete(proxy_sessions::table.filter(proxy_sessions::uuid.eq(session_uuid)))
+            .execute(&mut conn)
+            .await
+            .map_err(|e| e.to_string())
+    };
+    if let Err(e) = deleted.await {
+        tracing::error!(session_uuid = %session_uuid, error = %e, "iacs_tunnel: row of a tunnel that did not open left behind");
+    }
+}
+
 fn iacs_tunnel_error_response(
     headers: &axum::http::HeaderMap,
     status: StatusCode,
@@ -444,15 +459,16 @@ pub async fn connect_iacs(
     // token issuance even if the in-process Casbin cache had drifted.
     //
     // Fail-closed: without proxy-iacs there is no sshd path.
+    //
+    // No connection is held while another service answers.
+    drop(conn);
     let Some(proxy_iacs_client) = state.proxy_iacs.as_ref() else {
         tracing::error!(
             user = %auth_user.username,
             session_uuid = %session_uuid,
             "iacs_tunnel: proxy-iacs IPC client unavailable -- fail-closed"
         );
-        let _ = diesel::delete(proxy_sessions::table.filter(proxy_sessions::uuid.eq(session_uuid)))
-            .execute(&mut conn)
-            .await;
+        roll_back(&state, session_uuid).await;
         return iacs_tunnel_error_response(
             &headers,
             StatusCode::SERVICE_UNAVAILABLE,
@@ -477,6 +493,18 @@ pub async fn connect_iacs(
             // RDP. Until 0.9.60 this flag was not read here and an IACS
             // tunnel opened without any approval.
             let grant = if issued.require_approval {
+                let mut conn = match state.db_pool.get().await {
+                    Ok(conn) => conn,
+                    Err(e) => {
+                        tracing::error!("Database connection error: {}", e);
+                        roll_back(&state, session_uuid).await;
+                        return iacs_tunnel_error_response(
+                            &headers,
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            "Database connection failed",
+                        );
+                    }
+                };
                 crate::services::access_request::find_approved_grant(
                     &mut conn,
                     user_id,
@@ -490,11 +518,7 @@ pub async fn connect_iacs(
             };
             match crate::services::access_request::approval_gate(issued.require_approval, grant) {
                 crate::services::access_request::ApprovalGate::RequestNeeded => {
-                    let _ = diesel::delete(
-                        proxy_sessions::table.filter(proxy_sessions::uuid.eq(session_uuid)),
-                    )
-                    .execute(&mut conn)
-                    .await;
+                    roll_back(&state, session_uuid).await;
                     tracing::info!(
                         user = %auth_user.username,
                         asset = %asset.name,
@@ -525,6 +549,18 @@ pub async fn connect_iacs(
                     let expires_at = duration.map(|secs| {
                         chrono::Utc::now() + chrono::Duration::seconds(i64::from(secs))
                     });
+                    let mut conn = match state.db_pool.get().await {
+                        Ok(conn) => conn,
+                        Err(e) => {
+                            tracing::error!("Database connection error: {}", e);
+                            roll_back(&state, session_uuid).await;
+                            return iacs_tunnel_error_response(
+                                &headers,
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                "Database connection failed",
+                            );
+                        }
+                    };
                     let stamped = diesel::update(
                         proxy_sessions::table.filter(proxy_sessions::uuid.eq(session_uuid)),
                     )
@@ -535,17 +571,14 @@ pub async fn connect_iacs(
                     ))
                     .execute(&mut conn)
                     .await;
+                    drop(conn);
                     if !matches!(stamped, Ok(1)) {
                         tracing::error!(
                             user = %auth_user.username,
                             session_uuid = %session_uuid,
                             "iacs_tunnel: could not record the approved grant -- rolling back"
                         );
-                        let _ = diesel::delete(
-                            proxy_sessions::table.filter(proxy_sessions::uuid.eq(session_uuid)),
-                        )
-                        .execute(&mut conn)
-                        .await;
+                        roll_back(&state, session_uuid).await;
                         return iacs_tunnel_error_response(
                             &headers,
                             StatusCode::INTERNAL_SERVER_ERROR,
@@ -559,18 +592,13 @@ pub async fn connect_iacs(
                     // verified.
                     let mfa = crate::services::connect_mfa::enforce(
                         &state,
-                        &mut conn,
                         &auth_user.uuid,
                         issued.require_mfa,
                         form.totp_code.as_deref(),
                     )
                     .await;
                     if mfa != crate::services::connect_mfa::ConnectMfa::Passed {
-                        let _ = diesel::delete(
-                            proxy_sessions::table.filter(proxy_sessions::uuid.eq(session_uuid)),
-                        )
-                        .execute(&mut conn)
-                        .await;
+                        roll_back(&state, session_uuid).await;
                         return match mfa {
                             crate::services::connect_mfa::ConnectMfa::Refused(msg) => {
                                 iacs_tunnel_error_response(&headers, StatusCode::FORBIDDEN, msg)
@@ -600,10 +628,7 @@ pub async fn connect_iacs(
                 error = %e,
                 "iacs_tunnel: session token mint failed -- rolling back proxy_session row"
             );
-            let _ =
-                diesel::delete(proxy_sessions::table.filter(proxy_sessions::uuid.eq(session_uuid)))
-                    .execute(&mut conn)
-                    .await;
+            roll_back(&state, session_uuid).await;
             return iacs_tunnel_error_response(&headers, StatusCode::FORBIDDEN, "Access denied");
         }
     };
@@ -632,10 +657,7 @@ pub async fn connect_iacs(
                 outcome = ?claimed.as_ref().map(|result| result.success),
                 "iacs_tunnel: supervisor refused the session claim -- rolling back"
             );
-            let _ =
-                diesel::delete(proxy_sessions::table.filter(proxy_sessions::uuid.eq(session_uuid)))
-                    .execute(&mut conn)
-                    .await;
+            roll_back(&state, session_uuid).await;
             return iacs_tunnel_error_response(
                 &headers,
                 StatusCode::BAD_GATEWAY,
@@ -680,10 +702,7 @@ pub async fn connect_iacs(
                 error = %err,
                 "iacs_tunnel: proxy-iacs rejected open -- rolling back"
             );
-            let _ =
-                diesel::delete(proxy_sessions::table.filter(proxy_sessions::uuid.eq(session_uuid)))
-                    .execute(&mut conn)
-                    .await;
+            roll_back(&state, session_uuid).await;
             return iacs_tunnel_error_response(
                 &headers,
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -697,10 +716,7 @@ pub async fn connect_iacs(
                 error = %e,
                 "iacs_tunnel: IPC to proxy-iacs failed -- rolling back"
             );
-            let _ =
-                diesel::delete(proxy_sessions::table.filter(proxy_sessions::uuid.eq(session_uuid)))
-                    .execute(&mut conn)
-                    .await;
+            roll_back(&state, session_uuid).await;
             return iacs_tunnel_error_response(
                 &headers,
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -715,28 +731,32 @@ pub async fn connect_iacs(
     // is non-fatal -- the row is already committed -- but we
     // log loudly so an operator notices.
     let actor_ip: ipnetwork::IpNetwork = ipnetwork::IpNetwork::from(client_addr.addr().ip());
-    if let Err(e) = diesel::sql_query(
-        "INSERT INTO ews_audit_log \
+    let written = match state.db_pool.get().await {
+        Err(e) => Err(e.to_string()),
+        Ok(mut conn) => diesel::sql_query(
+            "INSERT INTO ews_audit_log \
          (ews_uuid, event, actor_user_id, actor_username, \
           target_user_id, target_username, ews_name, public_key_fingerprint, \
           decision_reason, actor_ip, created_at) \
          VALUES ($1, 'tunnel_opened', $2, $3, $2, $3, $4, $5, $6, $7, NOW())",
-    )
-    .bind::<diesel::sql_types::Uuid, _>(pinned_ews_uuid)
-    .bind::<diesel::sql_types::Integer, _>(user_id)
-    .bind::<diesel::sql_types::Text, _>(&auth_user.username)
-    .bind::<diesel::sql_types::Text, _>(&ews_name)
-    .bind::<diesel::sql_types::Text, _>(&ews_fp)
-    .bind::<diesel::sql_types::Nullable<diesel::sql_types::Text>, _>(Some(format!(
-        "session_uuid={} asset={} protocol={}",
-        session_uuid,
-        asset.name,
-        new_session.industrial_protocol.as_deref().unwrap_or("tcp"),
-    )))
-    .bind::<diesel::sql_types::Nullable<diesel::sql_types::Inet>, _>(Some(actor_ip))
-    .execute(&mut conn)
-    .await
-    {
+        )
+        .bind::<diesel::sql_types::Uuid, _>(pinned_ews_uuid)
+        .bind::<diesel::sql_types::Integer, _>(user_id)
+        .bind::<diesel::sql_types::Text, _>(&auth_user.username)
+        .bind::<diesel::sql_types::Text, _>(&ews_name)
+        .bind::<diesel::sql_types::Text, _>(&ews_fp)
+        .bind::<diesel::sql_types::Nullable<diesel::sql_types::Text>, _>(Some(format!(
+            "session_uuid={} asset={} protocol={}",
+            session_uuid,
+            asset.name,
+            new_session.industrial_protocol.as_deref().unwrap_or("tcp"),
+        )))
+        .bind::<diesel::sql_types::Nullable<diesel::sql_types::Inet>, _>(Some(actor_ip))
+        .execute(&mut conn)
+        .await
+        .map_err(|e| e.to_string()),
+    };
+    if let Err(e) = written {
         tracing::warn!(
             user = %auth_user.username,
             session_uuid = %session_uuid,

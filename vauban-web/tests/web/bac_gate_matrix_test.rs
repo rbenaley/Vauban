@@ -97,6 +97,26 @@ const ADMIN_ROUTES: &[Route] = &[
         path_template: "/accounts/users/{uuid}/delete",
         min_perm: "users:read",
     },
+    Route {
+        method: Method::Post,
+        path_template: "/accounts/users/{uuid}/unlock",
+        min_perm: "users:read",
+    },
+    Route {
+        method: Method::Get,
+        path_template: "/accounts/users/directory",
+        min_perm: "users:read",
+    },
+    Route {
+        method: Method::Post,
+        path_template: "/accounts/users/directory/accounts/{uuid}/allow",
+        min_perm: "users:read",
+    },
+    Route {
+        method: Method::Post,
+        path_template: "/accounts/users/directory/groups/{uuid}/{uuid}/allow",
+        min_perm: "users:read",
+    },
     // ---- /accounts/groups nest (require_groups_read) ----
     Route {
         method: Method::Get,
@@ -231,7 +251,7 @@ async fn send(app: &TestApp, route: &Route, token: Option<&str>) -> (u16, Option
 fn route_inventory_is_exhaustive() {
     assert_eq!(
         ADMIN_ROUTES.len(),
-        26,
+        30,
         "ADMIN_ROUTES drift: update the matrix AND this count when \
          adding/removing an admin route under /admin, /accounts/users, \
          /accounts/groups or /assets/access."

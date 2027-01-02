@@ -402,7 +402,7 @@ async fn an_expired_key_is_kept_until_its_mcp_visit_has_ended() {
     let (used, _) = create_real_api_key(&mut conn, id, &[ApiKeyScope::Write], None).await;
     let (unused, _) = create_real_api_key(&mut conn, id, &[ApiKeyScope::Write], None).await;
     diesel::update(api_keys::table.filter(api_keys::user_id.eq(id)))
-        .set(api_keys::expires_at.eq(Some(chrono::Utc::now() - chrono::Duration::minutes(1))))
+        .set(api_keys::expires_at.eq(Some(chrono::Utc::now() - chrono::Duration::days(91))))
         .execute(&mut conn)
         .await
         .unwrap();
@@ -813,7 +813,7 @@ async fn attack_a_group_that_fails_spares_none_of_the_others() {
             let runtime = state.ldap_mapping.as_ref().unwrap();
             runtime.reset_counters();
             for _ in 1..runtime.fail_closed_threshold {
-                runtime.record_incomplete();
+                runtime.record_incomplete(id);
             }
             set_stub_search(StubSearchMode::IncompleteNotFound, Vec::new());
             AuditEventType::LdapAggregationPurgedFailsafe

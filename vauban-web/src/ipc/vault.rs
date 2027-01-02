@@ -35,6 +35,7 @@ enum VaultResponse {
     },
     MfaVerify {
         valid: bool,
+        expired: bool,
         error: Option<String>,
     },
     MfaGetSecret {
@@ -152,6 +153,17 @@ impl VaultCryptoClient {
 
     /// Verify a TOTP code against an encrypted secret.
     pub async fn mfa_verify(&self, encrypted_secret: &str, code: &str) -> AppResult<bool> {
+        use crate::services::auth::TotpCheck;
+        Ok(self.mfa_check(encrypted_secret, code).await? == TotpCheck::Valid)
+    }
+
+    /// As [`Self::mfa_verify`], and tells a code that came too late.
+    pub async fn mfa_check(
+        &self,
+        encrypted_secret: &str,
+        code: &str,
+    ) -> AppResult<crate::services::auth::TotpCheck> {
+        use crate::services::auth::TotpCheck;
         let request_id = self.core.alloc_id();
         let msg = Message::VaultMfaVerify {
             request_id,
@@ -160,7 +172,15 @@ impl VaultCryptoClient {
         };
         debug!(request_id, "VaultMfaVerify request sent");
         match self.call(msg, request_id).await? {
-            VaultResponse::MfaVerify { valid, error: None } => Ok(valid),
+            VaultResponse::MfaVerify {
+                valid,
+                expired,
+                error: None,
+            } => Ok(match (valid, expired) {
+                (true, _) => TotpCheck::Valid,
+                (false, true) => TotpCheck::Expired,
+                (false, false) => TotpCheck::Wrong,
+            }),
             VaultResponse::MfaVerify { error: Some(e), .. } => {
                 Err(AppError::Ipc(format!("vault mfa_verify error: {}", e)))
             }
@@ -233,9 +253,16 @@ impl VaultCryptoClient {
                 error,
             },
 
-            Message::VaultMfaVerifyResponse { valid, error, .. } => {
-                VaultResponse::MfaVerify { valid, error }
-            }
+            Message::VaultMfaVerifyResponse {
+                valid,
+                expired,
+                error,
+                ..
+            } => VaultResponse::MfaVerify {
+                valid,
+                expired,
+                error,
+            },
 
             Message::VaultMfaGetSecretResponse {
                 plaintext_secret,
@@ -321,6 +348,7 @@ mod tests {
     fn test_vault_response_mfa_verify() {
         let resp = VaultResponse::MfaVerify {
             valid: true,
+            expired: false,
             error: None,
         };
         let debug = format!("{:?}", resp);

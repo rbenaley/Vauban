@@ -141,6 +141,47 @@ written. The refused edit is in no line.
 of the service before the last one has a `WARNING` that says where it ends:
 expected.
 
+## 4. Accounts, keys and the directory (*security*)
+
+The lock and the codes: [MFA TOTP lockout](mfa_totp_lockout_smoke_test.md).
+
+### 4.1 A closed account keeps nothing
+
+1. Issue an API key for a test user, log in with them elsewhere, open an SSH
+   session.
+2. Deactivate the user, then activate them again.
+
+**Pass:** the browser is sent to the login page and the SSH session ends. The
+key is listed as *Revoked* with its date and still answers 401 once the account
+is active again.
+
+### 4.2 A key is what was chosen
+
+1. *API Keys*, *Create*: untick every scope and submit. Then tick *Provision*.
+
+**Pass:** the first is refused with its reason. *Provision* unticks the other
+scopes, and another scope unticks *Provision*. *90 days* is proposed.
+
+### 4.3 What is taken from a directory user stays taken
+
+With a directory user who gets a group from the directory.
+
+1. Remove them from the group in Vauban. They log in again.
+2. *Users*, *Withheld from the directory*: *Allow again*. They log in again.
+3. Delete the user. They try to log in, then log in with the other form of their
+   name (`user@domain`) if the directory accepts it.
+4. *Allow again* on the same page. They log in.
+
+**Pass:** 1 gives no group back; 2 does. 3 is refused both times as a wrong
+password. 4 makes a new account. The audit log holds one
+`DirectoryHoldReleased` for each *Allow again*.
+
+### 4.4 A burst of logins
+
+1. Start twice as many logins at once as `[database].max_connections`.
+
+**Pass:** all are answered within a few seconds.
+
 ## Related
 
 - [Adversarial review](adversarial_review.md)

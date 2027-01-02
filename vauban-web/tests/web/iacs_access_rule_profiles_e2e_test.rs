@@ -121,7 +121,7 @@ async fn e2e_legacy_all_iacs_rule_shows_enip_on_user_zone_assets() {
 
     let visible = access::list_accessible_asset_ids(
         &app._access_service.access_client,
-        &mut conn,
+        &app.db_pool,
         user.user.id,
     )
     .await
@@ -182,7 +182,7 @@ async fn e2e_current_all_iacs_rule_shows_every_adr006_profile() {
 
     let visible = access::list_accessible_asset_ids(
         &app._access_service.access_client,
-        &mut conn,
+        &app.db_pool,
         user.user.id,
     )
     .await
@@ -234,7 +234,7 @@ async fn attack_modbus_only_rule_does_not_reveal_enip_on_assets() {
 
     let visible = access::list_accessible_asset_ids(
         &app._access_service.access_client,
-        &mut conn,
+        &app.db_pool,
         user.user.id,
     )
     .await
@@ -297,9 +297,8 @@ async fn battle_legacy_all_iacs_listing_under_contention() {
         let access_client = access_client.clone();
         let pool = pool.clone();
         joins.push(tokio::spawn(async move {
-            let mut c = pool.get().await.expect("conn");
             barrier.wait().await;
-            access::list_accessible_asset_ids(&access_client, &mut c, user_id).await
+            access::list_accessible_asset_ids(&access_client, &pool, user_id).await
         }));
     }
 

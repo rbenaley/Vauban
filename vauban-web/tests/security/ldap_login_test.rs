@@ -446,9 +446,9 @@ async fn user_group_names(app: &TestApp, user_id: i32) -> Vec<String> {
     names
 }
 
-fn incomplete_streak(app: &TestApp) -> u32 {
+fn incomplete_streak(app: &TestApp, user: &User) -> u32 {
     let rt = app.app_state.ldap_mapping.as_ref().expect("runtime");
-    std::sync::atomic::AtomicU32::load(&rt.incomplete_streak, std::sync::atomic::Ordering::SeqCst)
+    rt.incomplete_streak(user.id)
 }
 
 fn reset_aggregation(app: &TestApp) {
@@ -629,7 +629,7 @@ async fn search_entry_not_found_does_not_deactivate() {
     assert!(!reloaded.is_staff);
     assert!(!reloaded.is_superuser);
     assert_eq!(user_group_names(app, user.id).await, vec![group_name]);
-    assert_eq!(incomplete_streak(app), 1);
+    assert_eq!(incomplete_streak(app, &user), 1);
 
     reset_aggregation(app);
     test_db::cleanup(&mut conn).await;
@@ -679,7 +679,7 @@ async fn aggregation_purge_c_does_not_deactivate_then_restores() {
             .any(|n| n == &group_name),
         "case A must restore membership after purge"
     );
-    assert_eq!(incomplete_streak(app), 0);
+    assert_eq!(incomplete_streak(app, &user), 0);
 
     reset_aggregation(app);
     test_db::cleanup(&mut conn).await;
@@ -694,12 +694,12 @@ async fn bind_failure_does_not_increment_aggregation_streak() {
     let mut conn = app.get_conn().await;
 
     let username = unique_name("test_ldap_agg_bindfail");
-    insert_ldap_user(&mut conn, &username, false).await;
+    let user = insert_ldap_user(&mut conn, &username, false).await;
     set_stub_search(StubSearchMode::IncompleteUnreachable, Vec::new());
 
     let response = login_web_htmx(app, &username, LDAP_WRONG_PASSWORD).await;
     assert!(hx_redirect(&response).is_none());
-    assert_eq!(incomplete_streak(app), 0);
+    assert_eq!(incomplete_streak(app, &user), 0);
 
     reset_aggregation(app);
     test_db::cleanup(&mut conn).await;

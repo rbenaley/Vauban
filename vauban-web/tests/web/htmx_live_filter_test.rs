@@ -437,6 +437,7 @@ fn one_user() -> UserListItem {
         is_staff: false,
         is_superuser: false,
         last_login: Some("2026-04-30 10:00:00".to_string()),
+        locked_until: None,
     }
 }
 

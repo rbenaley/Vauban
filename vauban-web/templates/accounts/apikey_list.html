@@ -109,7 +109,9 @@
                                             {% endfor %}
                                         </div>
                                         <div class="text-xs text-gray-500 dark:text-gray-400">
-                                            {% if key.is_expired() %}
+                                            {% if !key.is_active %}
+                                            <span>Revoked{% if let Some(at) = key.revoked_at %} {{ at|local(vauban.tz) }}{% endif %}</span>
+{% elif key.is_expired() %}
                                             <span class="text-red-600 dark:text-red-400">Expired</span>
                                             {% else %}
                                             Expires: {{ key.expires_display() }} &middot; Last used: {{ key.last_used_display() }}
@@ -118,7 +120,9 @@
                                     </div>
                                     <!-- Tablet (sm+ but <md): show Expires inline since md hides Last Used too -->
                                     <div class="mt-1 text-xs text-gray-500 dark:text-gray-400 hidden sm:block md:hidden">
-                                        {% if key.is_expired() %}
+                                        {% if !key.is_active %}
+                                        <span>Revoked{% if let Some(at) = key.revoked_at %} {{ at|local(vauban.tz) }}{% endif %}</span>
+{% elif key.is_expired() %}
                                         <span class="text-red-600 dark:text-red-400">Expired</span>
                                         {% else %}
                                         Expires: {{ key.expires_display() }} &middot; Last used: {{ key.last_used_display() }}
@@ -169,7 +173,9 @@
                             {{ key.last_used_display() }}
                         </td>
                         <td class="hidden md:table-cell px-3 py-4 sm:px-4 lg:px-6 whitespace-nowrap text-sm align-top">
-                            {% if key.is_expired() %}
+                            {% if !key.is_active %}
+                            <span>Revoked{% if let Some(at) = key.revoked_at %} {{ at|local(vauban.tz) }}{% endif %}</span>
+{% elif key.is_expired() %}
                             <span class="text-red-600 dark:text-red-400">Expired</span>
                             {% else %}
                             <span class="text-gray-500 dark:text-gray-400">{{ key.expires_display() }}</span>
@@ -178,7 +184,7 @@
                         <td class="px-3 py-4 sm:px-4 lg:px-6 whitespace-nowrap text-right text-sm font-medium align-top">
                             {% if key.is_active %}
                             <form hx-post="/accounts/apikeys/{{ key.uuid }}/revoke"
-                                  hx-confirm="Are you sure you want to revoke this API key? This action cannot be undone."
+                                  hx-confirm="Revoke the API key {{ key.name }} ({{ key.key_prefix }})? It stops working at once, for good."
                                   hx-swap="none"
                                   x-data="csrf">
                                 <input type="hidden" name="csrf_token" x-model="token" />
@@ -213,6 +219,7 @@
                         <li>API keys are only shown once when created. Store them securely.</li>
                         <li>Use the minimum required scopes for each key.</li>
                         <li>Revoke unused keys regularly.</li>
+                        <li>A key that ended stays listed for 90 days.</li>
                         <li>Never share API keys or commit them to version control.</li>
                     </ul>
                 </div>

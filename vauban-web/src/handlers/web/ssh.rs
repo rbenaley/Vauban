@@ -45,27 +45,32 @@ pub struct ConnectSshResponse {
 /// pin that an administrator has replaced meanwhile says nothing about
 /// the new one.
 pub(crate) async fn flag_ssh_host_key_mismatch(
-    conn: &mut diesel_async::AsyncPgConnection,
+    state: &AppState,
     asset_uuid: ::uuid::Uuid,
     seen_config: &serde_json::Value,
 ) {
     use crate::models::asset::{TrustAnchorFlag, raise_trust_anchor_flag_for_pin};
     let flag = TrustAnchorFlag::SshHostKeyMismatch;
-    match raise_trust_anchor_flag_for_pin(conn, asset_uuid, flag, flag.pin_in(seen_config)).await {
-        Ok(0) => tracing::info!(
-            asset_uuid = %asset_uuid,
-            "Host key mismatch not recorded: the pin changed since the check"
-        ),
-        Ok(_) => tracing::warn!(
-            asset_uuid = %asset_uuid,
-            "Marking asset as host key mismatch"
-        ),
-        Err(db_err) => tracing::error!(
-            asset_uuid = %asset_uuid,
-            error = %db_err,
-            "Failed to persist host key mismatch flag"
-        ),
-    }
+    let pin = flag.pin_in(seen_config).map(str::to_owned);
+    let owned = state.clone();
+    // Until it is written, the next connection only meets the same refusal.
+    crate::services::mcp_persist::done_or_carried_on("mark of a host key that changed", move || {
+        let (state, pin) = (owned.clone(), pin.clone());
+        async move {
+            let mut conn = state.db_pool.get().await.map_err(|e| e.to_string())?;
+            let raised =
+                raise_trust_anchor_flag_for_pin(&mut conn, asset_uuid, flag, pin.as_deref())
+                    .await
+                    .map_err(|e| e.to_string())?;
+            tracing::warn!(
+                asset_uuid = %asset_uuid,
+                recorded = raised > 0,
+                "Marking asset as host key mismatch (not recorded when the pin changed since the check)"
+            );
+            Ok(())
+        }
+    })
+    .await;
 }
 
 fn htmx_error_response(message: &str) -> Response {
@@ -329,6 +334,8 @@ pub async fn connect_ssh(
     let jit_justification: Option<String>;
     let jit_max_duration: Option<i32>;
     let session_token_bytes: Vec<u8>;
+    // No connection is held while another service answers.
+    drop(conn);
     {
         let issued = match state
             .access_client
@@ -461,6 +468,23 @@ pub async fn connect_ssh(
             // Only consider approvals whose expires_at is still in the future
             // (or has no expiry set, for legacy rows).
             let now = chrono::Utc::now();
+            let mut conn = match state.db_pool.get().await {
+                Ok(conn) => conn,
+                Err(e) => {
+                    tracing::error!("Database connection error: {}", e);
+                    let msg = "Database connection failed";
+                    if is_htmx {
+                        return htmx_error_response(msg);
+                    }
+                    return Json(ConnectSshResponse {
+                        success: false,
+                        session_id: None,
+                        redirect_url: None,
+                        error: Some(msg.to_string()),
+                    })
+                    .into_response();
+                }
+            };
             let approved_session: Option<(::uuid::Uuid, Option<String>, Option<i32>)> =
                 proxy_sessions::table
                     .filter(proxy_sessions::user_id.eq(user_id))
@@ -546,7 +570,6 @@ pub async fn connect_ssh(
             // where the code is otherwise checked, so check it here.
             match crate::services::connect_mfa::enforce(
                 &state,
-                &mut conn,
                 &auth_user.uuid,
                 issued.require_mfa,
                 form.totp_code.as_deref(),
@@ -663,6 +686,23 @@ pub async fn connect_ssh(
     // Token was already minted above (policy eval 3→2). Placed AFTER
     // authorization so a denial cannot be used to enumerate assets
     // (anti-enumeration).
+    let mut conn = match state.db_pool.get().await {
+        Ok(conn) => conn,
+        Err(e) => {
+            tracing::error!("Database connection error: {}", e);
+            let msg = "Database connection failed";
+            if is_htmx {
+                return htmx_error_response(msg);
+            }
+            return Json(ConnectSshResponse {
+                success: false,
+                session_id: None,
+                redirect_url: None,
+                error: Some(msg.to_string()),
+            })
+            .into_response();
+        }
+    };
     match crate::services::session_limits::enforce_session_creation(
         &state,
         &mut conn,
@@ -766,6 +806,8 @@ pub async fn connect_ssh(
         expected_host_key,
         session_token: session_token_bytes.clone(),
     };
+
+    drop(conn);
 
     // If supervisor is available (sandboxed mode), request TCP connection brokering.
     // The supervisor performs DNS resolution and TCP connect, then passes the FD
@@ -884,8 +926,7 @@ pub async fn connect_ssh(
                     "SSH session refused by the proxy"
                 );
                 if crate::services::ssh_open_failure::is_host_key_mismatch(code) {
-                    flag_ssh_host_key_mismatch(&mut conn, asset_uuid, &asset.connection_config)
-                        .await;
+                    flag_ssh_host_key_mismatch(&state, asset_uuid, &asset.connection_config).await;
                 }
 
                 if is_htmx {
@@ -1029,6 +1070,8 @@ pub async fn fetch_ssh_host_key(
     // connection and passes the FD to the SSH proxy via SCM_RIGHTS.
     // The supervisor's TCP broker is crypto-gated; see
     // `HostKeyFetchIdentity` in `vauban_web::ipc::proxy_ssh`.
+    // Given back before the target is asked anything.
+    drop(conn);
     let supervisor_ref = state.supervisor.as_deref();
     let asset_uuid_str_for_token = asset_uuid.to_string();
     let identity = crate::ipc::HostKeyFetchIdentity {
@@ -1095,8 +1138,12 @@ pub async fn fetch_ssh_host_key(
     // pressed "Fetch Host Key" must show up as the last
     // `Updated by` on `/assets/manage/{uuid}`. Best-effort: a
     // `None` collapses to the muted em-dash on render.
-    let actor_id =
-        crate::services::audit_authors::resolve_actor_id(&mut conn, &auth_user.uuid).await;
+    let actor_id = match state.db_pool.get().await {
+        Ok(mut conn) => {
+            crate::services::audit_authors::resolve_actor_id(&mut conn, &auth_user.uuid).await
+        }
+        Err(_) => None,
+    };
     let patch = crate::models::asset::ConfigPatch::new()
         .set("ssh_host_key", host_key.clone())
         .set("ssh_host_key_fingerprint", fingerprint.clone())
@@ -1109,7 +1156,6 @@ pub async fn fetch_ssh_host_key(
     let key_changes = stored_host_key.as_deref() != Some(host_key.as_str());
     // In the audit log first, with no connection held meanwhile: this is who
     // the asset is from now on.
-    drop(conn);
     let announced = match crate::services::announced::Announced::one(
         &state,
         shared::messages::AuditEventType::AssetAnchorPinned,
@@ -1336,6 +1382,8 @@ pub async fn push_ssh_public_key(
     };
 
     let username = resolve_ssh_username(&asset);
+    // Given back before the target is asked anything.
+    drop(conn);
     let supervisor_ref = state.supervisor.as_deref();
     let asset_uuid_str_for_token = asset_uuid.to_string();
     let identity = crate::ipc::HostKeyFetchIdentity {
@@ -1348,7 +1396,6 @@ pub async fn push_ssh_public_key(
 
     // A key that opens the target for good: in the audit log first, with no
     // connection held meanwhile.
-    drop(conn);
     let announced = match crate::services::announced::Announced::one(
         &state,
         shared::messages::AuditEventType::AssetUpdated,
@@ -1374,7 +1421,6 @@ pub async fn push_ssh_public_key(
             Some(identity),
         )
         .await;
-    let conn = state.db_pool.get().await;
     if let Err(e) = pushed {
         // Dropped: the key may be there although the answer was an error.
         drop(announced);
@@ -1383,16 +1429,15 @@ pub async fn push_ssh_public_key(
         // the asset, as one seen while connecting does.
         if crate::services::ssh_open_failure::of_error(&e)
             == Some(shared::messages::SshOpenFailure::HostKeyMismatch)
-            && let Ok(mut conn) = conn
         {
-            flag_ssh_host_key_mismatch(&mut conn, asset_uuid, &asset.connection_config).await;
+            flag_ssh_host_key_mismatch(&state, asset_uuid, &asset.connection_config).await;
         }
         return htmx_error_response(crate::services::ssh_open_failure::operation_message(&e));
     }
 
     announced.done();
 
-    if let Ok(mut conn) = conn {
+    if let Ok(mut conn) = state.db_pool.get().await {
         // Mark the key as pushed so the UI can reflect the new state. One
         // key, set in place: the asset was read before the round trip to the
         // target.
@@ -1663,6 +1708,8 @@ pub async fn verify_ssh_host_key(
         }
     };
 
+    // Given back before the target is asked anything.
+    drop(conn);
     let supervisor_ref = state.supervisor.as_deref();
     let uuid_str_for_token = asset_uuid.to_string();
     let identity = crate::ipc::HostKeyFetchIdentity {
@@ -1701,7 +1748,7 @@ pub async fn verify_ssh_host_key(
                     "SSH host key CHANGED on remote server (detected during page load verification)"
                 );
 
-                flag_ssh_host_key_mismatch(&mut conn, asset_uuid, &asset.connection_config).await;
+                flag_ssh_host_key_mismatch(&state, asset_uuid, &asset.connection_config).await;
 
                 // Return mismatch fragment with both fingerprints
                 let html =

@@ -1385,6 +1385,7 @@ fn audit_event_type_allowed(event_type: AuditEventType) -> bool {
             | AuditEventType::ApiKeyPurged
             | AuditEventType::RecordingDeleted
             | AuditEventType::WorkstationDecided
+            | AuditEventType::DirectoryHoldReleased
     )
 }
 

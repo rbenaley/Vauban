@@ -82,13 +82,15 @@ pub async fn asset_list(
     // legitimately be empty, mirroring what the proxy would enforce.
     // With `assets:connect_sftp` (off while the listener is off), a rule
     // for `sftp` lists the SSH assets of its group too.
+    drop(conn);
     let accessible_ids: Vec<i32> = crate::services::access::list_accessible_asset_ids_with(
         &state.access_client,
-        &mut conn,
+        &state.db_pool,
         user_internal_id,
         perms.assets_connect_sftp,
     )
     .await?;
+    let mut conn = crate::db::get_connection(&state.db_pool).await?;
 
     let mut count_query = schema_assets::table
         .filter(schema_assets::is_deleted.eq(false))

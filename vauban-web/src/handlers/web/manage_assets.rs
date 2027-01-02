@@ -2988,29 +2988,27 @@ pub async fn delete_asset_web(
                 );
             }
 
+            // SFTP mandates that point at the asset: revoked, so the lists
+            // stop offering a secret vauban-access would refuse. The same for
+            // the SQL mandates of a SQL asset, with the tunnels they opened.
+            let (owned, actor) = (state.clone(), auth_user.uuid.clone());
+            crate::services::mcp_persist::done_or_carried_on(
+                "revocation of the mandates of a deleted asset",
+                move || {
+                    let (state, actor) = (owned.clone(), actor.clone());
+                    async move {
+                        use crate::services::{db_mandate, sftp_mandate};
+                        let asset = Some(asset_id);
+                        let sftp = sftp_mandate::revoke_for(&state, None, asset, &actor).await;
+                        let sql = db_mandate::revoke_for(&state, None, asset, &actor).await;
+                        sftp.and(sql).map(|_| ())
+                    }
+                },
+            )
+            .await;
+
             match state.db_pool.get().await {
                 Ok(mut conn) => {
-                    // SFTP mandates that point at the asset: revoked, so the
-                    // lists stop offering a secret vauban-access would refuse.
-                    crate::services::sftp_mandate::revoke_for(
-                        &state,
-                        &mut conn,
-                        None,
-                        Some(asset_id),
-                        &auth_user.uuid,
-                    )
-                    .await;
-                    // The same for the SQL mandates of a SQL asset, with the
-                    // tunnels they opened.
-                    crate::services::db_mandate::revoke_for(
-                        &state,
-                        &mut conn,
-                        None,
-                        Some(asset_id),
-                        &auth_user.uuid,
-                    )
-                    .await;
-
                     if let Err(err) = diesel::update(
                         ps::proxy_sessions
                             .filter(ps::asset_id.eq(asset_id))

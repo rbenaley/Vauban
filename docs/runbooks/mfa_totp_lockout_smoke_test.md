@@ -11,7 +11,7 @@
 
 Related:
 
-- [IAM Architecture](../technical/Vauban_IAM_Architecture_EN(1.0).md)
+- [IAM Architecture](../technical/Vauban_IAM_Architecture_EN(1.2).md)
 - Handlers: `vauban-web/src/handlers/auth.rs` (`login`, `mfa_verify_submit`)
 
 ## Automated prerequisites
@@ -34,10 +34,15 @@ rtk cargo test -p vauban-web -- mfa_rate_key consumed_totp off_window e2e_api_lo
 ## B -- Replay of the same window
 
 1. Immediately repeat step A.4 with the same code and the same password.
-2. Pass: HTTP 401. A code from the next 30-second window is accepted.
+2. Pass: HTTP 401, *This code has already been used*. A code from the next 30-second window is accepted.
+3. Submit a code just after it changed in the application.
+4. Pass: refused, *This code has expired*.
 
 ## C -- Lockout
 
 1. Submit wrong codes until `failed_login_attempts` reaches `max_failed_login_attempts`.
-2. Pass: the account is locked (`locked_until` in the future) and a following correct code is refused until the lock expires.
+2. Pass: the account is locked and a following correct code is refused until the lock expires. The login page says so, with the time left (5 minutes the first time). The right password says it too; a wrong one does not.
+   The threshold is `max_failed_login_attempts` of `vauban.conf`: 3 as shipped, 5 when the line is absent.
 3. On the web form, a correct password followed by abandoning `/mfa/verify` leaves `failed_login_attempts` unchanged.
+4. As an administrator, open the user: *Locked until ...*. Click *Unlock*.
+5. Pass: the login works at once. The audit log holds `AccountLocked`, then `AccountUnlocked` with your account.

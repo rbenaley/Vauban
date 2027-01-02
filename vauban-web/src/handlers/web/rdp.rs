@@ -236,6 +236,8 @@ pub async fn connect_rdp(
     let jit_justification: Option<String>;
     let jit_max_duration: Option<i32>;
     let session_token_bytes: Vec<u8>;
+    // No connection is held while another service answers.
+    drop(conn);
     {
         let issued = match state
             .access_client
@@ -266,6 +268,13 @@ pub async fn connect_rdp(
         if issued.require_approval {
             // Find an approved session that has not expired.
             let now = chrono::Utc::now();
+            let mut conn = match state.db_pool.get().await {
+                Ok(c) => c,
+                Err(e) => {
+                    tracing::error!(error = %e, "Database connection failed");
+                    return htmx_error_response("Database error");
+                }
+            };
             let approved_session: Option<(::uuid::Uuid, Option<String>, Option<i32>)> =
                 proxy_sessions::table
                     .filter(proxy_sessions::user_id.eq(user_id))
@@ -331,7 +340,6 @@ pub async fn connect_rdp(
             // where the code is otherwise checked, so check it here.
             match crate::services::connect_mfa::enforce(
                 &state,
-                &mut conn,
                 &auth_user.uuid,
                 issued.require_mfa,
                 form.totp_code.as_deref(),
@@ -445,6 +453,13 @@ pub async fn connect_rdp(
     // Token was already minted above (policy eval 3→2). Placed AFTER
     // authorization so a denial cannot be used to enumerate assets
     // (anti-enumeration).
+    let mut conn = match state.db_pool.get().await {
+        Ok(c) => c,
+        Err(e) => {
+            tracing::error!(error = %e, "Database connection failed");
+            return htmx_error_response("Database error");
+        }
+    };
     match crate::services::session_limits::enforce_session_creation(
         &state,
         &mut conn,
@@ -510,6 +525,8 @@ pub async fn connect_rdp(
     }
 
     // Session token was minted before JIT/INSERT (policy eval 3→2).
+
+    drop(conn);
 
     // If supervisor is available (sandboxed mode), request TCP connection brokering.
     // The supervisor performs DNS resolution and TCP connect, then passes the FD
@@ -634,7 +651,7 @@ pub async fn connect_rdp(
             // asset detail page shows the red warning state and subsequent
             // connections are refused fail-closed (mirror web/ssh.rs).
             if crate::services::rdp_open_failure::is_certificate_mismatch(code) {
-                flag_rdp_cert_mismatch(&mut conn, asset_uuid, &config).await;
+                flag_rdp_cert_mismatch(&state, asset_uuid, &config).await;
             }
 
             htmx_error_response(crate::services::rdp_open_failure::message_from_wire(code))
@@ -662,30 +679,32 @@ pub async fn connect_rdp(
 /// (`rdp_open_failure::is_certificate_mismatch`), never from the wording
 /// of an error: text can be written by the target.
 pub(crate) async fn flag_rdp_cert_mismatch(
-    conn: &mut diesel_async::AsyncPgConnection,
-    asset_uuid: uuid::Uuid,
+    state: &AppState,
+    asset_uuid: ::uuid::Uuid,
     seen_config: &serde_json::Value,
 ) {
     use crate::models::asset::{TrustAnchorFlag, raise_trust_anchor_flag_for_pin};
-    // One atomic statement, and only if the pin is still the one the
-    // check ran against (`seen_config`): a mismatch against a pin that
-    // has been replaced meanwhile says nothing about the new one.
     let flag = TrustAnchorFlag::RdpServerCertMismatch;
-    match raise_trust_anchor_flag_for_pin(conn, asset_uuid, flag, flag.pin_in(seen_config)).await {
-        Ok(0) => tracing::info!(
-            asset_uuid = %asset_uuid,
-            "RDP certificate mismatch not recorded: the pin changed since the check"
-        ),
-        Ok(_) => tracing::warn!(
-            asset_uuid = %asset_uuid,
-            "Marking RDP asset as server-certificate mismatch"
-        ),
-        Err(db_err) => tracing::error!(
-            asset_uuid = %asset_uuid,
-            error = %db_err,
-            "Failed to persist RDP server-certificate mismatch flag"
-        ),
-    }
+    let pin = flag.pin_in(seen_config).map(str::to_owned);
+    let owned = state.clone();
+    // Until it is written, the next connection only meets the same refusal.
+    crate::services::mcp_persist::done_or_carried_on("mark of an RDP certificate that changed", move || {
+        let (state, pin) = (owned.clone(), pin.clone());
+        async move {
+            let mut conn = state.db_pool.get().await.map_err(|e| e.to_string())?;
+            let raised =
+                raise_trust_anchor_flag_for_pin(&mut conn, asset_uuid, flag, pin.as_deref())
+                    .await
+                    .map_err(|e| e.to_string())?;
+            tracing::warn!(
+                asset_uuid = %asset_uuid,
+                recorded = raised > 0,
+                "Marking RDP asset as server-certificate mismatch (not recorded when the pin changed since the check)"
+            );
+            Ok(())
+        }
+    })
+    .await;
 }
 
 /// RDP viewer page template.
@@ -867,6 +886,8 @@ pub async fn fetch_rdp_server_cert(
         .and_then(|v| v.as_str())
         .map(String::from);
 
+    // Given back before the target is asked anything.
+    drop(conn);
     let supervisor_ref = state.supervisor.as_deref();
     let asset_uuid_str_for_token = asset_uuid.to_string();
     let identity = crate::ipc::CertFetchIdentity {
@@ -924,8 +945,12 @@ pub async fn fetch_rdp_server_cert(
     // touching those three keys and nothing else, and only if the pin is
     // still the one this decision was made on. The asset was read
     // before the round trip to the target.
-    let actor_id =
-        crate::services::audit_authors::resolve_actor_id(&mut conn, &auth_user.uuid).await;
+    let actor_id = match state.db_pool.get().await {
+        Ok(mut conn) => {
+            crate::services::audit_authors::resolve_actor_id(&mut conn, &auth_user.uuid).await
+        }
+        Err(_) => None,
+    };
     let patch = crate::models::asset::ConfigPatch::new()
         .set("rdp_server_cert_fingerprint", fingerprint.clone())
         .set("rdp_server_cert_spki", server_spki.clone())
@@ -935,7 +960,6 @@ pub async fn fetch_rdp_server_cert(
         .stamped_by(actor_id);
     // In the audit log first, with no connection held meanwhile: this is who
     // the asset is from now on.
-    drop(conn);
     let announced = match crate::services::announced::Announced::one(
         &state,
         shared::messages::AuditEventType::AssetAnchorPinned,
@@ -1107,6 +1131,8 @@ pub async fn verify_rdp_server_cert(
         }
     };
 
+    // Given back before the target is asked anything.
+    drop(conn);
     let supervisor_ref = state.supervisor.as_deref();
     let uuid_str_for_token = asset_uuid.to_string();
     let identity = crate::ipc::CertFetchIdentity {
@@ -1146,7 +1172,7 @@ pub async fn verify_rdp_server_cert(
                     "RDP server certificate CHANGED on remote server (detected during page load verification)"
                 );
 
-                flag_rdp_cert_mismatch(&mut conn, asset_uuid, &asset.connection_config).await;
+                flag_rdp_cert_mismatch(&state, asset_uuid, &asset.connection_config).await;
 
                 let html = include_str!(
                     "../../../templates/assets/_rdp_server_cert_mismatch_fragment.html"

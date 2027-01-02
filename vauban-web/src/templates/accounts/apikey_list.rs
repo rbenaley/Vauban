@@ -18,6 +18,8 @@ pub struct ApiKeyItem {
     pub expires_at: Option<DateTime<Utc>>,
     pub is_active: bool,
     pub created_at: DateTime<Utc>,
+    /// When it was revoked; known since the upgrade that dates it.
+    pub revoked_at: Option<DateTime<Utc>>,
 }
 
 impl ApiKeyItem {
@@ -112,6 +114,7 @@ mod tests {
             expires_at: None,
             is_active: true,
             created_at: Utc::now(),
+            revoked_at: None,
         }
     }
 
@@ -218,6 +221,7 @@ mod tests {
             expires_at: Some(Utc::now() - Duration::hours(1)),
             is_active: true,
             created_at: Utc::now() - Duration::days(90),
+            revoked_at: None,
         };
 
         assert!(key.is_expired());
@@ -234,6 +238,7 @@ mod tests {
             expires_at: None,
             is_active: false,
             created_at: Utc::now(),
+            revoked_at: None,
         };
 
         assert!(!key.is_active);
@@ -250,6 +255,7 @@ mod tests {
             expires_at: None,
             is_active: true,
             created_at: Utc::now(),
+            revoked_at: None,
         };
 
         assert_eq!(key.scopes_display(), "");
@@ -271,6 +277,7 @@ mod tests {
             expires_at: None,
             is_active: true,
             created_at: Utc::now(),
+            revoked_at: None,
         };
 
         assert_eq!(key.scopes_display(), "read, write, delete, admin");
@@ -287,6 +294,7 @@ mod tests {
             expires_at: None,
             is_active: true,
             created_at: Utc::now(),
+            revoked_at: None,
         };
 
         assert_eq!(key.name, "密钥 🔑");
@@ -304,6 +312,7 @@ mod tests {
             expires_at: None,
             is_active: true,
             created_at: Utc::now(),
+            revoked_at: None,
         };
 
         assert_eq!(key.name.len(), 200);

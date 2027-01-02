@@ -57,16 +57,21 @@ pub fn simple_bind_over_tls<S: Read + Write>(
     sock: &mut S,
     dn: &str,
     password: &[u8],
-) -> io::Result<i64> {
+) -> io::Result<(i64, Option<String>)> {
     let name = ServerName::try_from(server_name.to_string())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid TLS server name"))?;
     let mut conn = ClientConnection::new(config, name)
         .map_err(|e| io::Error::other(format!("rustls client init failed: {e}")))?;
     let mut tls = rustls::Stream::new(&mut conn, sock);
-    ldap::simple_bind_on_stream(&mut tls, dn, password)
+    let code = ldap::simple_bind_on_stream(&mut tls, dn, password)?;
+    let id = (code == ldap::LDAP_SUCCESS)
+        .then(|| ldap::read_directory_id(&mut tls, 2, dn))
+        .flatten();
+    Ok((code, id))
 }
 
-/// TLS + bind + optional resolve-plan search on the same stream.
+/// TLS + bind + optional resolve-plan search on the same stream, then the
+/// stable identifier of the user.
 pub fn bind_and_search_over_tls<S: Read + Write>(
     config: Arc<ClientConfig>,
     server_name: &str,
@@ -74,18 +79,22 @@ pub fn bind_and_search_over_tls<S: Read + Write>(
     dn: &str,
     password: &[u8],
     plan: &shared::ldap_mapping::ResolvePlan,
-) -> io::Result<(i64, ldap::SearchCollect)> {
+) -> io::Result<(i64, ldap::SearchCollect, Option<String>)> {
     let name = ServerName::try_from(server_name.to_string())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid TLS server name"))?;
     let mut conn = ClientConnection::new(config, name)
         .map_err(|e| io::Error::other(format!("rustls client init failed: {e}")))?;
     let mut tls = rustls::Stream::new(&mut conn, sock);
     let code = ldap::simple_bind_on_stream(&mut tls, dn, password)?;
-    if code != ldap::LDAP_SUCCESS || plan.is_empty() {
-        return Ok((code, ldap::SearchCollect::Complete(Vec::new())));
+    if code != ldap::LDAP_SUCCESS {
+        return Ok((code, ldap::SearchCollect::Complete(Vec::new()), None));
     }
+    // An empty plan asks nothing and is complete.
     let collected = ldap::collect_resolve_plan(&mut tls, dn, plan)?;
-    Ok((code, collected))
+    // After the searches of the plan, whose numbers start at 2.
+    let after = i64::try_from(plan.lines.len()).map_or(i64::MAX, |n| n.saturating_add(2));
+    let id = ldap::read_directory_id(&mut tls, after, dn);
+    Ok((code, collected, id))
 }
 
 #[cfg(test)]

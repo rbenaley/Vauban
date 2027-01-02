@@ -82,6 +82,7 @@ mod asset_groups;
 mod assets;
 mod audit;
 mod dashboard;
+pub mod directory_holds;
 mod groups;
 pub mod iacs;
 mod iacs_tunnel;

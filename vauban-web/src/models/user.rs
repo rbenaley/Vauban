@@ -172,6 +172,10 @@ pub struct User {
     /// `services::auth::AuthService::verify_and_consume_totp`.
     #[serde(skip_serializing)]
     pub last_totp_used_window: Option<i64>,
+    /// The identifier the directory never changes (`objectGUID`,
+    /// `entryUUID`), once a login brought it.
+    #[serde(skip_serializing)]
+    pub directory_id: Option<String>,
 }
 
 /// New user for insertion.
@@ -361,6 +365,7 @@ mod tests {
             is_deleted: false,
             deleted_at: None,
             last_totp_used_window: None,
+            directory_id: None,
         }
     }
 

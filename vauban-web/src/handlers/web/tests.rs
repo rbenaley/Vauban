@@ -662,7 +662,7 @@ fn test_create_api_key_form_long_name() {
 
 #[test]
 fn test_create_api_key_form_from_bytes_repeated_scopes() {
-    let body = b"name=My+Key&scopes=read&scopes=secrets&expires_in_days=&csrf_token=tok";
+    let body = b"name=My+Key&scopes=read&scopes=secrets&expires_in_days=never&csrf_token=tok";
     let form = CreateApiKeyForm::from_bytes(body);
 
     assert_eq!(form.name, "My Key");
@@ -670,7 +670,7 @@ fn test_create_api_key_form_from_bytes_repeated_scopes() {
         form.scopes,
         Some(vec!["read".to_string(), "secrets".to_string()])
     );
-    assert_eq!(form.expires_in_days, None, "empty expiry means Never");
+    assert_eq!((form.expires_in_days, form.never), (None, true));
     assert_eq!(form.csrf_token, "tok");
 }
 
@@ -696,7 +696,11 @@ fn test_create_api_key_form_from_bytes_no_scope_defaults_to_none() {
 fn test_create_api_key_form_from_bytes_ignores_unknown_and_bad_expiry() {
     let form = CreateApiKeyForm::from_bytes(b"name=K&bogus=1&expires_in_days=abc&csrf_token=tok");
 
-    assert_eq!(form.expires_in_days, None, "unparsable expiry fails soft");
+    assert_eq!(
+        (form.expires_in_days, form.never),
+        (None, false),
+        "an unreadable choice is not \"Never\""
+    );
     assert_eq!(form.name, "K");
 }
 

@@ -1068,7 +1068,7 @@ async fn test_create_api_key_accepts_repeated_scopes_and_empty_expiry() {
     let csrf_token = app.generate_csrf_token();
 
     let body = format!(
-        "name=Vault-Secrets-Test&scopes=read&scopes=secrets&expires_in_days=&csrf_token={}",
+        "name=Vault-Secrets-Test&scopes=read&scopes=secrets&expires_in_days=never&csrf_token={}",
         csrf_token
     );
     let response = app
@@ -1104,11 +1104,11 @@ async fn test_create_api_key_accepts_repeated_scopes_and_empty_expiry() {
 }
 
 #[tokio::test]
-async fn test_create_api_key_filters_unknown_scopes_and_defaults_to_read() {
+async fn forged_or_missing_scopes_of_a_key_are_rejected() {
     // Adversarial: a tampered form posting a scope outside the
     // ApiKeyScope vocabulary must never land it in the JSONB column
-    // (whitelist at write time), and a body with no scope at all must
-    // fall back to the least-privilege ["read"].
+    // (whitelist at write time), and a body with no scope at all makes
+    // no key.
     let app = TestApp::spawn().await;
     let mut conn = app.get_conn().await;
 
@@ -1143,7 +1143,7 @@ async fn test_create_api_key_filters_unknown_scopes_and_defaults_to_read() {
         )
         .content_type("application/x-www-form-urlencoded")
         .text(format!(
-            "name=Tampered&scopes=secrets&scopes=superadmin&csrf_token={}",
+            "name=Tampered&scopes=secrets&scopes=superadmin&expires_in_days=1&csrf_token={}",
             csrf_token
         ))
         .await;
@@ -1154,7 +1154,7 @@ async fn test_create_api_key_filters_unknown_scopes_and_defaults_to_read() {
         "unknown scope strings must be dropped by the ApiKeyScope::parse whitelist"
     );
 
-    // Case 2: no scope checkbox at all -> least-privilege default.
+    // Case 2: no scope checkbox at all: no key.
     let response = app
         .server
         .post("/accounts/apikeys/create")
@@ -1163,13 +1163,15 @@ async fn test_create_api_key_filters_unknown_scopes_and_defaults_to_read() {
             format!("access_token={}; __vauban_csrf={}", token, csrf_token),
         )
         .content_type("application/x-www-form-urlencoded")
-        .text(format!("name=NoScope&csrf_token={}", csrf_token))
+        .text(format!(
+            "name=NoScope&expires_in_days=1&csrf_token={csrf_token}"
+        ))
         .await;
-    assert_eq!(response.status_code().as_u16(), 200);
+    assert!(response.text().contains("at least one scope"));
     assert_eq!(
         latest_scopes(&mut conn).await.expect("key row"),
-        serde_json::json!(["read"]),
-        "a body without scopes must default to the least-privilege [\"read\"]"
+        serde_json::json!(["secrets"]),
+        "no key is made without a scope"
     );
 }
 

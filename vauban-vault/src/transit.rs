@@ -139,6 +139,7 @@ pub fn handle_mfa_verify(
         return Message::VaultMfaVerifyResponse {
             request_id,
             valid: false,
+            expired: false,
             error: Some("mfa keyring not configured".to_string()),
         };
     };
@@ -150,6 +151,7 @@ pub fn handle_mfa_verify(
             return Message::VaultMfaVerifyResponse {
                 request_id,
                 valid: false,
+                expired: false,
                 error: Some(format!("failed to decrypt TOTP secret: {}", e)),
             };
         }
@@ -167,6 +169,7 @@ pub fn handle_mfa_verify(
             return Message::VaultMfaVerifyResponse {
                 request_id,
                 valid: false,
+                expired: false,
                 error: Some("invalid TOTP secret format".to_string()),
             };
         }
@@ -187,17 +190,20 @@ pub fn handle_mfa_verify(
             return Message::VaultMfaVerifyResponse {
                 request_id,
                 valid: false,
+                expired: false,
                 error: Some("failed to create TOTP verifier".to_string()),
             };
         }
     };
 
     let valid = totp.check_current(code).unwrap_or(false);
+    let expired = !valid && shared::totp::is_previous_code(|at| totp.check(code, at));
     base32_str.zeroize();
 
     Message::VaultMfaVerifyResponse {
         request_id,
         valid,
+        expired,
         error: None,
     }
 }

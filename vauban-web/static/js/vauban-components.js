@@ -1835,6 +1835,23 @@ document.addEventListener('alpine:init', function () {
         };
     });
 
+    // Scopes of a new API key: "provision" is used alone. Ticking it unticks
+    // the others, and ticking another unticks it. The server refuses the two
+    // together whatever the page does.
+    Alpine.data('keyScopes', function () {
+        return {
+            picked: function (ev) {
+                if (!ev.target.checked) { return; }
+                var alone = ev.target.value === 'provision';
+                this.$root.querySelectorAll('input[name="scopes"]').forEach(function (box) {
+                    if (box !== ev.target && (alone || box.value === 'provision')) {
+                        box.checked = false;
+                    }
+                });
+            }
+        };
+    });
+
     // IACS tunnel status page component (sessions/iacs_tunnel_status.html).
     //
     // Registered here (external file) and NOT in an inline <script>

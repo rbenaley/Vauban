@@ -315,11 +315,12 @@ fn test_every_web_mutation_route_checks_csrf() {
     // The calls that validate the double-submit token.
     // `validate_csrf` and `csrf_ok` are the per-module wrappers around
     // `validate_double_submit`.
-    const CSRF_VALIDATORS: [&str; 4] = [
+    const CSRF_VALIDATORS: [&str; 5] = [
         "validate_double_submit(",
         "pin_request_csrf_is_valid(",
         "validate_csrf(",
         "csrf_ok(",
+        "csrf_is_valid(",
     ];
     // Handlers that delegate the check to a helper they call.
     const DELEGATED: [(&str, &str); 2] = [

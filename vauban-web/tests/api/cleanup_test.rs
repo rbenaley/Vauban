@@ -12,6 +12,7 @@ use crate::fixtures::{create_simple_user, unique_name};
 
 use vauban_web::models::auth_session::NewAuthSession;
 use vauban_web::schema::{api_keys, auth_sessions};
+use vauban_web::tasks::cleanup::cleanup_expired_api_keys;
 
 // =============================================================================
 // Auth Sessions Cleanup Tests
@@ -152,21 +153,25 @@ async fn test_cleanup_expired_api_keys() {
     );
     assert_eq!(count_before, 2, "Should have 2 API keys before cleanup");
 
-    // Execute cleanup (delete expired or inactive)
-    let deleted: usize = unwrap_ok!(
-        diesel::delete(
-            api_keys::table.filter(
-                api_keys::is_active
-                    .eq(false)
-                    .or(api_keys::expires_at.lt(Some(Utc::now()))),
-            ),
-        )
-        .execute(&mut conn)
-        .await
-    );
-
-    // Assert: expired key should be deleted
-    assert!(deleted >= 1, "Should have deleted at least 1 expired key");
+    // Dead for 89 days, it is still listed; for 91, it goes.
+    for (days, gone) in [(89, 0), (91, 1)] {
+        unwrap_ok!(
+            diesel::update(api_keys::table.filter(api_keys::uuid.eq(expired_uuid)))
+                .set(api_keys::expires_at.eq(Some(Utc::now() - chrono::Duration::days(days))))
+                .execute(&mut conn)
+                .await
+        );
+        let deleted = cleanup_expired_api_keys(&app.app_state).await.unwrap();
+        assert!(deleted >= gone, "{days}");
+        let left: i64 = unwrap_ok!(
+            api_keys::table
+                .filter(api_keys::uuid.eq(expired_uuid))
+                .count()
+                .get_result(&mut conn)
+                .await
+        );
+        assert_eq!(left, if gone == 1 { 0 } else { 1 }, "{days}");
+    }
 
     // Verify expired key is gone
     let expired_exists: bool = unwrap_ok!(
@@ -209,21 +214,28 @@ async fn test_cleanup_inactive_api_keys() {
     // Create an active API key
     let active_uuid = create_valid_api_key(&mut conn, user_id, "active_key").await;
 
-    // Execute cleanup
-    let deleted: usize = unwrap_ok!(
-        diesel::delete(
-            api_keys::table.filter(
-                api_keys::is_active
-                    .eq(false)
-                    .or(api_keys::expires_at.lt(Some(Utc::now()))),
-            ),
-        )
-        .execute(&mut conn)
-        .await
-    );
-
-    // Assert: inactive key should be deleted
-    assert!(deleted >= 1, "Should have deleted at least 1 inactive key");
+    // The date of the revocation counts, whatever the one of the expiry:
+    // revoked today, it is still listed.
+    for days in [89, 91] {
+        unwrap_ok!(
+            diesel::update(api_keys::table.filter(api_keys::uuid.eq(inactive_uuid)))
+                .set((
+                    api_keys::revoked_at.eq(Some(Utc::now() - chrono::Duration::days(days))),
+                    api_keys::expires_at.eq(Some(Utc::now() - chrono::Duration::days(200))),
+                ))
+                .execute(&mut conn)
+                .await
+        );
+        cleanup_expired_api_keys(&app.app_state).await.unwrap();
+        let left: i64 = unwrap_ok!(
+            api_keys::table
+                .filter(api_keys::uuid.eq(inactive_uuid))
+                .count()
+                .get_result(&mut conn)
+                .await
+        );
+        assert_eq!(left, i64::from(days == 89), "{days}");
+    }
 
     // Verify inactive key is gone
     let inactive_exists: bool = unwrap_ok!(

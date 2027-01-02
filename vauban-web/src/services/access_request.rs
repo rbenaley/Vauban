@@ -404,7 +404,7 @@ mod tests {
             .nth(1)
             .and_then(|rest| rest.split("ApprovalGate::Granted(grant) => {").next())
             .unwrap_or_default();
-        let delete = refusal.find("diesel::delete(");
+        let delete = refusal.find("roll_back(");
         let first_return = refusal.find("return ");
         assert!(delete.is_some(), "the refused open must delete its row");
         assert!(delete < first_return, "the row is deleted before answering");

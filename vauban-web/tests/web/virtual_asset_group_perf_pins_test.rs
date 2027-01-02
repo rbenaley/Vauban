@@ -111,7 +111,7 @@ async fn p55_perf_list_accessible_asset_ids_under_budget() {
     let started = Instant::now();
     let visible = access::list_accessible_asset_ids(
         &app._access_service.access_client,
-        &mut conn,
+        &app.db_pool,
         user.user.id,
     )
     .await
@@ -195,7 +195,7 @@ async fn p56_perf_can_access_asset_under_budget() {
     let started = Instant::now();
     let result = access::can_access_asset(
         &app._access_service.access_client,
-        &mut conn,
+        &app.db_pool,
         user.user.id,
         asset_id,
         "ssh",

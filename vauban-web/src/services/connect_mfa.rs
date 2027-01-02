@@ -17,8 +17,6 @@ pub const PROMPT_TRIGGER: &str = "show-connect-mfa-modal";
 /// Message when a code is needed and the caller cannot be prompted.
 pub const CODE_REQUIRED_MESSAGE: &str = "This asset requires your authenticator code to connect.";
 
-type Conn = diesel_async::pooled_connection::deadpool::Object<diesel_async::AsyncPgConnection>;
-
 /// Outcome of the second-factor check for one session open.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConnectMfa {
@@ -54,7 +52,6 @@ fn step(required: bool, code: Option<&str>) -> Step<'_> {
 /// not consumed.
 pub async fn enforce(
     state: &AppState,
-    conn: &mut Conn,
     user_uuid: &str,
     required: bool,
     code: Option<&str>,
@@ -63,7 +60,7 @@ pub async fn enforce(
         Step::Pass => ConnectMfa::Passed,
         Step::Prompt => ConnectMfa::Prompt,
         Step::Verify(code) => {
-            match crate::auth::enforce_totp_step_up(state, conn, user_uuid, code).await {
+            match crate::auth::enforce_totp_step_up(state, user_uuid, code).await {
                 Ok(()) => ConnectMfa::Passed,
                 Err(err) => ConnectMfa::Refused(err.flash_message()),
             }

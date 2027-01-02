@@ -6,7 +6,7 @@
 //! accounts are never touched. Search incompleteness never deactivates.
 
 use std::collections::{BTreeSet, HashMap};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Mutex, PoisonError};
 
 use serde::Serialize;
 use shared::ldap_mapping::MappingFile;
@@ -84,8 +84,8 @@ pub struct AggregationAuditPayload {
     pub removed: Vec<String>,
     /// `apply` names with no existing User Group, sorted, capped.
     pub unmapped: Vec<String>,
-    /// Names the directory gives and a drift of an MCP visit took: not
-    /// given back, sorted, capped.
+    /// Names the directory gives and an administrator, or a drift of an MCP
+    /// visit, took: not given back, sorted, capped.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub withheld: Vec<String>,
     /// At least one list exceeded [`AUDIT_NAME_CAP`].
@@ -200,6 +200,22 @@ fn withhold(delta: &mut AggregationDelta, taken: &BTreeSet<i32>, catalogue: &[(i
     delta.payload.truncated |= cut;
 }
 
+/// A group, by its key and its name.
+type Named = (i32, String);
+
+/// The groups of the user the directory still names, and those it took.
+/// Names are compared as the catalogue is: whatever their case.
+fn split_current(
+    applied: &BTreeSet<String>,
+    current: &[(i32, String)],
+) -> (Vec<Named>, Vec<Named>) {
+    let named: BTreeSet<String> = applied.iter().map(|n| n.to_ascii_lowercase()).collect();
+    current
+        .iter()
+        .cloned()
+        .partition(|(_, name)| named.contains(&name.to_ascii_lowercase()))
+}
+
 fn cap_names(names: BTreeSet<String>) -> (Vec<String>, bool) {
     let truncated = names.len() > AUDIT_NAME_CAP;
     (names.into_iter().take(AUDIT_NAME_CAP).collect(), truncated)
@@ -261,10 +277,9 @@ pub struct LdapMappingRuntime {
     pub ast: MappingFile,
     /// Consecutive incomplete resolutions before purge (`0` = never).
     pub fail_closed_threshold: u32,
-    /// Per-source incomplete counter (Phase 1 has one directory).
-    pub incomplete_streak: AtomicU32,
-    /// Whether the fail-closed alert has already been latched.
-    pub purge_alert_latched: AtomicBool,
+    /// Incomplete resolutions in a row, by user: those of one person take
+    /// nothing from another. A complete one takes the user out.
+    incomplete: Mutex<HashMap<i32, u32>>,
 }
 
 impl LdapMappingRuntime {
@@ -290,31 +305,38 @@ impl LdapMappingRuntime {
             aggregation_enabled,
             ast,
             fail_closed_threshold,
-            incomplete_streak: AtomicU32::new(0),
-            purge_alert_latched: AtomicBool::new(false),
+            incomplete: Mutex::new(HashMap::new()),
         })
     }
 
-    /// Reset the incomplete streak and unlatch the purge alert (case A heal).
-    pub fn record_complete(&self) {
-        self.incomplete_streak.store(0, Ordering::SeqCst);
-        self.purge_alert_latched.store(false, Ordering::SeqCst);
+    fn counts(&self) -> std::sync::MutexGuard<'_, HashMap<i32, u32>> {
+        self.incomplete
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Increment the incomplete streak; return the new value.
-    pub fn record_incomplete(&self) -> u32 {
-        self.incomplete_streak.fetch_add(1, Ordering::SeqCst) + 1
+    /// Forget the incomplete resolutions of this user.
+    pub fn record_complete(&self, user_id: i32) {
+        self.counts().remove(&user_id);
     }
 
-    /// Latch the fail-closed alert. Returns `true` on the first crossing.
-    pub fn latch_purge_alert(&self) -> bool {
-        !self.purge_alert_latched.swap(true, Ordering::SeqCst)
+    /// Count one more incomplete resolution of this user; return how many in
+    /// a row.
+    pub fn record_incomplete(&self, user_id: i32) -> u32 {
+        let mut counts = self.counts();
+        let streak = counts.entry(user_id).or_insert(0);
+        *streak = streak.saturating_add(1);
+        *streak
+    }
+
+    /// Incomplete resolutions in a row of this user.
+    pub fn incomplete_streak(&self, user_id: i32) -> u32 {
+        self.counts().get(&user_id).copied().unwrap_or(0)
     }
 
     /// Test helper: clear counters between serial E2E cases on a singleton app.
     pub fn reset_counters(&self) {
-        self.incomplete_streak.store(0, Ordering::SeqCst);
-        self.purge_alert_latched.store(false, Ordering::SeqCst);
+        self.counts().clear();
     }
 }
 
@@ -336,7 +358,7 @@ pub async fn sync_after_login(
 
     match search {
         LdapSearchForSync::Complete(keys) => {
-            runtime.record_complete();
+            runtime.record_complete(user.id);
             replace_set(state, user, &runtime.ast, &keys).await
         }
         LdapSearchForSync::IncompleteNotFound => {
@@ -354,7 +376,7 @@ async fn apply_incomplete(
     runtime: &LdapMappingRuntime,
     case: AggregationCase,
 ) -> AppResult<()> {
-    let new_streak = runtime.record_incomplete();
+    let new_streak = runtime.record_incomplete(user.id);
     match decide_action(case, new_streak, runtime.fail_closed_threshold) {
         AggregationAction::Hold | AggregationAction::ReplaceSet => Ok(()),
         AggregationAction::PurgeFailsafe => {
@@ -367,7 +389,9 @@ async fn apply_incomplete(
             if !current.is_empty() {
                 crate::services::mcp_recheck::recheck_mcp_visits(state).await;
             }
-            if runtime.latch_purge_alert() {
+            // One line for each user it takes groups from, and one when it
+            // starts for a user who has none.
+            if !current.is_empty() || new_streak == runtime.fail_closed_threshold {
                 emit_aggregation_audit(
                     state,
                     &user.username,
@@ -437,27 +461,56 @@ async fn replace_set(
     keys: &[String],
 ) -> AppResult<()> {
     let applied = shared::ldap_mapping::apply(keys, ast);
-    let catalogue = state.access_client.list_vauban_groups().await?;
     let current = state.access_client.list_user_groups(user.id).await?;
-    // A group a drift of an MCP visit took is not given back by a login; one
-    // the user is in again was given back by someone, and stays.
-    let taken = crate::services::mcp_drift_hold::groups_taken(state, user.id)
-        .await
-        .map_err(|e| AppError::Internal(anyhow::anyhow!(e)))?;
-    let catalogue_pairs: Vec<(i32, String)> =
-        catalogue.iter().map(|g| (g.id, g.name.clone())).collect();
     let current_pairs: Vec<(i32, String)> =
         current.iter().map(|g| (g.id, g.name.clone())).collect();
+
+    // What the directory took goes first: it needs neither the catalogue,
+    // which may be too long for one message, nor any other answer. No error
+    // spares what follows.
+    let (kept, gone) = split_current(&applied, &current_pairs);
+    let mut taken_away = build_aggregation_delta(&applied, &kept, &current_pairs, None);
+    let mut failed = take_away(state, user, &gone, &mut taken_away).await;
+    let mut changed = !gone.is_empty();
+
+    let read = async {
+        let catalogue = state.access_client.list_vauban_groups().await?;
+        // A group an administrator or a drift of an MCP visit took is not
+        // given back by a login; one the user is in again was given back by
+        // someone, and stays.
+        let mut taken = crate::services::mcp_drift_hold::groups_taken(state, user.id)
+            .await
+            .map_err(|e| AppError::Internal(anyhow::anyhow!(e)))?;
+        taken.extend(
+            crate::services::directory_holds::groups_held(state, user.id)
+                .await
+                .map_err(|e| AppError::Internal(anyhow::anyhow!(e)))?,
+        );
+        Ok::<_, AppError>((catalogue, taken))
+    };
+    let (catalogue, taken) = match read.await {
+        Ok(read) => read,
+        Err(e) => {
+            if changed {
+                crate::services::mcp_recheck::recheck_mcp_visits(state).await;
+                // Names not among the user's groups were not looked for.
+                taken_away.payload.unmapped = Vec::new();
+                emit_aggregation_audit(
+                    state,
+                    &user.username,
+                    AuditEventType::LdapAggregationReplaced,
+                    &taken_away.payload,
+                );
+            }
+            return Err(failed.unwrap_or(e));
+        }
+    };
+    let catalogue_pairs: Vec<(i32, String)> =
+        catalogue.iter().map(|g| (g.id, g.name.clone())).collect();
     let mut delta = build_aggregation_delta(&applied, &catalogue_pairs, &current_pairs, None);
     withhold(&mut delta, &taken, &catalogue_pairs);
+    delta.payload.removed = taken_away.payload.removed;
 
-    // What the directory took goes first, and no error spares what follows.
-    let gone: Vec<(i32, String)> = current_pairs
-        .into_iter()
-        .filter(|(id, _)| !delta.desired_ids.contains(id))
-        .collect();
-    let mut failed = take_away(state, user, &gone, &mut delta).await;
-    let mut changed = !gone.is_empty();
     let new: Vec<&VaubanGroupInfo> = catalogue
         .iter()
         .filter(|g| delta.desired_ids.contains(&g.id) && !delta.current_ids.contains(&g.id))
@@ -819,13 +872,23 @@ mod tests {
     fn case_a_resets_streak_and_unlatches() {
         let rt = LdapMappingRuntime::from_provision(true, b"resolve user-attr memberOf\n", 3)
             .expect("ok");
-        rt.record_incomplete();
-        rt.record_incomplete();
-        assert_eq!(rt.incomplete_streak.load(Ordering::SeqCst), 2);
-        rt.latch_purge_alert();
-        rt.record_complete();
-        assert_eq!(rt.incomplete_streak.load(Ordering::SeqCst), 0);
-        assert!(!rt.purge_alert_latched.load(Ordering::SeqCst));
+        rt.record_incomplete(1);
+        rt.record_incomplete(1);
+        rt.record_incomplete(2);
+        assert_eq!((rt.incomplete_streak(1), rt.incomplete_streak(2)), (2, 1));
+        rt.record_complete(1);
+        assert_eq!((rt.incomplete_streak(1), rt.incomplete_streak(2)), (0, 1));
+    }
+
+    /// Names as the catalogue compares them, and nothing lost on the way.
+    #[test]
+    fn what_the_directory_took_is_known_without_the_catalogue() {
+        let applied: BTreeSet<String> = ["Ops", "dev"].map(String::from).into();
+        let current = [(1, "ops".to_string()), (2, "DEV".into()), (3, "old".into())];
+        let (kept, gone) = split_current(&applied, &current);
+        assert_eq!(kept, current[..2]);
+        assert_eq!(gone, current[2..]);
+        assert_eq!(split_current(&BTreeSet::new(), &current).1, current);
     }
 
     #[test]
@@ -842,12 +905,12 @@ mod tests {
             let barrier = std::sync::Arc::clone(&barrier);
             handles.push(thread::spawn(move || {
                 barrier.wait();
-                rt.record_incomplete();
+                rt.record_incomplete(7);
             }));
         }
         for h in handles {
             h.join().expect("thread");
         }
-        assert_eq!(rt.incomplete_streak.load(Ordering::SeqCst), n as u32);
+        assert_eq!(rt.incomplete_streak(7), n as u32);
     }
 }

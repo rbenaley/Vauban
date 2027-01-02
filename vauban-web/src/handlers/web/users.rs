@@ -29,6 +29,16 @@ pub(crate) fn validate_password_length(pwd: &str, min_len: usize) -> Result<(), 
 /// `tests/web/htmx_live_filter_test.rs` and the E2E ordering suite.
 const USER_SORTS: &[&str] = &["last_login", "-last_login"];
 
+/// The end of a lock still in force, as the pages show it.
+fn lock_shown(
+    until: Option<chrono::DateTime<chrono::Utc>>,
+    browser_tz: BrowserTz,
+) -> Option<String> {
+    until
+        .filter(|until| *until > chrono::Utc::now())
+        .map(|until| crate::utils::format_local(until, browser_tz.0))
+}
+
 pub async fn user_list(
     State(state): State<AppState>,
     incoming_flash: IncomingFlash,
@@ -88,6 +98,7 @@ pub async fn user_list(
         match status.as_str() {
             "active" => query = query.filter(users::is_active.eq(true)),
             "inactive" => query = query.filter(users::is_active.eq(false)),
+            "locked" => query = query.filter(users::locked_until.gt(chrono::Utc::now())),
             _ => {}
         }
     }
@@ -117,6 +128,9 @@ pub async fn user_list(
         match status.as_str() {
             "active" => count_query = count_query.filter(users::is_active.eq(true)),
             "inactive" => count_query = count_query.filter(users::is_active.eq(false)),
+            "locked" => {
+                count_query = count_query.filter(users::locked_until.gt(chrono::Utc::now()));
+            }
             _ => {}
         }
     }
@@ -157,6 +171,7 @@ pub async fn user_list(
         bool,
         bool,
         Option<chrono::DateTime<chrono::Utc>>,
+        Option<chrono::DateTime<chrono::Utc>>,
     )> = query
         .select((
             users::uuid,
@@ -170,6 +185,7 @@ pub async fn user_list(
             users::is_staff,
             users::is_superuser,
             users::last_login,
+            users::locked_until,
         ))
         .limit(window.limit_i64())
         .offset(window.offset_i64())
@@ -191,6 +207,7 @@ pub async fn user_list(
                 is_staff,
                 is_superuser,
                 last_login,
+                locked_until,
             )| {
                 let full_name = match (first_name, last_name) {
                     (Some(f), Some(l)) => Some(format!("{} {}", f, l)),
@@ -209,6 +226,7 @@ pub async fn user_list(
                     is_staff,
                     is_superuser,
                     last_login: last_login.map(|dt| crate::utils::format_local(dt, browser_tz.0)),
+                    locked_until: lock_shown(locked_until, browser_tz),
                 }
             },
         )
@@ -307,6 +325,7 @@ pub async fn user_detail(
         bool,
         Option<chrono::DateTime<chrono::Utc>>,
         chrono::DateTime<chrono::Utc>,
+        Option<chrono::DateTime<chrono::Utc>>,
     )> = match users::table
         .filter(users::uuid.eq(parsed_uuid))
         .filter(users::is_deleted.eq(false))
@@ -324,6 +343,7 @@ pub async fn user_detail(
             users::is_superuser,
             users::last_login,
             users::created_at,
+            users::locked_until,
         ))
         .first(&mut conn)
         .await
@@ -359,6 +379,7 @@ pub async fn user_detail(
         is_superuser,
         last_login,
         created_at,
+        locked_until,
     ) = db_user;
 
     let full_name = match (&first_name, &last_name) {
@@ -383,6 +404,7 @@ pub async fn user_detail(
         auth_source: auth_source.to_string(),
         last_login: last_login.map(|dt| crate::utils::format_local(dt, browser_tz.0)),
         created_at: crate::utils::format_local(created_at, browser_tz.0),
+        locked_until: lock_shown(locked_until, browser_tz),
     };
 
     // Sourced from the request-scoped PermissionContext (Casbin via middleware)
@@ -1064,6 +1086,10 @@ pub async fn update_user_web(
         );
     }
 
+    // The vault, vauban-auth and the audit take their time: no connection
+    // waits for them. `run_serializable` takes its own too.
+    drop(conn);
+
     // Validate and hash new password if provided
     let password_hash = if let Some(ref password) = form.password {
         if !password.is_empty() {
@@ -1088,8 +1114,7 @@ pub async fn update_user_web(
             let totp_code = form.totp_code.as_deref().unwrap_or("");
             let edit_url = format!("/accounts/users/{}/edit", user_uuid);
             if let Err(err) =
-                crate::auth::enforce_totp_step_up(&state, &mut conn, &auth_user.uuid, totp_code)
-                    .await
+                crate::auth::enforce_totp_step_up(&state, &auth_user.uuid, totp_code).await
             {
                 tracing::info!(
                     operator = %auth_user.uuid,
@@ -1136,12 +1161,6 @@ pub async fn update_user_web(
             &format!("/accounts/users/{}/edit", user_uuid),
         );
     }
-
-    // Drop the pre-tx connection: `run_serializable` checks one out of
-    // its own (potentially different to allow proper isolation) and
-    // holding two simultaneously would deadlock under sustained load
-    // when the pool is at its `max_connections` cap.
-    drop(conn);
 
     // In the audit log first, in as many lines as it changes things.
     let role_changed = target_is_superuser != wants_superuser || target_is_staff != is_staff;
@@ -1320,10 +1339,11 @@ pub async fn update_user_web(
             // running them inside would extend the lock window for no
             // correctness benefit (the tx already committed when we
             // get here).
+            let mut finished = true;
             if old_is_active && !is_active {
-                deactivate_user(&state, user_id, &user_uuid, "account_deactivated", closer).await;
-            } else if !old_is_active && is_active {
-                reactivate_user(&state, user_id).await;
+                finished =
+                    deactivate_user(&state, user_id, &user_uuid, "account_deactivated", closer)
+                        .await;
             }
             // Privilege-revocation contract: a role change or a
             // password rotation must kill the target's login sessions
@@ -1342,7 +1362,7 @@ pub async fn update_user_web(
                 } else {
                     "password_changed"
                 };
-                crate::services::session_revocation::revoke_auth_sessions(
+                finished = crate::services::session_revocation::revoke_auth_sessions(
                     &state, user_id, &user_uuid, keep, reason,
                 )
                 .await;
@@ -1356,7 +1376,7 @@ pub async fn update_user_web(
                 "User updated successfully"
             };
             flash_redirect(
-                flash.success(success_msg),
+                done_or_still(flash, success_msg, finished),
                 &format!("/accounts/users/{}", user_uuid),
             )
         }
@@ -1380,6 +1400,101 @@ pub async fn update_user_web(
             flash.error("Failed to update user. Please try again."),
             &format!("/accounts/users/{}/edit", user_uuid),
         ),
+    }
+}
+
+/// Unlock an account locked by too many failed logins
+/// (POST /accounts/users/{uuid}/unlock). Its failures are forgotten.
+///
+/// Whoever may edit the account may unlock it: an administrator's own needs
+/// `users:manage_admins`, like any other change of it.
+pub async fn unlock_user_web(
+    State(state): State<AppState>,
+    auth_user: WebAuthUser,
+    perms: crate::auth::PermissionContext,
+    incoming_flash: IncomingFlash,
+    jar: CookieJar,
+    axum::extract::Path(user_uuid): axum::extract::Path<String>,
+    Form(form): Form<CsrfOnlyForm>,
+) -> Response {
+    use crate::schema::users;
+    let flash = incoming_flash.flash();
+    if !perms.users_write {
+        return AppError::forbidden("users:write").into_response();
+    }
+    if !crate::middleware::csrf::validate_double_submit(
+        state.config.secret_key.expose_secret().as_bytes(),
+        jar.get(crate::middleware::csrf::CSRF_COOKIE_NAME)
+            .map(|c| c.value()),
+        &form.csrf_token,
+    ) {
+        return flash_redirect(
+            flash.error("Invalid CSRF token. Please refresh the page and try again."),
+            "/accounts/users",
+        );
+    }
+    let Ok(target) = uuid::Uuid::parse_str(&user_uuid) else {
+        return flash_redirect(flash.error("Invalid user identifier"), "/accounts/users");
+    };
+    let page = format!("/accounts/users/{target}");
+    let failed = "Database error: the account was not unlocked. Please try again.";
+
+    let locked = users::table
+        .filter(users::uuid.eq(target))
+        .filter(users::is_deleted.eq(false));
+    let superuser: Result<Option<bool>, String> = async {
+        let mut conn = state.db_pool.get().await.map_err(|e| e.to_string())?;
+        locked
+            .select(users::is_superuser)
+            .first(&mut conn)
+            .await
+            .optional()
+            .map_err(|e| e.to_string())
+    }
+    .await;
+    match superuser {
+        Err(_) => return flash_redirect(flash.error(failed), &page),
+        Ok(None) => return flash_redirect(flash.error("User not found"), "/accounts/users"),
+        Ok(Some(true)) if !perms.users_manage_admins => {
+            return AppError::forbidden("users:manage_admins").into_response();
+        }
+        Ok(Some(_)) => {}
+    }
+
+    let kind = AuditEventType::AccountUnlocked;
+    let details = serde_json::json!({"target": target});
+    let announced = match Announced::one(&state, kind, details, &auth_user.uuid).await {
+        Ok(said) => said,
+        Err(said) => return flash_redirect(flash.error(said), &page),
+    };
+    let Ok(mut conn) = state.db_pool.get().await else {
+        announced.not_done();
+        return flash_redirect(flash.error(failed), &page);
+    };
+    let may_touch: &[bool] = if perms.users_manage_admins {
+        &[false, true]
+    } else {
+        &[false]
+    };
+    // Judged again in the write: an account promoted meanwhile is not
+    // unlocked by who may not touch it.
+    let unlocked = diesel::update(
+        locked
+            .filter(users::is_superuser.eq_any(may_touch))
+            .filter(users::locked_until.is_not_null()),
+    )
+    .set((
+        users::failed_login_attempts.eq(0),
+        users::locked_until.eq(None::<chrono::DateTime<chrono::Utc>>),
+    ))
+    .execute(&mut conn)
+    .await;
+    drop(conn);
+    announced.settle_rows(&unlocked);
+    match unlocked {
+        Ok(0) => flash_redirect(flash.error("This account is not locked"), &page),
+        Ok(_) => flash_redirect(flash.success("Account unlocked"), &page),
+        Err(_) => flash_redirect(flash.error(failed), &page),
     }
 }
 
@@ -1539,11 +1654,11 @@ pub async fn delete_user_web(
     // not the target. Same contract as password rotation in
     // `update_user_web`. The proof is single-use across concurrent
     // requests within its 30-second window.
+    // No connection waits for the vault, nor for the audit below.
+    drop(conn);
     let totp_code = form.totp_code.as_deref().unwrap_or("");
     let detail_url = format!("/accounts/users/{}", user_uuid);
-    if let Err(err) =
-        crate::auth::enforce_totp_step_up(&state, &mut conn, &auth_user.uuid, totp_code).await
-    {
+    if let Err(err) = crate::auth::enforce_totp_step_up(&state, &auth_user.uuid, totp_code).await {
         tracing::info!(
             operator = %auth_user.uuid,
             target = %user_uuid,
@@ -1552,11 +1667,6 @@ pub async fn delete_user_web(
         );
         return flash_redirect(flash.error(err.flash_message()), &detail_url);
     }
-
-    // Drop the pre-tx connection before entering `run_serializable`:
-    // holding two simultaneously would deadlock under sustained load
-    // when the pool is at its `max_connections` cap.
-    drop(conn);
 
     // Soft-delete inside a SERIALIZABLE transaction. The previous
     // implementation did `count(active superusers) then UPDATE` outside
@@ -1581,8 +1691,10 @@ pub async fn delete_user_web(
     let noted =
         crate::services::access_decision::stamp_account_closer(&state, user_id, closer).await;
 
+    let deleted_by = &auth_user.username.clone();
     let pool_ref = &state.db_pool;
     let tx_outcome = run_serializable::<bool, _>(pool_ref, move |c| {
+        let deleted_by = deleted_by.clone();
         Box::pin(async move {
             // Re-read inside the snapshot so the count and the update
             // agree on what "before" was.
@@ -1625,6 +1737,11 @@ pub async fn delete_user_web(
             // and inactive ones don't count toward the minimum).
             check_last_active_superuser(c, in_tx_id, &in_tx_before, ChangeIntent::Delete).await?;
 
+            // The directory does not create it again by itself.
+            crate::services::directory_holds::hold_account(c, in_tx_id, &deleted_by)
+                .await
+                .map_err(CheckError::Db)?;
+
             // Purge the group memberships of the account being
             // soft-deleted. The `ON DELETE CASCADE` on user_groups only
             // fires on a physical DELETE (never executed for users), so
@@ -1656,8 +1773,16 @@ pub async fn delete_user_web(
                     users::is_active.eq(false),
                     users::deleted_at.eq(now),
                     users::updated_at.eq(now),
-                    users::username.eq(format!("{}{}", current_username, suffix)),
-                    users::email.eq(format!("{}{}", current_email, suffix)),
+                    users::username.eq(crate::services::accounts::retired(
+                        &current_username,
+                        &suffix,
+                        150,
+                    )),
+                    users::email.eq(crate::services::accounts::retired(
+                        &current_email,
+                        &suffix,
+                        255,
+                    )),
                 ))
                 .execute(c)
                 .await
@@ -1680,9 +1805,10 @@ pub async fn delete_user_web(
     }
     match tx_outcome {
         Ok(true) => {
-            deactivate_user(&state, user_id, &user_uuid, "account_deleted", closer).await;
+            let finished =
+                deactivate_user(&state, user_id, &user_uuid, "account_deleted", closer).await;
             flash_redirect(
-                flash.success("User deleted successfully"),
+                done_or_still(flash, "User deleted successfully", finished),
                 "/accounts/users",
             )
         }
@@ -1853,12 +1979,14 @@ pub async fn change_own_password_web(
         );
     }
 
+    // No connection waits for the vault, vauban-auth or the audit.
+    drop(conn);
     // Step-up MFA -- exact same contract as update_user_web (issue #11).
     // The proof is single-use; rejecting here returns to /accounts/profile
     // with a precise flash so the user knows what to fix (no enrolment vs
     // wrong code vs replayed code vs vault unavailable).
     if let Err(err) =
-        crate::auth::enforce_totp_step_up(&state, &mut conn, &auth_user.uuid, &form.totp_code).await
+        crate::auth::enforce_totp_step_up(&state, &auth_user.uuid, &form.totp_code).await
     {
         tracing::info!(
             operator = %auth_user.uuid,
@@ -1885,8 +2013,6 @@ pub async fn change_own_password_web(
         }
     };
 
-    // The audit takes its time: no connection waits for it.
-    drop(conn);
     let announced = match Announced::one(
         &state,
         AuditEventType::PasswordChanged,
@@ -1930,7 +2056,7 @@ pub async fn change_own_password_web(
             // stolen session must not survive the credential rotation).
             // The session that performed the rotation is kept so the user
             // is not logged out by their own action.
-            crate::services::session_revocation::revoke_auth_sessions(
+            let finished = crate::services::session_revocation::revoke_auth_sessions(
                 &state,
                 user_id,
                 &auth_user.uuid,
@@ -1946,7 +2072,10 @@ pub async fn change_own_password_web(
             np.zeroize();
             let mut cp = form.confirm_password;
             cp.zeroize();
-            flash_redirect(flash.success("Password updated successfully"), profile_url)
+            flash_redirect(
+                done_or_still(flash, "Password updated successfully", finished),
+                profile_url,
+            )
         }
         Err(_) => flash_redirect(
             flash.error("Failed to update password. Please try again."),
@@ -2332,6 +2461,7 @@ pub async fn api_keys(
                 expires_at: k.expires_at,
                 is_active: k.is_active,
                 created_at: k.created_at,
+                revoked_at: k.revoked_at,
             }
         })
         .collect();
@@ -2670,9 +2800,10 @@ pub async fn revoke_api_key(
     let updated = diesel::update(
         api_keys::table
             .filter(api_keys::uuid.eq(key_uuid))
-            .filter(api_keys::user_id.eq(user_id)),
+            .filter(api_keys::user_id.eq(user_id))
+            .filter(api_keys::is_active.eq(true)),
     )
-    .set(api_keys::is_active.eq(false))
+    .set(crate::services::api_key_lifecycle::revoked_now())
     .execute(&mut conn)
     .await;
     // Ending the key's visits takes connections of its own.
@@ -2703,8 +2834,13 @@ pub async fn revoke_api_key(
     // Out-of-band on both paths: the WebSocket copy may replace the row
     // before this response lands, so the form swaps nothing itself.
     let revoked_html = format!(
-        r#"<tr id="api-key-{}" hx-swap-oob="outerHTML" class="opacity-50"><td colspan="6" class="px-6 py-4 text-center text-sm text-gray-500 dark:text-gray-400">API key revoked</td></tr>"#,
-        key_uuid
+        r#"<tr id="api-key-{}" hx-swap-oob="outerHTML" class="opacity-50"><td colspan="6" class="px-6 py-4 text-center text-sm text-gray-500 dark:text-gray-400">{}</td></tr>"#,
+        key_uuid,
+        if updated > 0 {
+            "API key revoked"
+        } else {
+            "No key was revoked: it does not exist, or it was revoked already"
+        }
     );
 
     if updated > 0 {
@@ -2737,10 +2873,6 @@ pub async fn create_api_key_form(
     api_key_form(&perms, None)
 }
 
-/// The creation form, with the scopes the caller may issue and, after a
-/// refusal, why the last one was not accepted. A refusal the user can
-/// correct comes back as the form itself: HTMX swaps nothing on a 4xx,
-/// and the dialog would seem to do nothing.
 /// Why what names a person is refused, as it is stored.
 fn person_too_long(email: &str, first: Option<&str>, last: Option<&str>) -> Option<String> {
     too_long("Email", email, LONG_NAME_MAX)
@@ -2748,6 +2880,10 @@ fn person_too_long(email: &str, first: Option<&str>, last: Option<&str>) -> Opti
         .or_else(|| too_long("Last name", last.unwrap_or_default(), PERSON_MAX))
 }
 
+/// The creation form, with the scopes the caller may issue and, after a
+/// refusal, why the last one was not accepted. A refusal the user can
+/// correct comes back as the form itself: HTMX swaps nothing on a 4xx,
+/// and the dialog would seem to do nothing.
 fn api_key_form(
     perms: &crate::auth::PermissionContext,
     error: Option<String>,
@@ -2770,8 +2906,8 @@ fn api_key_form(
 /// The form body is parsed manually (same pattern as
 /// `AddAssetToGroupForm`): `axum::extract::Form` relies on
 /// `serde_urlencoded`, which rejects repeated keys
-/// (`scopes=read&scopes=secrets`) and the empty
-/// `expires_in_days=` sent by the "Never" option with a 422
+/// (`scopes=read&scopes=secrets`) and the
+/// `expires_in_days=never` sent by the "Never" option with a 422
 /// before the handler even runs.
 // allow-ungated: self-service; creates an API key for the caller only
 pub async fn create_api_key(
@@ -2799,7 +2935,9 @@ pub async fn create_api_key(
     // `ApiKeyScope::parse`, so no other text lands in the JSONB column,
     // and `admin` and `provision` need the permission the form is drawn
     // from.
-    use crate::services::api_key_lifecycle::{IssueRefusal, issued_details, scopes_to_issue};
+    use crate::services::api_key_lifecycle::{
+        IssueRefusal, expiry_to_issue, issued_details, scopes_to_issue,
+    };
     let scopes = match scopes_to_issue(form.scopes.as_deref(), &perms) {
         Ok(scopes) => scopes,
         Err(IssueRefusal::MissingPermission(permission)) => {
@@ -2809,6 +2947,10 @@ pub async fn create_api_key(
         Err(refusal) => return api_key_form(&perms, Some(refusal.to_string())),
     };
 
+    let expires_at = match expiry_to_issue(form.expires_in_days, form.never, chrono::Utc::now()) {
+        Ok(expires_at) => expires_at,
+        Err(refusal) => return api_key_form(&perms, Some(refusal.to_string())),
+    };
     let key_name = form.name.trim();
     let refused = if key_name.is_empty() {
         Some("Key name is required".to_string())
@@ -2844,15 +2986,6 @@ pub async fn create_api_key(
 
     let scopes_json = serde_json::to_value(&scopes)
         .map_err(|e| AppError::Internal(anyhow::anyhow!("Failed to serialize scopes: {}", e)))?;
-
-    // Calculate expiration
-    let expires_at = form.expires_in_days.and_then(|days| {
-        if days > 0 {
-            Some(chrono::Utc::now() + chrono::Duration::days(days))
-        } else {
-            None
-        }
-    });
 
     // Get prefix from full key
     let key_prefix = full_key.chars().take(8).collect::<String>();
@@ -2983,11 +3116,31 @@ pub async fn admin_user_sessions(
     Ok(Html(html))
 }
 
+/// What the administrator reads of a change that is made: `said`, and what
+/// it still owes when it is not `finished`.
+fn done_or_still(
+    flash: crate::middleware::flash::Flash,
+    said: &str,
+    finished: bool,
+) -> crate::middleware::flash::Flash {
+    if finished {
+        flash.success(said)
+    } else {
+        flash.warning(format!(
+            "{said}. {}",
+            crate::services::session_revocation::STILL_REVOKING
+        ))
+    }
+}
+
 /// Deactivate a user account (SEC-07).
 ///
 /// Revokes all auth sessions, terminates active proxy sessions (SSH/RDP),
-/// disables API keys, force-logs out all browser sessions via WebSocket,
+/// revokes API keys, force-logs out all browser sessions via WebSocket,
 /// and broadcasts updates to session pages.
+///
+/// Returns whether all of it is done: `false` while the database refuses a
+/// step, which then goes on in the background. The account itself is closed.
 // allow-ungated: not a routed handler; internal helper invoked after the users:write gate of update_user_web
 /// `decided_by` is the administrator who deactivated or deleted the
 /// account, `None` when no human did (automatic sanction).
@@ -2997,8 +3150,8 @@ pub async fn deactivate_user(
     user_uuid: &str,
     reason: &'static str,
     decided_by: Option<i32>,
-) {
-    use crate::models::session::{ProxySession, SessionStatus};
+) -> bool {
+    use crate::services::mcp_persist::done_or_carried_on;
 
     // Again after the account is closed: a visit opened meanwhile, or one
     // the periodic check has just ended.
@@ -3009,44 +3162,98 @@ pub async fn deactivate_user(
         state, user_id, reason, decided_by,
     )
     .await;
-    if state.db_pool.get().await.is_err() {
-        return;
-    }
-
     // No connection is held across a step below: each takes its own, so two
-    // accounts closed at once never wait for each other's.
+    // accounts closed at once never wait for each other's. A step the
+    // database refuses is tried again, then carried on in the background,
+    // and the steps after it are made all the same.
 
     // 1. Delete all auth sessions + force-logout all browser tabs via
     //    WebSocket (shared revocation seam, also used on role change and
     //    password rotation).
-    crate::services::session_revocation::revoke_auth_sessions(
+    let logged_out = crate::services::session_revocation::revoke_auth_sessions(
         state, user_id, user_uuid, None, reason,
     )
     .await;
 
     // 2. Terminate all open proxy sessions (SSH/RDP/IACS, suspended
-    //    included, and an MCP visit opened since) via the shared terminate core (same seam as the API terminate endpoint
-    //    and the JIT grant revocation cascade): DB update + recording
-    //    fields, hydration enqueue and proxy-side force-close --
-    //    including the IACS terminate IPC that this sweep previously
-    //    lacked.
-    let active_sessions: Vec<ProxySession> = match state.db_pool.get().await {
-        Ok(mut conn) => proxy_sessions::table
+    //    included, and an MCP visit opened since) via the shared terminate
+    //    core (same seam as the API terminate endpoint and the JIT grant
+    //    revocation cascade): DB update + recording fields, hydration
+    //    enqueue and proxy-side force-close -- including the IACS terminate
+    //    IPC that this sweep previously lacked.
+    let owned = state.clone();
+    let cut = done_or_carried_on("end of the sessions of a closed account", move || {
+        let state = owned.clone();
+        async move { end_open_sessions(&state, user_id, reason, decided_by).await }
+    })
+    .await;
+
+    // 3. Revoke the API keys, for good: an account opened again gets new
+    //    ones.
+    let owned = state.clone();
+    let keys = done_or_carried_on("revocation of the keys of a closed account", move || {
+        let state = owned.clone();
+        async move {
+            let mut conn = state.db_pool.get().await.map_err(|e| e.to_string())?;
+            diesel::update(
+                api_keys::table
+                    .filter(api_keys::user_id.eq(user_id))
+                    .filter(api_keys::is_active.eq(true)),
+            )
+            .set(crate::services::api_key_lifecycle::revoked_now())
+            .execute(&mut conn)
+            .await
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+        }
+    })
+    .await;
+
+    // 4. Broadcast session updates (once for the whole batch)
+    crate::services::session_termination::broadcast_session_list_updates(state).await;
+    broadcast_sessions_update(state, user_uuid, user_id).await;
+    broadcast_admin_sessions_update(state).await;
+
+    tracing::info!(
+        user_id = user_id,
+        user_uuid = user_uuid,
+        reason,
+        mcp_ended,
+        logged_out,
+        cut,
+        keys,
+        "User account deactivated: revoked all sessions and API keys"
+    );
+    logged_out && cut && keys
+}
+
+/// End every session of the account still open. An error when one is left:
+/// asked again, it ends those only.
+async fn end_open_sessions(
+    state: &AppState,
+    user_id: i32,
+    reason: &'static str,
+    decided_by: Option<i32>,
+) -> Result<(), String> {
+    use crate::models::session::{ProxySession, SessionStatus};
+    let open: Vec<ProxySession> = {
+        let mut conn = state.db_pool.get().await.map_err(|e| e.to_string())?;
+        proxy_sessions::table
             .filter(proxy_sessions::user_id.eq(user_id))
             .filter(proxy_sessions::status.eq_any(SessionStatus::OPEN_AS_STR))
             .load(&mut conn)
             .await
-            .unwrap_or_default(),
-        Err(_) => Vec::new(),
+            .map_err(|e| e.to_string())?
     };
-
+    let mut left = 0;
     crate::services::mcp_recheck::cut_then_decide(state, async {
-        for session in &active_sessions {
+        for session in &open {
             if let Err(e) = crate::services::session_termination::terminate_live_session(
                 state, session, reason, decided_by,
             )
             .await
             {
+                left += 1;
                 tracing::warn!(
                     session_uuid = %session.uuid,
                     user_id = user_id,
@@ -3057,57 +3264,10 @@ pub async fn deactivate_user(
         }
     })
     .await;
-
-    // 3. Disable all active API keys
-    if let Ok(mut conn) = state.db_pool.get().await {
-        let _ = diesel::update(
-            api_keys::table
-                .filter(api_keys::user_id.eq(user_id))
-                .filter(api_keys::is_active.eq(true)),
-        )
-        .set(api_keys::is_active.eq(false))
-        .execute(&mut conn)
-        .await;
+    match left {
+        0 => Ok(()),
+        left => Err(format!("{left} sessions not ended")),
     }
-
-    // 4. Broadcast session updates (once for the whole batch)
-    if mcp_ended > 0 || !active_sessions.is_empty() {
-        crate::services::session_termination::broadcast_session_list_updates(state).await;
-    }
-    broadcast_sessions_update(state, user_uuid, user_id).await;
-    broadcast_admin_sessions_update(state).await;
-
-    tracing::info!(
-        user_id = user_id,
-        user_uuid = user_uuid,
-        reason,
-        "User account deactivated: revoked all sessions and disabled API keys"
-    );
-}
-
-/// Reactivate a user account (SEC-07).
-///
-/// Re-enables all API keys that were disabled during deactivation.
-// allow-ungated: not a routed handler; internal helper invoked after the users:write gate of update_user_web
-pub async fn reactivate_user(state: &AppState, user_id: i32) {
-    let mut conn = match state.db_pool.get().await {
-        Ok(conn) => conn,
-        Err(_) => return,
-    };
-
-    let _ = diesel::update(
-        api_keys::table
-            .filter(api_keys::user_id.eq(user_id))
-            .filter(api_keys::is_active.eq(false)),
-    )
-    .set(api_keys::is_active.eq(true))
-    .execute(&mut conn)
-    .await;
-
-    tracing::info!(
-        user_id = user_id,
-        "User account reactivated: re-enabled API keys"
-    );
 }
 
 /// Admin: revoke any user's auth session and force-logout their browser.
@@ -3406,14 +3566,17 @@ fn build_admin_sessions_html(
 /// Populated by manual parsing (`from_bytes`) rather than
 /// `axum::extract::Form`: the scopes checkboxes post repeated keys
 /// (`scopes=read&scopes=secrets`) which `serde_urlencoded` cannot
-/// collect into a `Vec`, and the "Never" expiry option posts an empty
-/// `expires_in_days=` which fails integer parsing. Both used to make
-/// the extractor reject the request with a 422 before the handler ran.
+/// collect into a `Vec`, and the "Never" expiry option posts `never`,
+/// which fails integer parsing. Both would make the extractor reject the
+/// request with a 422 before the handler ran.
 #[derive(Debug, serde::Deserialize)]
 pub struct CreateApiKeyForm {
     pub name: String,
     pub scopes: Option<Vec<String>>,
     pub expires_in_days: Option<i64>,
+    /// "Never" was chosen: an absent or unreadable choice is not that.
+    #[serde(default)]
+    pub never: bool,
     pub csrf_token: String,
 }
 
@@ -3424,15 +3587,17 @@ impl CreateApiKeyForm {
         let mut name = String::new();
         let mut scopes: Vec<String> = Vec::new();
         let mut expires_in_days: Option<i64> = None;
+        let mut never = false;
         let mut csrf_token = String::new();
 
         for (key, value) in url::form_urlencoded::parse(bytes) {
             match key.as_ref() {
                 "name" => name = value.to_string(),
                 "scopes" => scopes.push(value.to_string()),
-                // "Never" posts an empty string; any unparsable value
-                // collapses to None (no expiry) rather than a 4xx.
-                "expires_in_days" => expires_in_days = value.parse::<i64>().ok(),
+                "expires_in_days" => {
+                    never = value == "never";
+                    expires_in_days = value.parse::<i64>().ok();
+                }
                 "csrf_token" => csrf_token = value.to_string(),
                 _ => {}
             }
@@ -3446,6 +3611,7 @@ impl CreateApiKeyForm {
                 Some(scopes)
             },
             expires_in_days,
+            never,
             csrf_token,
         }
     }

@@ -27,7 +27,11 @@ use crate::middleware::flash::{IncomingFlash, flash_redirect};
 use crate::models::auth_session::{AuthSession, NewAuthSession};
 use crate::models::user::{AuthSource, NewUser, User};
 use crate::schema::{auth_sessions, users::dsl::*};
-use crate::services::auth::{AuthService, Claims, is_encrypted_mfa_secret};
+use crate::services::accounts::{Factor, locked_sentence, record_failed_login};
+use crate::services::auth::{
+    AuthService, CODE_EXPIRED, CODE_REPLAYED, CODE_WRONG, Claims, TotpCheck, check_totp,
+    is_encrypted_mfa_secret,
+};
 use crate::services::{emit_audit, emit_audit_critical};
 use crate::templates::accounts::{MfaSetupTemplate, MfaVerifyTemplate};
 use crate::templates::base::BaseTemplate;
@@ -50,8 +54,11 @@ fn mfa_rate_key(user_uuid: &str) -> String {
 
 /// Result of a login TOTP check that also classifies replay.
 enum LoginTotpOutcome {
-    Accepted { window: i64 },
-    Rejected,
+    Accepted {
+        window: i64,
+    },
+    /// Refused, and what the user reads about it.
+    Rejected(&'static str),
     VaultUnavailable,
 }
 
@@ -73,13 +80,19 @@ async fn evaluate_login_totp(
         let Some(vault) = state.vault_client.as_ref() else {
             return Ok(LoginTotpOutcome::VaultUnavailable);
         };
-        let valid = vault.mfa_verify(secret, code).await.unwrap_or(false);
-        if !valid {
-            return Ok(LoginTotpOutcome::Rejected);
+        match vault.mfa_check(secret, code).await {
+            Ok(TotpCheck::Valid) => {}
+            Ok(TotpCheck::Expired) => return Ok(LoginTotpOutcome::Rejected(CODE_EXPIRED)),
+            Ok(TotpCheck::Wrong) => return Ok(LoginTotpOutcome::Rejected(CODE_WRONG)),
+            // No code was judged: it is no failure of the user.
+            Err(e) => {
+                tracing::error!(error = %e, "login TOTP: the vault did not answer");
+                return Ok(LoginTotpOutcome::VaultUnavailable);
+            }
         }
         let window = chrono::Utc::now().timestamp() / (TOTP_STEP as i64);
         if last_window.is_some_and(|last| window <= last) {
-            return Ok(LoginTotpOutcome::Rejected);
+            return Ok(LoginTotpOutcome::Rejected(CODE_REPLAYED));
         }
         return Ok(LoginTotpOutcome::Accepted { window });
     }
@@ -89,40 +102,34 @@ async fn evaluate_login_totp(
             crate::services::auth::TotpVerification::Accepted { window } => {
                 LoginTotpOutcome::Accepted { window }
             }
-            crate::services::auth::TotpVerification::Replayed
-            | crate::services::auth::TotpVerification::Invalid => LoginTotpOutcome::Rejected,
+            crate::services::auth::TotpVerification::Replayed => {
+                LoginTotpOutcome::Rejected(CODE_REPLAYED)
+            }
+            crate::services::auth::TotpVerification::Expired => {
+                LoginTotpOutcome::Rejected(CODE_EXPIRED)
+            }
+            crate::services::auth::TotpVerification::Invalid => {
+                LoginTotpOutcome::Rejected(CODE_WRONG)
+            }
         },
     )
 }
 
-/// Record one failed login TOTP. At `max_failed_login_attempts` the
-/// account locks the same way a bad password does, and every auth
-/// session for that user is deleted so the intermediate cookie dies.
-async fn record_totp_failure(
-    conn: &mut crate::db::DbConnection,
-    user_id_val: i32,
-    failed_attempts: i32,
-    threshold: u32,
-) -> AppResult<bool> {
-    let new_failed_attempts = failed_attempts.saturating_add(1);
-    let locked_until_value = lockout_duration_for_attempts(new_failed_attempts, threshold)
-        .map(|duration| Utc::now() + duration);
-    let locked = locked_until_value.is_some();
-    diesel::update(users.find(user_id_val))
-        .set((
-            failed_login_attempts.eq(new_failed_attempts),
-            locked_until.eq(locked_until_value),
-        ))
-        .execute(conn)
-        .await
-        .map_err(AppError::Database)?;
-    if locked {
-        diesel::delete(auth_sessions::table.filter(auth_sessions::user_id.eq(user_id_val)))
-            .execute(conn)
-            .await
-            .map_err(AppError::Database)?;
+/// Why this code is refused for a secret, in the words the user reads;
+/// `None` when it is the right one.
+async fn refused_code(state: &AppState, secret: &str, code: &str) -> Option<&'static str> {
+    match check_totp(state.vault_client.as_deref(), secret, code).await {
+        Ok(TotpCheck::Valid) => None,
+        Ok(TotpCheck::Expired) => Some(CODE_EXPIRED),
+        Ok(TotpCheck::Wrong) => Some(CODE_WRONG),
+        Err(e) => {
+            tracing::error!(error = %e, "TOTP code not checked");
+            Some(
+                "MFA backend is temporarily unavailable. Please try again \
+                 in a moment, or contact an administrator if the problem persists.",
+            )
+        }
     }
-    Ok(locked)
 }
 
 // is_htmx_request deduplicated - use crate::error::is_htmx_request
@@ -185,8 +192,11 @@ pub async fn login(
     let client_addr = client_addr.addr();
     let htmx = is_htmx_request(&headers);
 
-    // Rate limiting check
-    let rate_key = format!("login:{}", client_addr.ip());
+    // Rate limiting check: one IPv6 network counts for one address.
+    let rate_key = format!(
+        "login:{}",
+        shared::ip_bucket::ip_bucket(&client_addr.ip().to_string())
+    );
     let rate_result = state
         .rate_limiter
         .check(&rate_key, state.config.security.rate_limit_per_minute)
@@ -261,6 +271,10 @@ pub async fn login(
         .await
         .optional()
         .map_err(AppError::Database)?;
+    // Given back before every wait below (the directory, Argon2, the vault,
+    // the audit, the other pages): as many logins at once as there are
+    // connections would otherwise wait for each other.
+    drop(conn);
 
     // SEC-04: credentials are verified BEFORE any account-state / existence
     // check so an attacker with an invalid password only ever sees the generic
@@ -292,7 +306,11 @@ pub async fn login(
                     );
                     return login_error_response(htmx, LoginErrorKind::InvalidCredentials);
                 }
-                LdapCredentialResult::Succeeded { search } => {
+                LdapCredentialResult::Succeeded { search, stable_id } => {
+                    if let Some(refused) = recognize(&state, &u, stable_id.as_deref()).await? {
+                        audit_refused_login(&state, &request.username, client_addr, refused);
+                        return login_error_response(htmx, LoginErrorKind::InvalidCredentials);
+                    }
                     ldap_search = search;
                     u
                 }
@@ -306,21 +324,7 @@ pub async fn login(
             )
             .await?;
             if !password_valid {
-                let new_failed_attempts = u.failed_login_attempts + 1;
-                let locked_until_value = lockout_duration_for_attempts(
-                    new_failed_attempts,
-                    state.config.security.max_failed_login_attempts,
-                )
-                .map(|duration| Utc::now() + duration);
-
-                diesel::update(users.find(u.id))
-                    .set((
-                        failed_login_attempts.eq(new_failed_attempts),
-                        locked_until.eq(locked_until_value),
-                    ))
-                    .execute(&mut conn)
-                    .await
-                    .map_err(AppError::Database)?;
+                record_failed_login(&state, &u, Factor::Password).await?;
 
                 // SEC-04: always return generic "Invalid credentials" regardless
                 // of whether lockout was triggered, to prevent enumeration.
@@ -345,29 +349,28 @@ pub async fn login(
             // a directory-backed local shadow account and proceed to MFA.
             if state.config.auth.ldaps.jit_enabled() {
                 match ldap_authenticate(&state, bind_username, &request.password).await {
-                    LdapCredentialResult::Succeeded { search } => {
-                        // An account a drift of an MCP visit deleted does not
-                        // come back by itself; unreadable is not "no".
-                        if crate::services::mcp_drift_hold::account_deleted(
-                            &mut conn,
-                            bind_username,
-                        )
-                        .await
-                        .map_err(AppError::Database)?
-                        {
-                            emit_audit(
-                                &state,
-                                AuditEvent::new(
-                                    AuditEventType::AuthFailure,
-                                    r#"{"reason":"account_deleted_by_mandate_drift"}"#,
-                                )
-                                .user(&request.username)
-                                .ip(Some(client_addr.ip())),
-                            );
-                            return login_error_response(htmx, LoginErrorKind::InvalidCredentials);
+                    LdapCredentialResult::Succeeded { search, stable_id } => {
+                        let found =
+                            account_of_directory_user(&state, bind_username, stable_id.as_deref())
+                                .await?;
+                        match found {
+                            Ok(found) => {
+                                ldap_search = search;
+                                found
+                            }
+                            Err(refused) => {
+                                audit_refused_login(
+                                    &state,
+                                    &request.username,
+                                    client_addr,
+                                    refused,
+                                );
+                                return login_error_response(
+                                    htmx,
+                                    LoginErrorKind::InvalidCredentials,
+                                );
+                            }
                         }
-                        ldap_search = search;
-                        jit_provision_ldap_user(&mut conn, bind_username).await?
                     }
                     LdapCredentialResult::Failed => {
                         crate::services::auth::equalize_login_timing(&state).await;
@@ -400,18 +403,23 @@ pub async fn login(
     };
 
     // SEC-04: account state checks after credential verification -- an attacker
-    // with an invalid password only ever sees "Invalid credentials".
+    // with an invalid password only ever sees "Invalid credentials". Whoever
+    // knows the password is told of the lock, and for how long: the owner
+    // would otherwise believe the password is wrong. An inactive account is
+    // told nothing.
     if user.is_locked() || !user.is_active {
-        emit_audit(
+        audit_refused_login(
             &state,
-            AuditEvent::new(
-                AuditEventType::AuthFailure,
-                r#"{"reason":"account_locked_or_inactive"}"#,
-            )
-            .user(&user.username)
-            .ip(Some(client_addr.ip())),
+            &user.username,
+            client_addr,
+            "account_locked_or_inactive",
         );
-        return login_error_response(htmx, LoginErrorKind::InvalidCredentials);
+        return match user.locked_until.filter(|_| user.is_active) {
+            Some(until) if user.is_locked() => {
+                login_error_with(htmx, &locked_sentence(until, Utc::now()))
+            }
+            _ => login_error_response(htmx, LoginErrorKind::InvalidCredentials),
+        };
     }
 
     // Phase 1 aggregation: replace-set / hold / purge after a successful
@@ -420,11 +428,8 @@ pub async fn login(
     if user.auth_source == AuthSource::Ldap
         && let Some(search) = ldap_search
     {
-        // The sync asks access and the audit, and takes connections of its
-        // own: this one is given back first. On a task of its own: a browser
-        // that leaves stops neither a group the directory took nor the
-        // correction of one announced.
-        drop(conn);
+        // On a task of its own: a browser that leaves stops neither a group
+        // the directory took nor the correction of one announced.
         let (owned, subject) = (state.clone(), user.clone());
         let sync = tokio::spawn(async move {
             crate::services::ldap_aggregation::sync_after_login(&owned, &subject, search).await
@@ -437,10 +442,6 @@ pub async fn login(
         if let Some(error) = failed {
             tracing::warn!(error, username = %user.username, "LDAP aggregation sync failed");
         }
-        conn =
-            state.db_pool.get().await.map_err(|e| {
-                AppError::Internal(anyhow::anyhow!("Database connection error: {e}"))
-            })?;
     }
 
     // MFA handling - for web (HTMX), redirect to MFA pages
@@ -449,6 +450,7 @@ pub async fn login(
         // Web flow: temporary token, then /mfa/verify. Failed-attempt
         // counters stay until the TOTP succeeds, so a correct password
         // does not wipe a lockout that the second factor has not cleared.
+        let mut conn = crate::db::get_connection(&state.db_pool).await?;
         diesel::update(users.find(user.id))
             .set(last_login.eq(chrono::Utc::now()))
             .execute(&mut conn)
@@ -519,6 +521,8 @@ pub async fn login(
                 false
             }
         };
+        // The pages told of it take connections of their own.
+        drop(conn);
 
         if session_created {
             crate::handlers::web::broadcast_sessions_update(
@@ -623,30 +627,25 @@ pub async fn login(
                         "MFA backend is temporarily unavailable.".to_string(),
                     ));
                 }
-                LoginTotpOutcome::Rejected => {
-                    let locked = record_totp_failure(
-                        &mut conn,
-                        user.id,
-                        user.failed_login_attempts,
-                        state.config.security.max_failed_login_attempts,
-                    )
-                    .await?;
+                LoginTotpOutcome::Rejected(said) => {
+                    let locked = record_failed_login(&state, &user, Factor::Totp).await?;
                     emit_audit(
                         &state,
                         AuditEvent::new(AuditEventType::MfaChallengeFailed, "{}")
                             .user(user.uuid.to_string())
                             .ip(Some(client_addr.ip())),
                     );
-                    if locked {
-                        return login_error_response(false, LoginErrorKind::InvalidCredentials);
-                    }
-                    return Err(AppError::Auth("Invalid MFA code".to_string()));
+                    return match locked {
+                        Some(until) => login_error_with(false, &locked_sentence(until, Utc::now())),
+                        None => Err(AppError::Auth(said.to_string())),
+                    };
                 }
                 LoginTotpOutcome::Accepted { window } => {
                     if let Some(ref vault) = state.vault_client
                         && !is_encrypted(secret)
                         && let Ok(encrypted) = vault.encrypt("mfa", secret).await
                     {
+                        let mut conn = crate::db::get_connection(&state.db_pool).await?;
                         diesel::update(users.find(user.id))
                             .set(mfa_secret.eq(Some(&encrypted)))
                             .execute(&mut conn)
@@ -694,6 +693,7 @@ pub async fn login(
         Some(session_uuid),
     )?;
 
+    let mut conn = crate::db::get_connection(&state.db_pool).await?;
     // Consume the window and clear the lockout in one update. A second
     // request that already passed the in-memory check updates zero rows.
     let consumed = diesel::update(
@@ -713,7 +713,7 @@ pub async fn login(
     .await
     .map_err(AppError::Database)?;
     if consumed == 0 {
-        return Err(AppError::Auth("Invalid MFA code".to_string()));
+        return Err(AppError::Auth(CODE_REPLAYED.to_string()));
     }
 
     // Create auth session record for session management
@@ -764,6 +764,8 @@ pub async fn login(
             false
         }
     };
+    // What follows takes connections of its own, and waits for the audit.
+    drop(conn);
 
     // Broadcast session update to all connected WebSocket clients for this user
     if session_created {
@@ -867,6 +869,8 @@ enum LdapCredentialResult {
     /// Bind succeeded. `search` is `Some` only when aggregation is on.
     Succeeded {
         search: Option<crate::services::ldap_aggregation::LdapSearchForSync>,
+        /// What the directory never changes of this user, when it says it.
+        stable_id: Option<String>,
     },
 }
 
@@ -892,45 +896,42 @@ async fn ldap_authenticate(
         .is_some_and(|m| m.aggregation_enabled);
 
     if aggregation_on {
-        match client.ldap_bind_and_search(login_name, password).await {
-            Ok(reply) => match reply.outcome {
-                LdapBindAndSearchOutcome::BindInvalidCredentials
-                | LdapBindAndSearchOutcome::BindUnreachable
-                | LdapBindAndSearchOutcome::BindTlsError => {
-                    tracing::info!(
-                        outcome = ?reply.outcome,
-                        login_name,
-                        "LDAP bind rejected"
-                    );
-                    LdapCredentialResult::Failed
-                }
-                LdapBindAndSearchOutcome::Complete => LdapCredentialResult::Succeeded {
-                    search: Some(crate::services::ldap_aggregation::LdapSearchForSync::Complete(
-                        reply.group_keys,
-                    )),
-                },
-                LdapBindAndSearchOutcome::IncompleteNotFound => LdapCredentialResult::Succeeded {
-                    search: Some(
-                        crate::services::ldap_aggregation::LdapSearchForSync::IncompleteNotFound,
-                    ),
-                },
-                LdapBindAndSearchOutcome::IncompleteUnreachable => {
-                    LdapCredentialResult::Succeeded {
-                        search: Some(
-                            crate::services::ldap_aggregation::LdapSearchForSync::IncompleteUnreachable,
-                        ),
-                    }
-                }
-            },
+        use crate::services::ldap_aggregation::LdapSearchForSync;
+        let reply = match client.ldap_bind_and_search(login_name, password).await {
+            Ok(reply) => reply,
             Err(e) => {
                 tracing::warn!(error = %e, login_name, "LDAP bind-and-search IPC error");
-                LdapCredentialResult::Failed
+                return LdapCredentialResult::Failed;
             }
+        };
+        let search = match reply.outcome {
+            LdapBindAndSearchOutcome::BindInvalidCredentials
+            | LdapBindAndSearchOutcome::BindUnreachable
+            | LdapBindAndSearchOutcome::BindTlsError => {
+                tracing::info!(
+                    outcome = ?reply.outcome,
+                    login_name,
+                    "LDAP bind rejected"
+                );
+                return LdapCredentialResult::Failed;
+            }
+            LdapBindAndSearchOutcome::Complete => LdapSearchForSync::Complete(reply.group_keys),
+            LdapBindAndSearchOutcome::IncompleteNotFound => LdapSearchForSync::IncompleteNotFound,
+            LdapBindAndSearchOutcome::IncompleteUnreachable => {
+                LdapSearchForSync::IncompleteUnreachable
+            }
+        };
+        LdapCredentialResult::Succeeded {
+            search: Some(search),
+            stable_id: reply.directory_id,
         }
     } else {
         match client.ldap_bind(login_name, password).await {
-            Ok(LdapBindOutcome::Success) => LdapCredentialResult::Succeeded { search: None },
-            Ok(outcome) => {
+            Ok((LdapBindOutcome::Success, stable_id)) => LdapCredentialResult::Succeeded {
+                search: None,
+                stable_id,
+            },
+            Ok((outcome, _)) => {
                 tracing::info!(?outcome, login_name, "LDAP bind rejected");
                 LdapCredentialResult::Failed
             }
@@ -940,6 +941,99 @@ async fn ldap_authenticate(
             }
         }
     }
+}
+
+/// The audit line of a login refused for `reason`. Fire-and-forget: a flood
+/// of refused logins must not wait for the audit.
+fn audit_refused_login(state: &AppState, name: &str, client: std::net::SocketAddr, reason: &str) {
+    let details = serde_json::json!({ "reason": reason }).to_string();
+    let line = AuditEvent::new(AuditEventType::AuthFailure, details);
+    emit_audit(state, line.user(name).ip(Some(client.ip())));
+}
+
+/// Check that the directory user who just logged in is the one `user` was
+/// made for. A name given to somebody else in the directory does not open
+/// the account of its former owner: the reason of that refusal comes back.
+/// The first login that brings an identifier writes it down.
+async fn recognize(
+    state: &AppState,
+    user: &User,
+    brought: Option<&str>,
+) -> AppResult<Option<&'static str>> {
+    use crate::schema::users as t;
+    let Some(brought) = brought else {
+        return Ok(None);
+    };
+    match user.directory_id.as_deref() {
+        Some(known) if known == brought => Ok(None),
+        Some(_) => {
+            tracing::warn!(
+                username = %user.username,
+                "directory login refused: this name belongs to another directory user now"
+            );
+            Ok(Some("directory_identity_changed"))
+        }
+        None => {
+            let mut conn = crate::db::get_connection(&state.db_pool).await?;
+            let written = diesel::update(t::table.filter(t::id.eq(user.id)))
+                .set(t::directory_id.eq(brought))
+                .execute(&mut conn)
+                .await;
+            if let Err(e) = written {
+                // Most often a second account of the same person, made before
+                // the directory was asked who they are. Both go on.
+                tracing::warn!(username = %user.username, error = %e, "directory identifier not written");
+            }
+            Ok(None)
+        }
+    }
+}
+
+/// The account of a directory user whose name Vauban does not know: the one
+/// they already have under another name, or a new one. `Err` holds why
+/// neither is opened: the account was taken away.
+async fn account_of_directory_user(
+    state: &AppState,
+    login_name: &str,
+    stable_id: Option<&str>,
+) -> AppResult<Result<User, &'static str>> {
+    use crate::schema::users as t;
+    let mut conn = crate::db::get_connection(&state.db_pool).await?;
+    // An account a drift of an MCP visit deleted does not come back by
+    // itself; unreadable is not "no".
+    if crate::services::mcp_drift_hold::account_deleted(&mut conn, login_name, stable_id)
+        .await
+        .map_err(AppError::Database)?
+    {
+        return Ok(Err("account_deleted_by_mandate_drift"));
+    }
+    if let Some(known) = stable_id {
+        let same: Option<User> = t::table
+            .filter(t::directory_id.eq(known))
+            .filter(t::auth_source.eq(AuthSource::Ldap))
+            .filter(t::is_deleted.eq(false))
+            .first(&mut conn)
+            .await
+            .optional()
+            .map_err(AppError::Database)?;
+        if let Some(same) = same {
+            tracing::info!(
+                username = %same.username,
+                login_name,
+                "directory user known under another name"
+            );
+            return Ok(Ok(same));
+        }
+    }
+    if crate::services::directory_holds::account_held(&mut conn, login_name, stable_id)
+        .await
+        .map_err(AppError::Database)?
+    {
+        return Ok(Err("account_deleted_by_an_administrator"));
+    }
+    jit_provision_ldap_user(&mut conn, login_name, stable_id)
+        .await
+        .map(Ok)
 }
 
 /// Just-in-time provision a directory-backed account after a successful LDAP
@@ -952,6 +1046,7 @@ async fn ldap_authenticate(
 async fn jit_provision_ldap_user(
     conn: &mut diesel_async::AsyncPgConnection,
     login_name: &str,
+    stable_id: Option<&str>,
 ) -> AppResult<User> {
     // No LDAP search is performed in v1, so we have no authoritative e-mail.
     // Derive a deterministic, non-routable placeholder (or reuse the value
@@ -989,7 +1084,7 @@ async fn jit_provision_ldap_user(
     };
 
     let user = diesel::insert_into(crate::schema::users::table)
-        .values(&new_user)
+        .values((&new_user, crate::schema::users::directory_id.eq(stable_id)))
         .returning(User::as_returning())
         .get_result::<User>(conn)
         .await
@@ -1020,18 +1115,22 @@ impl LoginErrorKind {
     }
 }
 
-fn login_error_html(kind: LoginErrorKind) -> String {
+fn login_error_html(said: &str) -> String {
     format!(
         r#"<div id="login-result" class="rounded-md bg-red-50 dark:bg-red-900/50 p-4">{}</div>"#,
-        crate::error::html_error_fragment(kind.message())
+        crate::error::html_error_fragment(said)
     )
 }
 
 fn login_error_response(htmx: bool, kind: LoginErrorKind) -> AppResult<Response> {
+    login_error_with(htmx, kind.message())
+}
+
+fn login_error_with(htmx: bool, said: &str) -> AppResult<Response> {
     if htmx {
-        Ok(Html(login_error_html(kind)).into_response())
+        Ok(Html(login_error_html(said)).into_response())
     } else {
-        Err(AppError::Auth(kind.message().to_string()))
+        Err(AppError::Auth(said.to_string()))
     }
 }
 
@@ -1054,7 +1153,7 @@ pub(crate) fn login_invalid_credentials_response(htmx: bool) -> AppResult<Respon
 fn login_csrf_error_html(new_token: &str) -> String {
     format!(
         r#"{}<input type="hidden" name="csrf_token" id="login-csrf-token" value="{}" hx-swap-oob="outerHTML" />"#,
-        login_error_html(LoginErrorKind::InvalidCsrf),
+        login_error_html(LoginErrorKind::InvalidCsrf.message()),
         new_token
     )
 }
@@ -1084,7 +1183,7 @@ fn login_csrf_error_response(htmx: bool, jar: CookieJar, secret: &[u8]) -> AppRe
 
 fn rate_limit_response(htmx: bool, reset_in_secs: u64) -> AppResult<Response> {
     if htmx {
-        return Ok(Html(login_error_html(LoginErrorKind::RateLimited)).into_response());
+        return Ok(Html(login_error_html(LoginErrorKind::RateLimited.message())).into_response());
     }
     Ok((
         StatusCode::TOO_MANY_REQUESTS,
@@ -1246,23 +1345,6 @@ fn end_replaced_views(state: &AppState, replaced: &[::uuid::Uuid]) {
     }
 }
 
-/// Determine progressive lockout duration based on failed attempts.
-fn lockout_duration_for_attempts(failed_attempts: i32, threshold: u32) -> Option<Duration> {
-    let threshold = threshold as i32;
-    if failed_attempts < threshold {
-        return None;
-    }
-
-    let stages = [
-        Duration::minutes(5),
-        Duration::minutes(15),
-        Duration::hours(1),
-        Duration::hours(24),
-    ];
-    let stage_index = (failed_attempts - threshold) as usize;
-    Some(stages[stage_index.min(stages.len() - 1)])
-}
-
 use crate::middleware::extract_client_ip;
 
 /// Logout handler.
@@ -1297,6 +1379,8 @@ pub async fn logout(State(state): State<AppState>, jar: CookieJar) -> Response {
             .execute(&mut conn)
             .await
             .unwrap_or(0);
+            // The pages told of it take connections of their own.
+            drop(conn);
 
             // Live views opened from this login session end with it, now
             // rather than at their next re-validation. After the delete:
@@ -1627,23 +1711,14 @@ pub async fn mfa_setup_init(
                 "/mfa/setup",
             ));
         }
-        let current_ok = if let Some(ref vault) = state.vault_client
-            && is_encrypted(active_secret)
-        {
-            vault
-                .mfa_verify(active_secret, &code)
-                .await
-                .unwrap_or(false)
-        } else {
-            AuthService::verify_totp(active_secret, &code)
-        };
-        if !current_ok {
+        // The vault takes its time: no connection waits for it.
+        drop(conn);
+        if let Some(said) = refused_code(&state, active_secret, &code).await {
             tracing::warn!(user_id, "mfa rotation: current-code step-up failed");
-            return Ok(flash_redirect(
-                flash.error("Invalid verification code. Please try again."),
-                "/mfa/setup",
-            ));
+            return Ok(flash_redirect(flash.error(said), "/mfa/setup"));
         }
+    } else {
+        drop(conn);
     }
 
     // Generate a fresh candidate secret. Encrypted at rest when a vault is
@@ -1778,19 +1853,11 @@ pub async fn mfa_setup_submit(
             "/mfa/setup",
         ));
     }
-    let valid = if let Some(ref vault) = state.vault_client
-        && is_encrypted(&secret)
-    {
-        vault.mfa_verify(&secret, code).await.unwrap_or(false)
-    } else {
-        AuthService::verify_totp(&secret, code)
-    };
-    if !valid {
-        return Ok(flash_redirect(
-            flash.error("Invalid verification code. Please try again."),
-            "/mfa/setup",
-        ));
+    drop(conn);
+    if let Some(said) = refused_code(&state, &secret, code).await {
+        return Ok(flash_redirect(flash.error(said), "/mfa/setup"));
     }
+    let mut conn = crate::db::get_connection(&state.db_pool).await?;
 
     // Promote the candidate to the active secret and enable MFA in a single
     // update. `mfa_secret` is mutated ONLY here (INV-1/INV-3). The candidate is
@@ -1806,6 +1873,8 @@ pub async fn mfa_setup_submit(
         .await
         .map_err(AppError::Database)?;
 
+    drop(conn);
+
     // Candidate consumed: drop it from the in-memory store so it cannot be
     // re-confirmed and to bound memory.
     state.pending_mfa.evict(&claims.sub, &session_jti);
@@ -1818,6 +1887,7 @@ pub async fn mfa_setup_submit(
     .await
     .map_err(|e| AppError::Internal(anyhow::anyhow!("audit emit failed: {e}")))?;
 
+    let mut conn = crate::db::get_connection(&state.db_pool).await?;
     let session_uuid = resolve_auth_session_uuid(&mut conn, &claims, &token)
         .await
         .map_err(AppError::Database)?;
@@ -1984,9 +2054,12 @@ pub async fn mfa_verify_submit(
         .await
         .map_err(AppError::Database)?;
 
-    if mfa_user.is_locked() {
+    // The vault and the audit take their time: no connection waits for them.
+    drop(conn);
+
+    if let Some(until) = mfa_user.locked_until.filter(|_| mfa_user.is_locked()) {
         return Ok(flash_redirect(
-            flash.error("Account is temporarily locked. Please try again later."),
+            flash.error(locked_sentence(until, Utc::now())),
             "/login",
         ));
     }
@@ -2037,32 +2110,23 @@ pub async fn mfa_verify_submit(
                     "/mfa/verify",
                 ));
             }
-            LoginTotpOutcome::Rejected => {
-                let locked = record_totp_failure(
-                    &mut conn,
-                    mfa_user.id,
-                    mfa_user.failed_login_attempts,
-                    state.config.security.max_failed_login_attempts,
-                )
-                .await?;
+            LoginTotpOutcome::Rejected(said) => {
+                let locked = record_failed_login(&state, &mfa_user, Factor::Totp).await?;
                 emit_audit(
                     &state,
                     AuditEvent::new(AuditEventType::MfaChallengeFailed, "{}").user(&claims.sub),
                 );
-                if locked {
-                    return Ok(flash_redirect(
-                        flash.error("Account is temporarily locked. Please try again later."),
-                        "/login",
-                    ));
-                }
-                return Ok(flash_redirect(
-                    flash.error("Invalid verification code. Please try again."),
-                    "/mfa/verify",
-                ));
+                return Ok(match locked {
+                    Some(until) => {
+                        flash_redirect(flash.error(locked_sentence(until, Utc::now())), "/login")
+                    }
+                    None => flash_redirect(flash.error(said), "/mfa/verify"),
+                });
             }
             LoginTotpOutcome::Accepted { window } => window,
         };
 
+    let mut conn = crate::db::get_connection(&state.db_pool).await?;
     let consumed = diesel::update(
         users
             .filter(crate::schema::users::id.eq(mfa_user.id))
@@ -2080,15 +2144,13 @@ pub async fn mfa_verify_submit(
     .execute(&mut conn)
     .await
     .map_err(AppError::Database)?;
+    drop(conn);
     if consumed == 0 {
         emit_audit(
             &state,
             AuditEvent::new(AuditEventType::MfaChallengeFailed, "{}").user(&claims.sub),
         );
-        return Ok(flash_redirect(
-            flash.error("Invalid verification code. Please try again."),
-            "/mfa/verify",
-        ));
+        return Ok(flash_redirect(flash.error(CODE_REPLAYED), "/mfa/verify"));
     }
 
     // Encrypt-on-read: progressively migrate plaintext MFA secrets
@@ -2096,6 +2158,7 @@ pub async fn mfa_verify_submit(
         && !is_encrypted(&secret)
         && let Ok(encrypted) = vault.encrypt("mfa", &secret).await
     {
+        let mut conn = crate::db::get_connection(&state.db_pool).await?;
         diesel::update(users.filter(crate::schema::users::id.eq(mfa_user.id)))
             .set(mfa_secret.eq(Some(&encrypted)))
             .execute(&mut conn)
@@ -2117,6 +2180,7 @@ pub async fn mfa_verify_submit(
     .await
     .map_err(|e| AppError::Internal(anyhow::anyhow!("audit emit failed: {e}")))?;
 
+    let mut conn = crate::db::get_connection(&state.db_pool).await?;
     let session_uuid = resolve_auth_session_uuid(&mut conn, &claims, &token)
         .await
         .map_err(AppError::Database)?;
@@ -2165,6 +2229,7 @@ pub async fn mfa_verify_submit(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::services::accounts::lockout_duration_for_attempts;
     use std::net::SocketAddr;
 
     // ==================== LoginRequest Tests ====================
@@ -2619,7 +2684,7 @@ mod tests {
 
     #[test]
     fn test_login_error_html_contains_message() {
-        let html = login_error_html(LoginErrorKind::InvalidCredentials);
+        let html = login_error_html(LoginErrorKind::InvalidCredentials.message());
 
         // html_error_fragment translates "Invalid credentials" to "Incorrect username or password"
         assert!(html.contains("Incorrect username or password"));
@@ -2629,7 +2694,7 @@ mod tests {
 
     #[test]
     fn test_login_error_html_no_account_state_leakage() {
-        let html = login_error_html(LoginErrorKind::InvalidCredentials);
+        let html = login_error_html(LoginErrorKind::InvalidCredentials.message());
         assert!(!html.contains("locked"));
         assert!(!html.contains("deactivated"));
         assert!(html.contains("login-result"));
@@ -2637,7 +2702,7 @@ mod tests {
 
     #[test]
     fn test_login_error_html_csrf_message() {
-        let html = login_error_html(LoginErrorKind::InvalidCsrf);
+        let html = login_error_html(LoginErrorKind::InvalidCsrf.message());
         assert!(html.contains("Invalid or expired form"));
         assert!(html.contains("login-result"));
     }

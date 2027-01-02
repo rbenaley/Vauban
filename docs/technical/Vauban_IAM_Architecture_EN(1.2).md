@@ -7,6 +7,9 @@
 > Supersedes
 > [Vauban_IAM_Architecture_EN(1.1).md](Vauban_IAM_Architecture_EN(1.1).md).
 >
+> **Amended 1 January 2027:** locks, codes, keys, closed accounts and what is
+> withheld from the directory. See §17.
+>
 > **Amended 26 December 2026 (crates 0.9.68):** the `admin` and
 > `provision` scopes of an API key are issued behind the permissions
 > `api_keys:issue_admin` and `api_keys:issue_provision`, and a
@@ -51,7 +54,9 @@
 13. [Testing Strategy](#13-testing-strategy)
 14. [Architecture Decisions](#14-architecture-decisions)
 15. [Just-In-Time (JIT) Access Approval](#15-just-in-time-jit-access-approval)
-16. Appendices: [A — Login Flow](#appendix-a-complete-login-flow), [B — SSH Authorization Flow](#appendix-b-complete-ssh-connection-authorization-flow), [C — Workspace Structure](#appendix-c-workspace-structure-iam-related), [D — Step-Up MFA Flow](#appendix-d-step-up-mfa-flow-password-rotation)
+16. [Tamper-Evident Audit Log (WORM)](#16-tamper-evident-audit-log-worm)
+17. [Life of an Account and of its Keys](#17-life-of-an-account-and-of-its-keys)
+18. Appendices: [A — Login Flow](#appendix-a-complete-login-flow), [B — SSH Authorization Flow](#appendix-b-complete-ssh-connection-authorization-flow), [C — Workspace Structure](#appendix-c-workspace-structure-iam-related), [D — Step-Up MFA Flow](#appendix-d-step-up-mfa-flow-password-rotation)
 
 ---
 
@@ -628,7 +633,7 @@ exact paths (`middleware::api_key::provision_may`), under
 
 **Reach.** `assets.created_by_api_key_uuid` holds the key an asset was
 created with. Any other asset answers 404, whether it exists or not. The
-column is not a foreign key: revoked and expired keys are deleted by the
+column is not a foreign key: keys that ended 90 days ago are deleted by the
 cleanup task, which must neither be blocked nor erase the provenance.
 Assets created from the web pages, and those that existed before, have
 none, and no `provision` key reaches them.
@@ -3066,6 +3071,51 @@ exercise build/verify round-trips, byte flips, line deletion, reordering,
 seal verification, and inter-segment chain continuity; the
 [`scripts/check_audit_worm.sh`](../../vauban-audit/scripts/check_audit_worm.sh)
 lint pins the persist-then-ack and fail-closed invariants in source.
+
+---
+
+## 17. Life of an Account and of its Keys
+
+**Lock.** Wrong passwords and wrong codes count together. At
+`max_failed_login_attempts` the account locks for 5 minutes, then 15, 60 and
+24 hours with each further failure; failures at the same time each count. The
+lock is told, with the time left, to whoever gives the right password or is
+already at the second factor, and to nobody else. The list and the page of
+users show it. *Unlock* needs `users:write` (`users:manage_admins` for a
+superuser), is announced to the audit log (`AccountUnlocked`) and forgets the
+failures. `AccountLocked` is written when a lock starts.
+
+**Codes.** A code is valid for its own 30 seconds. The one of the 30 seconds
+before is refused and called expired; one already used is called used. Both
+count as failures at the login.
+
+**Closing an account** ends its login sessions, its mandates and its open
+sessions, and revokes its API keys. A step the database refuses is tried
+again, then goes on in the background, and the administrator is told that it
+is not finished (the API answers 202). A role change revokes the login
+sessions the same way.
+
+**API keys.** A key is made with at least one scope and a lifetime that
+somebody chose: 1, 7, 30, 90 days, 1 year or *Never*; the form proposes 90
+days. A revoked key never works again, not even when its account is opened
+again. It stays listed 90 days after its revocation or its end, then the
+cleanup deletes it (`ApiKeyPurged`).
+
+**Directory users.** What an administrator takes from a directory user stays
+taken: a group they were removed from, an account that was deleted. The page
+*Withheld from the directory* (`/accounts/users/directory`) lists both and
+lets the directory give them again (`DirectoryHoldReleased`). Adding the user
+to the group by hand does the same for that group. See the LDAPS architecture,
+section 5.6.
+
+**Network.** The login limit counts one IPv6 `/64` as one address.
+
+**Database.** A request waits at most 5 seconds for a connection (3 in
+`vauban-access`), and a statement runs at most 20 seconds (6): with the wait, a
+blocked check is answered before the 10 seconds a proxy waits. No step of a
+login or of an opening holds a connection while it waits for the directory, the
+vault, `vauban-access` or the audit. An operator who sets `statement_timeout`
+on the role or in the URL keeps that value.
 
 ---
 

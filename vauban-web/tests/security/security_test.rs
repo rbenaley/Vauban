@@ -5247,8 +5247,8 @@ fn test_asset_creation_encrypts_via_vault() {
 fn test_mfa_handlers_use_vault() {
     let source = include_str!("../../src/handlers/auth.rs");
     assert!(
-        source.contains(".mfa_verify("),
-        "MFA verification must use vault.mfa_verify"
+        source.contains(".mfa_check(") && !source.contains(".mfa_verify("),
+        "MFA verification must use vault.mfa_check"
     );
     assert!(
         source.contains(".mfa_generate("),
@@ -7154,8 +7154,8 @@ fn test_sec07_deactivate_user_revokes_all() {
         "SEC-07: deactivate_user function must exist"
     );
     assert!(
-        users_source.contains("async fn reactivate_user"),
-        "SEC-07: reactivate_user function must exist"
+        !users_source.contains("reactivate_user"),
+        "SEC-07: a revoked key stays revoked when its account is opened again"
     );
     assert!(
         users_source.contains("account_deactivated"),
@@ -7415,10 +7415,10 @@ async fn test_sec07_deactivation_disables_api_keys() {
     test_db::cleanup(&mut conn).await;
 }
 
-/// Integration: reactivating a user via web form re-enables their API keys.
+/// Integration: a user opened again via the web form gets no old key back.
 #[tokio::test]
 #[serial]
-async fn test_sec07_reactivation_restores_api_keys() {
+async fn attack_a_key_revived_by_opening_its_account_again_is_rejected() {
     let app = TestApp::spawn().await;
     let mut conn = app.get_conn().await;
 
@@ -7483,10 +7483,7 @@ async fn test_sec07_reactivation_restores_api_keys() {
             .get_result(&mut conn)
             .await
     );
-    assert_eq!(
-        active_after, 2,
-        "All API keys should be re-enabled after reactivation"
-    );
+    assert_eq!(active_after, 0, "no key comes back with its account");
 
     test_db::cleanup(&mut conn).await;
 }
@@ -8070,7 +8067,8 @@ async fn test_sec04_locked_wrong_password_api() {
     test_db::cleanup(&mut conn).await;
 }
 
-/// Integration: locked account + correct password returns "Invalid credentials" (not "locked").
+/// Integration: whoever knows the password of a locked account is told of the
+/// lock and for how long (the owner would believe the password is wrong).
 #[tokio::test]
 #[serial]
 async fn test_sec04_locked_correct_password_api() {
@@ -8100,14 +8098,8 @@ async fn test_sec04_locked_correct_password_api() {
     assert_status(&response, 401);
     let body = response.text();
     assert!(
-        body.contains("Invalid credentials"),
-        "SEC-04: locked+correct pw must get generic error: {}",
-        body
-    );
-    assert!(
-        !body.contains("locked"),
-        "SEC-04: must NOT reveal account is locked: {}",
-        body
+        body.contains("locked") && body.contains("60 minutes"),
+        "the owner of a locked account must be told: {body}"
     );
 
     test_db::cleanup(&mut conn).await;
@@ -8156,7 +8148,7 @@ async fn test_sec04_deactivated_correct_password_api() {
     test_db::cleanup(&mut conn).await;
 }
 
-/// Integration: all error responses via HTMX also return generic "Invalid credentials".
+/// Integration: via HTMX too, only the right password learns of a lock.
 #[tokio::test]
 #[serial]
 async fn test_sec04_htmx_uniform_errors() {
@@ -8189,16 +8181,27 @@ async fn test_sec04_htmx_uniform_errors() {
         .await;
 
     let body = response.text();
-    // HTMX: html_error_fragment translates to user-friendly message
     assert!(
-        body.contains("Incorrect username or password"),
-        "SEC-04: HTMX locked+correct pw must show generic error: {}",
-        body
+        body.contains("locked") && !body.contains("Incorrect username or password"),
+        "the owner of a locked account must be told: {body}"
     );
+
+    // Locked + wrong password via HTMX: nothing of the lock
+    let response = app
+        .server
+        .post("/auth/login")
+        .add_header("HX-Request", "true")
+        .add_header(header::COOKIE, format!("__vauban_csrf={}", csrf_token))
+        .json(&json!({
+            "username": username,
+            "password": "WrongPassword999!",
+            "csrf_token": csrf_token
+        }))
+        .await;
+    let body = response.text();
     assert!(
-        !body.contains("locked"),
-        "SEC-04: HTMX must NOT reveal locked state: {}",
-        body
+        body.contains("Incorrect username or password") && !body.contains("locked"),
+        "SEC-04: a wrong password must learn nothing of the lock: {body}"
     );
 
     // Nonexistent user via HTMX

@@ -62,6 +62,26 @@ where
     }
 }
 
+/// Waits of [`done_or_carried_on`] while somebody waits for the answer.
+const AT_ONCE: [Duration; 2] = [Duration::from_millis(200), Duration::from_secs(1)];
+
+/// Run what an action already made owes: now, three times if need be, then in
+/// the background while the database stays away. Whether it is done: when it
+/// is not, whoever acted is told so.
+pub async fn done_or_carried_on<F, Fut>(what: &'static str, step: F) -> bool
+where
+    F: Fn() -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = Result<(), String>> + Send,
+{
+    if until_done(what, &AT_ONCE, &step).await.is_ok() {
+        return true;
+    }
+    std::mem::drop(tokio::spawn(async move {
+        until_done(what, &RETRY_WAITS, &step).await
+    }));
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -79,6 +99,28 @@ mod tests {
         })
         .await;
         (out, n.load(Ordering::SeqCst))
+    }
+
+    /// Done within the wait of a request, or said not to be and done later.
+    #[tokio::test(start_paused = true)]
+    async fn what_is_not_done_at_once_is_said_and_carried_on() {
+        for (failures, at_once) in [(0, true), (2, true), (5, false)] {
+            let n = std::sync::Arc::new(AtomicUsize::new(0));
+            let seen = n.clone();
+            let done = done_or_carried_on("test", move || {
+                let n = seen.clone();
+                async move {
+                    match n.fetch_add(1, Ordering::SeqCst) {
+                        i if i < failures => Err(format!("failure {i}")),
+                        _ => Ok(()),
+                    }
+                }
+            })
+            .await;
+            assert_eq!(done, at_once, "{failures}");
+            tokio::time::sleep(Duration::from_secs(300)).await;
+            assert_eq!(n.load(Ordering::SeqCst), failures + 1, "{failures}");
+        }
     }
 
     #[tokio::test(start_paused = true)]

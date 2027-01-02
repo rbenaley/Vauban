@@ -171,6 +171,7 @@ pub async fn issue_db_mandate_for_asset(
         .await
         .ok()
         .and_then(|asset_type| asset_type.sql_engine());
+    drop(conn);
     let Some(engine) = engine else {
         return not_found();
     };
@@ -185,11 +186,10 @@ pub async fn issue_db_mandate_for_asset(
     // A fresh proof of the second factor, consumed here: the same code
     // cannot create a second mandate.
     if let Err(e) =
-        crate::auth::enforce_totp_step_up(&state, &mut conn, &auth_user.uuid, &form.totp_code).await
+        crate::auth::enforce_totp_step_up(&state, &auth_user.uuid, &form.totp_code).await
     {
         return refusal(e.flash_message(), None, &asset_uuid);
     }
-    drop(conn);
 
     let trusted = state.config.security.parsed_trusted_proxies();
     let client_ip =

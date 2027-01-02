@@ -452,7 +452,7 @@ fn handle_ldap_bind(
     // Take an owned snapshot so we drop the borrow on `state.ldap` before the
     // broker round-trip (whose `on_control` callback mutates `state`).
     let runtime = state.ldap.clone();
-    let outcome = match runtime {
+    let (outcome, directory_id) = match runtime {
         Some(rt) => vauban_auth::bind::brokered_bind(
             supervisor,
             &rt,
@@ -468,7 +468,7 @@ fn handle_ldap_bind(
                 request_id,
                 "AuthLdapBind received but LDAP is not configured; fail-closed"
             );
-            LdapBindOutcome::Unreachable
+            (LdapBindOutcome::Unreachable, None)
         }
     };
 
@@ -479,6 +479,7 @@ fn handle_ldap_bind(
     reply.send(&Message::AuthLdapBindResponse {
         request_id,
         outcome,
+        directory_id,
     })?;
     Ok(())
 }
@@ -493,7 +494,7 @@ fn handle_ldap_bind_and_search(
 ) -> Result<()> {
     state.requests_processed += 1;
     let runtime = state.ldap.clone();
-    let (outcome, group_keys) = match runtime {
+    let (outcome, group_keys, directory_id) = match runtime {
         Some(rt) => vauban_auth::bind::brokered_bind_and_search(
             supervisor,
             &rt,
@@ -511,6 +512,7 @@ fn handle_ldap_bind_and_search(
             (
                 shared::messages::LdapBindAndSearchOutcome::BindUnreachable,
                 Vec::new(),
+                None,
             )
         }
     };
@@ -526,6 +528,7 @@ fn handle_ldap_bind_and_search(
         request_id,
         outcome,
         group_keys,
+        directory_id,
     })?;
     Ok(())
 }

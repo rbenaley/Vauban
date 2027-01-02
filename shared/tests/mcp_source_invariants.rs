@@ -581,7 +581,7 @@ fn drift_key_revoke_is_audited_first() {
     )
     .unwrap_or_else(|e| panic!("{e}"));
     // The one write of the key is in that transaction.
-    let write = ".set(api_keys::is_active.eq(false))";
+    let write = ".set(crate::services::api_key_lifecycle::revoked_now())";
     let (before, transaction) = revoke
         .split_once("run_serializable::<bool, _>(")
         .expect("one transaction");

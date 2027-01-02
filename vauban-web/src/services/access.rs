@@ -44,10 +44,10 @@ impl AccessCheckResult {
 /// Fail-closed: returns an empty Vec on IPC error.
 pub async fn list_accessible_asset_ids(
     access_client: &Arc<AccessIpcClient>,
-    conn: &mut AsyncPgConnection,
+    pool: &crate::db::DbPool,
     user_id: i32,
 ) -> Result<Vec<i32>, AppError> {
-    list_accessible_asset_ids_with(access_client, conn, user_id, false).await
+    list_accessible_asset_ids_with(access_client, pool, user_id, false).await
 }
 
 /// As [`list_accessible_asset_ids`], with one more way to see an asset.
@@ -60,7 +60,7 @@ pub async fn list_accessible_asset_ids(
 /// nothing: a terminal on that asset still needs a rule for `ssh`.
 pub async fn list_accessible_asset_ids_with(
     access_client: &Arc<AccessIpcClient>,
-    conn: &mut AsyncPgConnection,
+    pool: &crate::db::DbPool,
     user_id: i32,
     sftp_lists_ssh_assets: bool,
 ) -> Result<Vec<i32>, AppError> {
@@ -77,6 +77,9 @@ pub async fn list_accessible_asset_ids_with(
         }
     };
 
+    // Taken once vauban-access has answered: none is held meanwhile.
+    let mut conn = crate::db::get_connection(pool).await?;
+    let conn = &mut conn;
     let virtual_id = crate::services::virtual_group::virtual_asset_group_id();
     let mut all_ids = Vec::new();
     for entry in entries {
@@ -193,29 +196,40 @@ fn asset_types_listed_by(mut protocols: Vec<String>, sftp_lists_ssh_assets: bool
 /// them, the caller must enforce them).
 ///
 /// Always delegates to vauban-access via IPC (no fallback). On IPC error,
-/// returns denied (fail-closed).
+/// returns denied (fail-closed). It takes its own connection, and holds none
+/// while vauban-access answers: hold none either.
 pub async fn can_access_asset(
     access_client: &Arc<AccessIpcClient>,
-    conn: &mut AsyncPgConnection,
+    pool: &crate::db::DbPool,
     user_id: i32,
     asset_id: i32,
     protocol: &str,
 ) -> Result<AccessCheckResult, AppError> {
-    let groups = groups_to_check(conn, asset_id).await?;
-    check_groups(access_client, user_id, &groups, protocol).await
+    let conn = crate::db::get_connection(pool).await?;
+    can_open(access_client, conn, user_id, asset_id, protocol).await
 }
 
 /// [`can_access_asset`] for an MCP visit about to open. It takes the
 /// connection to give it back: none is held while vauban-access answers.
 pub async fn can_open_mcp(
     access_client: &Arc<AccessIpcClient>,
-    mut conn: crate::db::DbConnection,
+    conn: crate::db::DbConnection,
     user_id: i32,
     asset_id: i32,
 ) -> Result<AccessCheckResult, AppError> {
+    can_open(access_client, conn, user_id, asset_id, "mcp").await
+}
+
+async fn can_open(
+    access_client: &Arc<AccessIpcClient>,
+    mut conn: crate::db::DbConnection,
+    user_id: i32,
+    asset_id: i32,
+    protocol: &str,
+) -> Result<AccessCheckResult, AppError> {
     let groups = groups_to_check(&mut conn, asset_id).await?;
     drop(conn);
-    check_groups(access_client, user_id, &groups, "mcp").await
+    check_groups(access_client, user_id, &groups, protocol).await
 }
 
 /// The groups of a live asset, with the virtual one.

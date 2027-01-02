@@ -116,6 +116,46 @@ pub enum IssueRefusal {
     MissingPermission(&'static str),
     #[error("The Provision scope cannot be combined with another scope")]
     ProvisionIsExclusive,
+    #[error("Choose at least one scope: a key without any could do nothing")]
+    NoScope,
+    #[error("Choose how long the key works")]
+    NoExpiry,
+}
+
+/// The lifetimes the form offers, in days.
+pub const LIFETIMES_DAYS: [i64; 5] = [1, 7, 30, 90, 365];
+
+/// The end of a new key: one of [`LIFETIMES_DAYS`], none when `never` was
+/// chosen. Anything else is refused: a choice nobody can read is not "never".
+pub fn expiry_to_issue(
+    days: Option<i64>,
+    never: bool,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<Option<chrono::DateTime<chrono::Utc>>, IssueRefusal> {
+    match days {
+        None if never => Ok(None),
+        Some(days) if LIFETIMES_DAYS.contains(&days) => {
+            Ok(Some(now + chrono::Duration::days(days)))
+        }
+        _ => Err(IssueRefusal::NoExpiry),
+    }
+}
+
+/// What a revocation writes. Nothing makes the key active again.
+#[must_use]
+pub fn revoked_now() -> RevokedNow {
+    RevokedNow {
+        is_active: false,
+        revoked_at: chrono::Utc::now(),
+    }
+}
+
+/// See [`revoked_now`].
+#[derive(Debug, Clone, AsChangeset)]
+#[diesel(table_name = crate::schema::api_keys)]
+pub struct RevokedNow {
+    is_active: bool,
+    revoked_at: chrono::DateTime<chrono::Utc>,
 }
 
 /// The scopes a new key gets from those posted, or a refusal.
@@ -128,11 +168,12 @@ pub fn scopes_to_issue(
     posted: Option<&[String]>,
     perms: &crate::auth::PermissionContext,
 ) -> Result<Vec<ApiKeyScope>, IssueRefusal> {
-    let Some(posted) = posted else {
-        return Ok(vec![ApiKeyScope::Read]);
-    };
     let mut scopes: Vec<ApiKeyScope> = Vec::new();
-    for scope in posted.iter().filter_map(|s| ApiKeyScope::parse(s)) {
+    for scope in posted
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|s| ApiKeyScope::parse(s))
+    {
         if !scopes.contains(&scope) {
             scopes.push(scope);
         }
@@ -147,6 +188,9 @@ pub fn scopes_to_issue(
         if scopes.len() > 1 {
             return Err(IssueRefusal::ProvisionIsExclusive);
         }
+    }
+    if scopes.is_empty() {
+        return Err(IssueRefusal::NoScope);
     }
     Ok(scopes)
 }
@@ -269,11 +313,36 @@ mod tests {
     #[test]
     fn self_service_scopes_need_no_permission() {
         let none = perms(false, false);
-        assert_eq!(scopes_to_issue(None, &none), Ok(vec![ApiKeyScope::Read]));
+        // Every box unticked: nothing is granted in their place.
+        for nothing in [None, Some(vec![]), Some(posted(&["bogus"]))] {
+            assert_eq!(
+                scopes_to_issue(nothing.as_deref(), &none),
+                Err(IssueRefusal::NoScope)
+            );
+        }
         assert_eq!(
             scopes_to_issue(Some(&posted(&["read", "secrets", "read", "bogus"])), &none),
             Ok(vec![ApiKeyScope::Read, ApiKeyScope::Secrets])
         );
+    }
+
+    #[test]
+    fn a_lifetime_nobody_offered_is_rejected() {
+        let now = chrono::Utc::now();
+        for days in LIFETIMES_DAYS {
+            assert_eq!(
+                expiry_to_issue(Some(days), false, now),
+                Ok(Some(now + chrono::Duration::days(days)))
+            );
+        }
+        assert_eq!(expiry_to_issue(None, true, now), Ok(None));
+        for days in [None, Some(0), Some(-1), Some(2), Some(i64::MAX)] {
+            assert_eq!(
+                expiry_to_issue(days, false, now),
+                Err(IssueRefusal::NoExpiry),
+                "{days:?}"
+            );
+        }
     }
 
     #[test]
@@ -320,6 +389,7 @@ mod tests {
                 prop_assert!(admin || !scopes.contains(&ApiKeyScope::Admin));
                 prop_assert!(provision || !scopes.contains(&ApiKeyScope::Provision));
                 prop_assert!(!scopes.contains(&ApiKeyScope::Provision) || scopes.len() == 1);
+                prop_assert!(!scopes.is_empty());
             }
         }
     }

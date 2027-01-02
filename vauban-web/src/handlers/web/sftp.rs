@@ -77,16 +77,9 @@ async fn issue_for_asset(
 ) -> Response {
     // A fresh proof of the second factor, consumed here: the same code
     // cannot create a second mandate.
-    let mut conn = match state.db_pool.get().await {
-        Ok(conn) => conn,
-        Err(_) => return refusal(IssueError::Unavailable.message(), false, asset_uuid),
-    };
-    if let Err(e) =
-        crate::auth::enforce_totp_step_up(state, &mut conn, &auth_user.uuid, totp_code).await
-    {
+    if let Err(e) = crate::auth::enforce_totp_step_up(state, &auth_user.uuid, totp_code).await {
         return refusal(e.flash_message(), false, asset_uuid);
     }
-    drop(conn);
 
     let trusted = state.config.security.parsed_trusted_proxies();
     let client_ip =

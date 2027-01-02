@@ -2161,6 +2161,19 @@ pub fn build_test_router(state: AppState) -> Router {
                 )
                 .route("/{uuid}/edit", get(handlers::web::user_edit_form))
                 .route("/{uuid}/delete", post(handlers::web::delete_user_web))
+                .route("/{uuid}/unlock", post(handlers::web::unlock_user_web))
+                .route(
+                    "/directory",
+                    get(handlers::web::directory_holds::directory_holds_page),
+                )
+                .route(
+                    "/directory/accounts/{hold}/allow",
+                    post(handlers::web::directory_holds::allow_directory_account),
+                )
+                .route(
+                    "/directory/groups/{user}/{group}/allow",
+                    post(handlers::web::directory_holds::allow_directory_group),
+                )
                 .route(
                     "/{uuid}",
                     get(handlers::web::user_detail).post(handlers::web::update_user_web),
@@ -2995,6 +3008,23 @@ pub mod auth_ipc_test_service {
         }
     }
 
+    static STUB_DIRECTORY_IDS: std::sync::Mutex<Vec<(String, String)>> =
+        std::sync::Mutex::new(Vec::new());
+
+    /// From now on the directory says `id` is who logs in as `username`.
+    pub fn set_stub_directory_id(username: &str, id: &str) {
+        let mut ids = STUB_DIRECTORY_IDS.lock().expect("stub ids");
+        ids.retain(|(name, _)| name != username);
+        ids.push((username.to_string(), id.to_string()));
+    }
+
+    fn stub_directory_id(username: &str) -> Option<String> {
+        let ids = STUB_DIRECTORY_IDS.lock().expect("stub ids");
+        ids.iter()
+            .find(|(name, _)| name == username)
+            .map(|(_, id)| id.clone())
+    }
+
     pub fn spawn() -> InProcessAuthService {
         let (p2c_read, p2c_write) = nix::unistd::pipe().expect("pipe p2c");
         let (c2p_read, c2p_write) = nix::unistd::pipe().expect("pipe c2p");
@@ -3019,6 +3049,7 @@ pub mod auth_ipc_test_service {
                         let msg = Message::AuthLdapBindResponse {
                             request_id,
                             outcome,
+                            directory_id: stub_directory_id(&username),
                         };
                         if svc_channel.send(&msg).is_err() {
                             break;
@@ -3062,6 +3093,7 @@ pub mod auth_ipc_test_service {
                             request_id,
                             outcome,
                             group_keys,
+                            directory_id: stub_directory_id(&username),
                         };
                         if svc_channel.send(&msg).is_err() {
                             break;

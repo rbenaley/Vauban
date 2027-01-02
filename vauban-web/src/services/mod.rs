@@ -10,6 +10,7 @@ pub mod access;
 pub mod access_contestation;
 pub mod access_decision;
 pub mod access_request;
+pub mod accounts;
 pub mod announced;
 pub mod anomalies;
 pub mod api_key_lifecycle;
@@ -28,6 +29,7 @@ pub mod connections;
 pub mod dashboard;
 pub mod db_mandate;
 pub mod db_route;
+pub mod directory_holds;
 pub mod iacs;
 pub use vauban_web_evidence::analyzer as iacs_packet_analyzer;
 /// Reading the journal of a SQL connection.

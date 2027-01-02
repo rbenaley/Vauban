@@ -1144,10 +1144,17 @@ fn a_rollback_never_drops_a_kept_removal_author() {
 /// The last migration of the version already released.
 const RELEASED: &str = "20261226120000";
 
-/// A database of the released version gets one migration, and ends like a
-/// new database.
+/// The migrations written since that version, in their order.
+fn since_the_release() -> Vec<String> {
+    let mut all = embedded_versions();
+    all.retain(|v| v.as_str() > RELEASED);
+    all
+}
+
+/// A database of the released version gets the migrations written since, and
+/// ends like a new database.
 #[test]
-fn a_database_of_the_released_version_gets_one_migration() {
+fn a_database_of_the_released_version_gets_what_was_written_since() {
     let db = ScratchDb::create("released");
     let mut conn = db.connect();
     let (_tmp, released) = migrations_before(MCP_VERSION);
@@ -1158,7 +1165,7 @@ fn a_database_of_the_released_version_gets_one_migration() {
     );
 
     let report = run(&mut conn).expect("upgrade");
-    assert_eq!(report.applied, [MCP_VERSION]);
+    assert_eq!(report.applied, since_the_release());
     assert_eq!(tracked_versions(&mut conn), embedded_versions());
     let fresh = ScratchDb::create("released_fresh");
     let mut new = fresh.connect();
@@ -1175,7 +1182,8 @@ fn a_database_that_ran_the_branch_has_nothing_to_do() {
     let mut conn = db.connect();
     run(&mut conn).expect("fresh migrate");
     conn.batch_execute(
-        "DELETE FROM __diesel_schema_migrations WHERE version > '20261226120000'; \
+        "DELETE FROM __diesel_schema_migrations \
+         WHERE version > '20261226120000' AND version <= '20261228090000'; \
          INSERT INTO __diesel_schema_migrations (version) VALUES \
          ('20261216090000'), ('20261216170000'), ('20261216190000'), ('20261216190100'), \
          ('20261217090000'), ('20261217090100'), ('20261217090200'), ('20261226130000'), \
@@ -1204,11 +1212,11 @@ fn an_upgrade_that_fails_leaves_nothing_half_done() {
     let err = run(&mut conn).expect_err("the table is in the way");
     assert!(err.to_string().contains("mcp_recording_seals"), "{err}");
     assert_eq!(schema_snapshot(&mut conn), before);
-    assert_eq!(check(&mut conn).expect("check"), [MCP_VERSION]);
+    assert_eq!(check(&mut conn).expect("check"), since_the_release());
 
     conn.batch_execute("DROP TABLE mcp_recording_seals")
         .unwrap();
-    assert_eq!(run(&mut conn).expect("again").applied, [MCP_VERSION]);
+    assert_eq!(run(&mut conn).expect("again").applied, since_the_release());
 }
 
 /// A visit cut by a group removal and an overturned contestation name a
@@ -2218,4 +2226,95 @@ fn asset_provenance_migration_round_trip_and_no_foreign_key() {
     assert!(column(&mut conn).is_empty());
     run(&mut conn).expect("re-apply");
     assert_eq!(schema_snapshot(&mut conn), snapshot_up);
+}
+
+// ==================== accounts and directory (20261229090000) ====================
+
+/// The migration that keeps when a key was revoked and what an administrator
+/// took from a directory user.
+const ACCOUNTS_VERSION: &str = "20261229090000";
+
+/// A key inactive before the upgrade counts as revoked from it: it leaves
+/// the list 90 days later, not at once. A live key says nothing. The
+/// rollback goes through, and forward again.
+#[test]
+fn a_key_revoked_before_the_upgrade_is_dated_by_it() {
+    let db = ScratchDb::create("keys_revoked");
+    let mut conn = db.connect();
+    let (_older, before) = migrations_before(ACCOUNTS_VERSION);
+    conn.run_pending_migrations(before).expect("older schema");
+    let (owner, _) = seed_user_and_asset(&mut conn, "keys");
+    for (name, active) in [("live", true), ("dead", false)] {
+        conn.batch_execute(&format!(
+            "INSERT INTO api_keys (uuid, user_id, name, key_prefix, key_hash, is_active) \
+             VALUES (gen_random_uuid(), {owner}, '{name}', 'vbn_', '{name}', {active})"
+        ))
+        .unwrap();
+    }
+    run(&mut conn).expect("upgrade");
+    let dated = |conn: &mut PgConnection| {
+        text_rows(
+            conn,
+            "SELECT name || ' ' || coalesce((revoked_at > now() - interval '1 hour')::text, '-') \
+             AS item FROM api_keys ORDER BY name",
+        )
+    };
+    assert_eq!(dated(&mut conn), ["dead true", "live -"]);
+    let revived = conn.batch_execute("UPDATE api_keys SET is_active = true WHERE name = 'dead'");
+    assert!(
+        revived
+            .expect_err("a revoked key is not made active again")
+            .to_string()
+            .contains("api_keys_revoked_is_inactive")
+    );
+
+    let source = FileBasedMigrations::from_path(migrations_dir()).expect("migrations dir");
+    revert_down_to(&mut conn, &source, MCP_VERSION);
+    run(&mut conn).expect("and forward again");
+    assert_eq!(dated(&mut conn), ["dead true", "live -"]);
+}
+
+/// Two live accounts never hold one directory identifier; a deleted one
+/// gives its own back. What was taken goes with its user or its group.
+#[test]
+fn a_directory_identifier_names_one_live_account() {
+    let db = ScratchDb::create("directory_id");
+    let mut conn = db.connect();
+    run(&mut conn).expect("migrate");
+    let (one, _) = seed_user_and_asset(&mut conn, "dir_a");
+    let (two, _) = seed_user_and_asset(&mut conn, "dir_b");
+    let give = |conn: &mut PgConnection, user: i32| {
+        conn.batch_execute(&format!(
+            "UPDATE users SET directory_id = 'guid-1' WHERE id = {user}"
+        ))
+    };
+    give(&mut conn, one).expect("the first one");
+    assert!(
+        give(&mut conn, two)
+            .expect_err("the second one")
+            .to_string()
+            .contains("users_directory_id_live")
+    );
+    conn.batch_execute(&format!(
+        "UPDATE users SET is_deleted = true, is_active = false WHERE id = {one}"
+    ))
+    .unwrap();
+    give(&mut conn, two).expect("once the first is deleted");
+
+    let group = id_of(
+        &mut conn,
+        "INSERT INTO vauban_groups (uuid, name) VALUES (gen_random_uuid(), 'dir') RETURNING id",
+    );
+    conn.batch_execute(&format!(
+        "INSERT INTO directory_group_holds (user_id, group_id, held_by) VALUES ({two}, {group}, 'x'); \
+         DELETE FROM vauban_groups WHERE id = {group}"
+    ))
+    .unwrap();
+    assert!(
+        text_rows(
+            &mut conn,
+            "SELECT held_by AS item FROM directory_group_holds"
+        )
+        .is_empty()
+    );
 }

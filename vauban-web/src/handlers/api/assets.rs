@@ -93,12 +93,14 @@ pub async fn list_assets(
             .await
             .map_err(|_| AppError::Authorization("User not found".to_string()))?;
 
+        drop(conn);
         let accessible_ids = crate::services::access::list_accessible_asset_ids(
             &state.access_client,
-            &mut conn,
+            &state.db_pool,
             user_internal_id,
         )
         .await?;
+        conn = crate::db::get_connection(&state.db_pool).await?;
         query = query.filter(crate::schema::assets::id.eq_any(accessible_ids));
     }
 

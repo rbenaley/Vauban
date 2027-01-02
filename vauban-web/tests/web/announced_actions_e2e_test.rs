@@ -22,7 +22,7 @@ use crate::fixtures::{
 use crate::web::mcp_rule_audit_e2e_test::{lines_once, post};
 
 /// Everything an administrator can change: one digest of these tables.
-const TABLES: [&str; 11] = [
+const TABLES: [&str; 13] = [
     "users",
     "vauban_groups",
     "user_groups",
@@ -34,6 +34,8 @@ const TABLES: [&str; 11] = [
     "secret_groups",
     "secret_access_rules",
     "api_keys",
+    "directory_account_holds",
+    "directory_group_holds",
 ];
 
 #[derive(QueryableByName)]
@@ -98,6 +100,30 @@ async fn actions(app: &TestApp) -> Vec<(&'static str, String, By, AuditEventType
         .first(&mut conn)
         .await
         .unwrap();
+    let hold = Uuid::new_v4();
+    let other_group = create_test_vauban_group(&mut conn, &unique_name("ann-held")).await;
+    diesel::sql_query(format!(
+        "UPDATE users SET locked_until = now() + interval '1 hour' WHERE id = {id}",
+        id = admin.user.id
+    ))
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    diesel::sql_query(format!(
+        "INSERT INTO directory_account_holds (uuid, username, login_name, held_by) \
+         VALUES ('{hold}', 'x', 'x', 'x')"
+    ))
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    diesel::sql_query(format!(
+        "INSERT INTO directory_group_holds (user_id, group_id, held_by) \
+         SELECT {}, id, 'x' FROM vauban_groups WHERE uuid = '{other_group}'",
+        admin.user.id
+    ))
+    .execute(&mut conn)
+    .await
+    .unwrap();
     let name = |n: &str| unique_name(n);
     let page = |fields: &[(&'static str, &str)]| {
         By::Page(fields.iter().map(|(k, v)| (*k, v.to_string())).collect())
@@ -200,8 +226,33 @@ async fn actions(app: &TestApp) -> Vec<(&'static str, String, By, AuditEventType
         (
             "API key issued",
             "/accounts/apikeys/create".into(),
-            page(&[("name", "announced"), ("scopes", "read")]),
+            page(&[
+                ("name", "announced"),
+                ("scopes", "read"),
+                ("expires_in_days", "30"),
+            ]),
             T::ApiKeyIssued,
+        ),
+        (
+            "account unlocked",
+            format!("/accounts/users/{}/unlock", admin.user.uuid),
+            page(&[]),
+            T::AccountUnlocked,
+        ),
+        (
+            "account allowed to the directory again",
+            format!("/accounts/users/directory/accounts/{hold}/allow"),
+            page(&[]),
+            T::DirectoryHoldReleased,
+        ),
+        (
+            "group allowed to the directory again",
+            format!(
+                "/accounts/users/directory/groups/{}/{other_group}/allow",
+                admin.user.uuid
+            ),
+            page(&[]),
+            T::DirectoryHoldReleased,
         ),
     ]
 }

@@ -312,14 +312,16 @@ pub async fn create_session(
     // `max_session_duration` is copied on the request even for a caller
     // who may bypass the access decision. A bypass caller with NO
     // matching rule gets no cap (there is no rule to take it from).
+    drop(conn);
     let access_result = crate::services::access::can_access_asset(
         &state.access_client,
-        &mut conn,
+        &state.db_pool,
         user_internal_id,
         asset_internal_id,
         protocol,
     )
     .await?;
+    let mut conn = crate::db::get_connection(&state.db_pool).await?;
 
     // Access rule enforcement: holders of sessions:bypass_access_rules
     // (superuser only by default) skip this check. Regular users and staff

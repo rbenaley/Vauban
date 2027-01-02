@@ -37,9 +37,10 @@ use shared::messages::{LdapBindOutcome, Message, Service};
 use shared::messages::LdapBindAndSearchOutcome;
 use vauban_auth::bind::{LdapRuntime, brokered_bind, brokered_bind_and_search};
 use vauban_auth::ldap::{
-    LDAP_INSUFFICIENT_ACCESS, LDAP_INVALID_CREDENTIALS, LDAP_SUCCESS, MAX_SEARCH_LDAP_MESSAGE,
-    PartialAttribute, SearchEntry, SearchFilter, encode_bind_response, encode_search_result_done,
-    encode_search_result_entry, parse_bind_request, parse_search_request, read_ldap_message,
+    DIRECTORY_ID_ATTRIBUTES, LDAP_INSUFFICIENT_ACCESS, LDAP_INVALID_CREDENTIALS, LDAP_SUCCESS,
+    MAX_SEARCH_LDAP_MESSAGE, PartialAttribute, RawAttribute, SearchEntry, SearchFilter,
+    encode_bind_response, encode_search_result_done, encode_search_result_entry,
+    encode_search_result_entry_raw, parse_bind_request, parse_search_request, read_ldap_message,
     read_ldap_message_max,
 };
 use vauban_auth::tls::build_client_config;
@@ -123,6 +124,10 @@ struct SearchDirectory {
     groups: Vec<(String, Vec<String>, Option<String>)>,
     range_on_member_of: bool,
     done_code: Option<i64>,
+    /// What the directory says when it is asked who the user is.
+    identity: Vec<RawAttribute>,
+    /// It never answers that question.
+    mute_on_identity: bool,
 }
 
 impl TestLdapServer {
@@ -214,9 +219,19 @@ fn handle_conn(
     }
 
     while let Ok(raw) = read_ldap_message_max(&mut tls, MAX_SEARCH_LDAP_MESSAGE) {
-        let Ok((sid, base, _subtree, filter, _attrs)) = parse_search_request(&raw) else {
+        let Ok((sid, base, _subtree, filter, attrs)) = parse_search_request(&raw) else {
             break;
         };
+        if attrs == DIRECTORY_ID_ATTRIBUTES {
+            if dir.mute_on_identity {
+                thread::sleep(Duration::from_secs(3));
+                break;
+            }
+            tls.write_all(&encode_search_result_entry_raw(sid, &base, &dir.identity))?;
+            tls.write_all(&encode_search_result_done(sid, LDAP_SUCCESS))?;
+            tls.flush()?;
+            continue;
+        }
         let done = dir.done_code.unwrap_or(LDAP_SUCCESS);
         if done != LDAP_SUCCESS {
             tls.write_all(&encode_search_result_done(sid, done))?;
@@ -438,7 +453,7 @@ fn ldap_bind_happy_path_returns_success() {
         server.addr.port(),
         auth_fd.as_raw_fd(),
     );
-    let outcome = brokered_bind(&auth_chan, &rt, "alice", "s3cret", |_| {});
+    let (outcome, _) = brokered_bind(&auth_chan, &rt, "alice", "s3cret", |_| {});
 
     assert_eq!(outcome, LdapBindOutcome::Success);
 }
@@ -463,7 +478,7 @@ fn ldap_bind_wrong_password_returns_invalid_credentials() {
         server.addr.port(),
         auth_fd.as_raw_fd(),
     );
-    let outcome = brokered_bind(&auth_chan, &rt, "alice", "wrong-password", |_| {});
+    let (outcome, _) = brokered_bind(&auth_chan, &rt, "alice", "wrong-password", |_| {});
 
     assert_eq!(outcome, LdapBindOutcome::InvalidCredentials);
 }
@@ -488,7 +503,7 @@ fn ldap_bind_unknown_user_returns_invalid_credentials() {
         server.addr.port(),
         auth_fd.as_raw_fd(),
     );
-    let outcome = brokered_bind(&auth_chan, &rt, "mallory", "whatever", |_| {});
+    let (outcome, _) = brokered_bind(&auth_chan, &rt, "mallory", "whatever", |_| {});
 
     assert_eq!(outcome, LdapBindOutcome::InvalidCredentials);
 }
@@ -506,7 +521,7 @@ fn ldap_bind_directory_unreachable_returns_unreachable() {
     );
 
     let rt = runtime(&pki.ca_pem, "localhost", 636, auth_fd.as_raw_fd());
-    let outcome = brokered_bind(&auth_chan, &rt, "alice", "s3cret", |_| {});
+    let (outcome, _) = brokered_bind(&auth_chan, &rt, "alice", "s3cret", |_| {});
 
     assert_eq!(outcome, LdapBindOutcome::Unreachable);
 }
@@ -519,7 +534,7 @@ fn ldap_bind_supervisor_refusal_returns_unreachable() {
     let _broker = TestBroker::start(broker_chan, broker_fd, BrokerBehavior::Refuse);
 
     let rt = runtime(&pki.ca_pem, "localhost", 636, auth_fd.as_raw_fd());
-    let outcome = brokered_bind(&auth_chan, &rt, "alice", "s3cret", |_| {});
+    let (outcome, _) = brokered_bind(&auth_chan, &rt, "alice", "s3cret", |_| {});
 
     assert_eq!(outcome, LdapBindOutcome::Unreachable);
 }
@@ -547,7 +562,7 @@ fn forged_ldap_ca_is_rejected() {
         server.addr.port(),
         auth_fd.as_raw_fd(),
     );
-    let outcome = brokered_bind(&auth_chan, &rt, "alice", "s3cret", |_| {});
+    let (outcome, _) = brokered_bind(&auth_chan, &rt, "alice", "s3cret", |_| {});
 
     assert_eq!(outcome, LdapBindOutcome::TlsError);
 }
@@ -573,7 +588,7 @@ fn ldap_bind_hostname_mismatch_returns_tls_error() {
         server.addr.port(),
         auth_fd.as_raw_fd(),
     );
-    let outcome = brokered_bind(&auth_chan, &rt, "alice", "s3cret", |_| {});
+    let (outcome, _) = brokered_bind(&auth_chan, &rt, "alice", "s3cret", |_| {});
 
     assert_eq!(outcome, LdapBindOutcome::TlsError);
 }
@@ -600,7 +615,7 @@ fn ldap_bind_missing_fd_does_not_block_and_fails_closed() {
         auth_fd.as_raw_fd(),
     );
     let started = Instant::now();
-    let outcome = brokered_bind(&auth_chan, &rt, "alice", "s3cret", |_| {});
+    let (outcome, _) = brokered_bind(&auth_chan, &rt, "alice", "s3cret", |_| {});
     let elapsed = started.elapsed();
 
     assert_eq!(outcome, LdapBindOutcome::Unreachable);
@@ -632,7 +647,7 @@ fn attack_comma_in_username_does_not_steer_bind_dn() {
         server.addr.port(),
         auth_fd.as_raw_fd(),
     );
-    let outcome = brokered_bind(&auth_chan, &rt, "alice,ou=admins", "s3cret", |_| {});
+    let (outcome, _) = brokered_bind(&auth_chan, &rt, "alice,ou=admins", "s3cret", |_| {});
 
     assert_eq!(outcome, LdapBindOutcome::InvalidCredentials);
     assert_eq!(
@@ -677,7 +692,63 @@ fn bind_and_search_helper(
         auth_fd.as_raw_fd(),
     );
     rt.resolve_plan = plan;
-    brokered_bind_and_search(&auth_chan, &rt, "alice", "s3cret", |_| {})
+    let (outcome, keys, _) = brokered_bind_and_search(&auth_chan, &rt, "alice", "s3cret", |_| {});
+    (outcome, keys)
+}
+
+/// Both ways of logging in bring who the directory says the user is; one
+/// that says nothing of it, or stops answering, still lets the user in.
+#[test]
+fn a_login_brings_the_identifier_the_directory_never_changes() {
+    let pki = generate_pki("localhost");
+    let dn = DN_TEMPLATE.replace("{username}", "alice");
+    let guid: RawAttribute = ("objectGUID".into(), vec![vec![0xab; 16]]);
+    for (identity, mute, want) in [
+        (vec![guid], false, Some(format!("guid:{}", "ab".repeat(16)))),
+        (vec![], false, None),
+        (vec![], true, None),
+    ] {
+        let dir = SearchDirectory {
+            identity,
+            mute_on_identity: mute,
+            ..SearchDirectory::default()
+        };
+        let creds = vec![(dn.clone(), "s3cret".to_string())];
+        let server = TestLdapServer::start_with_dir(&pki, creds, dir);
+        for with_search in [false, true] {
+            let (auth_chan, broker_chan) = IpcChannel::pair().unwrap();
+            let (auth_fd, broker_fd) = socketpair_for_fd_passing().unwrap();
+            let _broker = TestBroker::start(
+                broker_chan,
+                broker_fd,
+                BrokerBehavior::ConnectAndPass(server.addr),
+            );
+            let mut rt = runtime(
+                &pki.ca_pem,
+                "localhost",
+                server.addr.port(),
+                auth_fd.as_raw_fd(),
+            );
+            if mute {
+                rt.timeout = Duration::from_secs(1);
+            }
+            let id = if with_search {
+                let (outcome, _, id) =
+                    brokered_bind_and_search(&auth_chan, &rt, "alice", "s3cret", |_| {});
+                assert_eq!(outcome, LdapBindAndSearchOutcome::Complete);
+                id
+            } else {
+                let (outcome, id) = brokered_bind(&auth_chan, &rt, "alice", "s3cret", |_| {});
+                assert_eq!(outcome, LdapBindOutcome::Success);
+                id
+            };
+            assert_eq!(id, want, "mute: {mute}, with a search: {with_search}");
+            if mute {
+                // The server serves one connection at a time.
+                break;
+            }
+        }
+    }
 }
 
 #[test]
@@ -804,7 +875,7 @@ fn battle_parallel_bind_and_search() {
                 TestBroker::start(broker_chan, broker_fd, BrokerBehavior::ConnectAndPass(addr));
             let mut rt = runtime(&pki.ca_pem, "localhost", addr.port(), auth_fd.as_raw_fd());
             rt.resolve_plan = (*plan).clone();
-            let (outcome, keys) =
+            let (outcome, keys, _) =
                 brokered_bind_and_search(&auth_chan, &rt, "alice", "s3cret", |_| {});
             assert_eq!(outcome, LdapBindAndSearchOutcome::Complete);
             assert_eq!(keys, vec!["CN=Ops,DC=x".to_string()]);

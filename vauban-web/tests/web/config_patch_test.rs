@@ -318,7 +318,7 @@ fn test_flags_are_raised_for_the_pin_the_check_ran_against() {
         let calls: Vec<&str> = production
             .match_indices(helper)
             .map(|(at, _)| &production[at..(at + 120).min(production.len())])
-            .filter(|call| !call.contains("conn: &mut"))
+            .filter(|call| !call.contains("state: &AppState"))
             .collect();
         assert!(calls.len() >= 2, "{file}: {} call(s)", calls.len());
         for call in calls {

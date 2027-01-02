@@ -1,0 +1,67 @@
+{% extends "base.html" %}
+
+{% block title %}{{ title }} - {{ vauban.brand_name }}{% endblock %}
+
+{% macro rows(held, can_allow) %}
+<ul class="divide-y divide-gray-200 dark:divide-gray-700">
+    {% for row in held %}
+    <li class="px-4 py-4 sm:px-6">
+        <div class="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+            <div class="min-w-0">
+                <p class="text-sm font-medium text-gray-900 dark:text-white break-all">{{ row.name }}{% if let Some(detail) = row.detail %}<span class="font-normal text-gray-500 dark:text-gray-400"> &middot; {{ detail }}</span>{% endif %}</p>
+                <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">Taken by {{ row.held_by }} on {{ row.held_at }}</p>
+            </div>
+            {% if can_allow %}
+            <form method="post" action="{{ row.action }}" x-data="csrf" class="flex-shrink-0">
+                <input type="hidden" name="csrf_token" x-model="token" />
+                <button type="submit"
+                        aria-label="Allow again: {{ row.name }}{% if let Some(detail) = row.detail %} {{ detail }}{% endif %}"
+                        class="inline-flex items-center rounded-md border border-gray-300 dark:border-gray-600 bg-white dark:bg-gray-700 px-3 py-1.5 text-sm font-semibold text-gray-700 dark:text-gray-300 shadow-sm hover:bg-gray-50 dark:hover:bg-gray-600">
+                    Allow again
+                </button>
+            </form>
+            {% endif %}
+        </div>
+    </li>
+    {% endfor %}
+</ul>
+{% endmacro rows %}
+
+{% block content %}
+<div class="space-y-6">
+    <div class="md:flex md:items-center md:justify-between">
+        <div class="min-w-0 flex-1">
+            <h2 class="text-xl font-bold leading-7 text-gray-900 dark:text-white sm:text-2xl lg:text-3xl sm:tracking-tight">
+                Withheld from the directory
+            </h2>
+            <p class="mt-1 text-sm text-gray-500 dark:text-gray-400">
+                What an administrator took from a directory user. A login gives none of it back until it is allowed again here.
+            </p>
+        </div>
+        <div class="mt-4 flex md:ml-4 md:mt-0">
+            <a href="/accounts/users"
+               class="inline-flex items-center rounded-md border border-gray-300 dark:border-gray-600 bg-white dark:bg-gray-700 px-4 py-2 text-sm font-semibold text-gray-700 dark:text-gray-300 shadow-sm hover:bg-gray-50 dark:hover:bg-gray-600">
+                Back to users
+            </a>
+        </div>
+    </div>
+
+    <section class="bg-white dark:bg-gray-800 shadow rounded-lg" aria-labelledby="held-accounts">
+        <h3 id="held-accounts" class="px-4 py-5 sm:px-6 border-b border-gray-200 dark:border-gray-700 text-lg font-medium text-gray-900 dark:text-white">Deleted accounts</h3>
+        {% if accounts.is_empty() %}
+        <p class="px-4 py-12 sm:px-6 text-center text-sm text-gray-500 dark:text-gray-400">No directory account is withheld.</p>
+        {% else %}
+        {% call rows(accounts, can_allow_accounts) %}{% endcall %}
+        {% endif %}
+    </section>
+
+    <section class="bg-white dark:bg-gray-800 shadow rounded-lg" aria-labelledby="held-groups">
+        <h3 id="held-groups" class="px-4 py-5 sm:px-6 border-b border-gray-200 dark:border-gray-700 text-lg font-medium text-gray-900 dark:text-white">Groups</h3>
+        {% if groups.is_empty() %}
+        <p class="px-4 py-12 sm:px-6 text-center text-sm text-gray-500 dark:text-gray-400">No group is withheld.</p>
+        {% else %}
+        {% call rows(groups, can_allow_groups) %}{% endcall %}
+        {% endif %}
+    </section>
+</div>
+{% endblock %}

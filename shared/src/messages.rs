@@ -3487,11 +3487,14 @@ pub enum AuditEventType {
     /// An administrator decided about an engineering workstation: its
     /// request approved or rejected, or itself disabled, enabled, retired.
     WorkstationDecided,
+    /// An administrator let the directory give back what another had taken:
+    /// a deleted account, or a group of a user.
+    DirectoryHoldReleased,
 }
 
 impl AuditEventType {
     /// Number of variants. Pinned by `audit_event_type_count_is_pinned`.
-    pub const COUNT: usize = 100;
+    pub const COUNT: usize = 101;
 
     /// Every variant, for table-driven tests and drift checks.
     pub const ALL: [AuditEventType; Self::COUNT] = [
@@ -3595,6 +3598,7 @@ impl AuditEventType {
         AuditEventType::ApiKeyPurged,
         AuditEventType::RecordingDeleted,
         AuditEventType::WorkstationDecided,
+        AuditEventType::DirectoryHoldReleased,
     ];
 
     /// Coarse category, for log pivoting and the drift test. EXHAUSTIVE match
@@ -3638,7 +3642,8 @@ impl AuditEventType {
             | AuditEventType::PasswordChanged
             | AuditEventType::AccountLocked
             | AuditEventType::AccountUnlocked
-            | AuditEventType::ApiKeyPurged => "user",
+            | AuditEventType::ApiKeyPurged
+            | AuditEventType::DirectoryHoldReleased => "user",
             AuditEventType::AccessRuleCreated
             | AuditEventType::AccessRuleUpdated
             | AuditEventType::AccessRuleDeleted
@@ -3959,8 +3964,11 @@ pub enum Message {
     },
     VaultMfaVerifyResponse {
         request_id: u64,
-        /// true if the code is valid for the current or adjacent time step.
+        /// true if the code is the one of the current time step.
         valid: bool,
+        /// true if it is the one of the time step before: refused all the
+        /// same, and the user is told to wait for the next one.
+        expired: bool,
         error: Option<String>,
     },
 
@@ -4890,6 +4898,9 @@ pub enum Message {
     AuthLdapBindResponse {
         request_id: u64,
         outcome: LdapBindOutcome,
+        /// What the directory never changes of this user (`guid:` and the
+        /// `objectGUID`, `uuid:` and the `entryUUID`), when it says it.
+        directory_id: Option<String>,
     },
 
     /// Supervisor provisions the LDAP configuration + trust anchor to auth at
@@ -5151,6 +5162,8 @@ pub enum Message {
         request_id: u64,
         outcome: LdapBindAndSearchOutcome,
         group_keys: Vec<String>,
+        /// As in [`Message::AuthLdapBindResponse`].
+        directory_id: Option<String>,
     },
     /// Supervisor ships the raw mapping file to web **pre-seal**.
     ///
@@ -6100,7 +6113,7 @@ mod tests {
         // and ALL together when appending a variant (never reorder existing
         // ones -- bincode encodes the index).
         assert_eq!(AuditEventType::ALL.len(), AuditEventType::COUNT);
-        assert_eq!(AuditEventType::COUNT, 100);
+        assert_eq!(AuditEventType::COUNT, 101);
     }
 
     #[test]
@@ -6699,6 +6712,7 @@ mod tests {
             let msg = Message::AuthLdapBindResponse {
                 request_id: 702,
                 outcome,
+                directory_id: Some("guid:00".to_string()),
             };
             assert_eq!(msg.request_id(), Some(702));
 
@@ -6707,8 +6721,10 @@ mod tests {
             if let Message::AuthLdapBindResponse {
                 request_id,
                 outcome: got,
+                directory_id,
             } = deserialized
             {
+                assert_eq!(directory_id.as_deref(), Some("guid:00"));
                 assert_eq!(request_id, 702);
                 assert_eq!(got, outcome);
             } else {
@@ -7236,6 +7252,7 @@ mod tests {
             request_id: 7,
             outcome: LdapBindAndSearchOutcome::Complete,
             group_keys: vec!["CN=Ops,DC=x".to_string()],
+            directory_id: None,
         };
         let decoded: Message = deserialize(&serialize(&resp));
         match decoded {
@@ -7243,6 +7260,7 @@ mod tests {
                 request_id,
                 outcome,
                 group_keys,
+                directory_id: None,
             } => {
                 assert_eq!(request_id, 7);
                 assert_eq!(outcome, LdapBindAndSearchOutcome::Complete);
@@ -7889,6 +7907,7 @@ mod tests {
         // What left no trace before came last.
         assert_eq!(serialize(&AuditEventType::AuthSessionRevoked), vec![94]);
         assert_eq!(serialize(&AuditEventType::WorkstationDecided), vec![99]);
+        assert_eq!(serialize(&AuditEventType::DirectoryHoldReleased), vec![100]);
         assert_eq!(AuditEventType::DbMandateIssued.category(), "session");
         assert_eq!(AuditEventType::DbMandateRevoked.category(), "session");
     }
@@ -8508,6 +8527,7 @@ mod tests {
         let msg = Message::VaultMfaVerifyResponse {
             request_id: 930,
             valid: true,
+            expired: false,
             error: None,
         };
         assert_eq!(msg.request_id(), Some(930));
@@ -8583,6 +8603,7 @@ mod tests {
             Message::VaultMfaVerifyResponse {
                 request_id: 4,
                 valid: true,
+                expired: false,
                 error: None,
             },
             Message::VaultMfaGetSecret {

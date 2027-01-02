@@ -27,7 +27,7 @@ tower-http = { version = "0.6", features = ["cors", "timeout", "trace", "compres
 # Database
 diesel = { version = "2.3", features = ["postgres", "uuid", "chrono", "serde_json", "network-address", "64-column-tables"] }
 diesel-async = { version = "0.7", features = ["postgres", "deadpool"] }
-deadpool = { version = "0.12", features = ["managed"] }
+deadpool = { version = "0.12", features = ["managed", "rt_tokio_1"] }
 
 # Templates
 askama = { version = "0.15", features = ["serde_json"] }

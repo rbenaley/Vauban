@@ -16,6 +16,8 @@ pub struct UserListItem {
     pub is_staff: bool,
     pub is_superuser: bool,
     pub last_login: Option<String>,
+    /// The end of the lock, while there is one.
+    pub locked_until: Option<String>,
 }
 
 /// Pagination information.
@@ -268,6 +270,7 @@ mod tests {
             is_staff: false,
             is_superuser: false,
             last_login: Some("2026-01-03 10:00:00".to_string()),
+            locked_until: None,
         };
         assert_eq!(user.username, "testuser");
         assert!(user.mfa_enabled);
@@ -287,6 +290,7 @@ mod tests {
             is_staff: true,
             is_superuser: false,
             last_login: None,
+            locked_until: None,
         };
         assert!(user.full_name.is_none());
         assert!(user.last_login.is_none());
@@ -306,6 +310,7 @@ mod tests {
             is_staff: true,
             is_superuser: true,
             last_login: Some("2026-01-03 09:00:00".to_string()),
+            locked_until: None,
         };
         assert!(user.is_superuser);
         assert!(user.is_staff);
@@ -324,6 +329,7 @@ mod tests {
             is_staff: false,
             is_superuser: false,
             last_login: None,
+            locked_until: None,
         };
         let cloned = user.clone();
         assert_eq!(user.uuid, cloned.uuid);
@@ -364,6 +370,7 @@ mod tests {
                 is_staff: false,
                 is_superuser: false,
                 last_login: None,
+                locked_until: None,
             }],
             search: None,
             status_filter: None,

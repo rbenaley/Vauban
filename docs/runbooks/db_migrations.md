@@ -180,3 +180,14 @@ it. Restore the backup instead.
   printed a warning and skipped database provisioning. Start
   PostgreSQL, then run the `su -m postgres -c "... migrate ..."`
   command shown above.
+
+## Upgrading past 1.0.0-rc.1
+
+`20261229090000_accounts_and_directory` adds `api_keys.revoked_at`,
+`users.directory_id` and the tables of what is withheld from the directory. A
+key already inactive counts as revoked at the upgrade: it stays listed 90 days
+more. Keys revoked before the upgrade do not work again when their account is
+opened again.
+
+Reverting it forgets what administrators took: the directory gives it back at
+the next login.

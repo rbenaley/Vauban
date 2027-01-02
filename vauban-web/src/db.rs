@@ -24,15 +24,44 @@ pub type DbPool = Pool<AsyncPgConnection>;
 /// Database connection type (pooled async connection).
 pub type DbConnection = Object<AsyncPgConnection>;
 
+/// Longest wait for a free connection. Past it the caller is told that the
+/// database is busy, instead of waiting for requests that wait for it.
+pub const POOL_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Longest run of one statement, in milliseconds: a row somebody keeps
+/// locked must not hold every connection. A page waits 30 s at most.
+const STATEMENT_TIMEOUT_MS: u32 = 20_000;
+
+/// Connections whose statements end by themselves. A limit the operator gave
+/// (in the URL, or to the role) is kept.
+fn manager(url: &str) -> AsyncDieselConnectionManager<AsyncPgConnection> {
+    use diesel_async::{AsyncConnection, RunQueryDsl};
+    let mut config = diesel_async::pooled_connection::ManagerConfig::default();
+    config.custom_setup = Box::new(|url| {
+        Box::pin(async move {
+            let mut conn = AsyncPgConnection::establish(url).await?;
+            diesel::sql_query(
+                "SELECT set_config('statement_timeout', $1, false) \
+                 WHERE current_setting('statement_timeout') = '0'",
+            )
+            .bind::<diesel::sql_types::Text, _>(STATEMENT_TIMEOUT_MS.to_string())
+            .execute(&mut conn)
+            .await
+            .map_err(diesel::result::ConnectionError::CouldntSetupConfiguration)?;
+            Ok(conn)
+        })
+    });
+    AsyncDieselConnectionManager::new_with_config(url, config)
+}
+
 /// Create a new database connection pool.
 ///
 /// This creates an async pool using deadpool-diesel.
 /// No background threads are spawned, making it Capsicum-compatible.
 pub async fn create_pool(config: &Config) -> AppResult<DbPool> {
-    let manager =
-        AsyncDieselConnectionManager::<AsyncPgConnection>::new(config.database.url.expose_secret());
-
-    let pool = Pool::builder(manager)
+    let pool = Pool::builder(manager(config.database.url.expose_secret()))
+        .runtime(deadpool::Runtime::Tokio1)
+        .wait_timeout(Some(POOL_WAIT))
         .max_size(config.database.max_connections as usize)
         .build()
         .map_err(|e| AppError::Config(format!("Failed to create database pool: {}", e)))?;
@@ -56,12 +85,11 @@ pub async fn create_pool(config: &Config) -> AppResult<DbPool> {
 /// # Errors
 /// Returns an error if the pool cannot be created or if any connection fails validation.
 pub async fn create_pool_sandboxed(config: &Config) -> AppResult<DbPool> {
-    let manager =
-        AsyncDieselConnectionManager::<AsyncPgConnection>::new(config.database.url.expose_secret());
-
     let pool_size = config.database.max_connections as usize;
 
-    let pool = Pool::builder(manager)
+    let pool = Pool::builder(manager(config.database.url.expose_secret()))
+        .runtime(deadpool::Runtime::Tokio1)
+        .wait_timeout(Some(POOL_WAIT))
         .max_size(pool_size)
         .build()
         .map_err(|e| {
@@ -146,9 +174,18 @@ pub fn like_contains(input: &str) -> String {
 ///
 /// Returns an error that can be handled by the caller.
 pub async fn get_connection(pool: &DbPool) -> AppResult<DbConnection> {
-    pool.get().await.map_err(|e| {
-        AppError::Internal(anyhow::anyhow!("Failed to get database connection: {}", e))
-    })
+    pool.get().await.map_err(unavailable)
+}
+
+/// Shown when no connection is free in time, or none can be made.
+const DATABASE_BUSY: &str = "The database is busy or away. Please try again in a moment.";
+
+fn unavailable(error: diesel_async::pooled_connection::deadpool::PoolError) -> AppError {
+    let (category, detail) = classify_pool_error(&error);
+    AppError::Unavailable {
+        sentence: DATABASE_BUSY,
+        cause: format!("database {category}: {detail}"),
+    }
 }
 
 /// Get a connection from the pool, or trigger shutdown if connection is lost (sandbox mode).
@@ -161,13 +198,17 @@ pub async fn get_connection(pool: &DbPool) -> AppResult<DbConnection> {
 /// Uses structured pattern matching on `PoolError` variants instead of
 /// fragile string-based error detection.
 ///
-/// Returns `Err` if the connection cannot be obtained and shutdown was triggered.
+/// A connection that is only long to come back stops nothing: every other
+/// one still works, and a restart would cut everybody's sessions.
+///
+/// Returns `Err` if the connection cannot be obtained.
 pub async fn get_connection_or_shutdown(
     pool: &DbPool,
     server_handle: Option<&axum_server::Handle<std::net::SocketAddr>>,
 ) -> Result<DbConnection, crate::error::AppError> {
     match pool.get().await {
         Ok(conn) => Ok(conn),
+        Err(e) if is_a_mere_wait(&e) => Err(unavailable(e)),
         Err(e) => {
             // Classify errors structurally instead of string matching.
             let (category, detail) = classify_pool_error(&e);
@@ -188,6 +229,12 @@ pub async fn get_connection_or_shutdown(
             )))
         }
     }
+}
+
+/// Whether the pool is whole, and only all taken.
+fn is_a_mere_wait(error: &diesel_async::pooled_connection::deadpool::PoolError) -> bool {
+    use deadpool::managed::{PoolError, TimeoutType};
+    matches!(error, PoolError::Timeout(TimeoutType::Wait))
 }
 
 /// Classify a pool error into a human-readable category and detail message.
@@ -278,6 +325,75 @@ mod tests {
                 Box::new("connection reset by peer".to_string()),
             ),
         ))
+    }
+
+    /// Only a connection that is gone asks for a restart.
+    #[test]
+    fn a_wait_stops_nothing() {
+        assert!(is_a_mere_wait(&PoolError::Timeout(TimeoutType::Wait)));
+        for lost in [
+            PoolError::Timeout(TimeoutType::Create),
+            PoolError::Timeout(TimeoutType::Recycle),
+            PoolError::Closed,
+            make_connection_error("Connection refused"),
+            make_query_error(),
+        ] {
+            assert!(!is_a_mere_wait(&lost), "{lost:?}");
+        }
+    }
+
+    fn two_connections() -> Config {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../config");
+        let mut config = Config::load_with_environment(dir, crate::config::Environment::Testing)
+            .expect("config");
+        config.database.max_connections = 2;
+        config
+    }
+
+    /// Every connection taken: the next request is answered, and the ones
+    /// that hold them go on.
+    #[tokio::test]
+    async fn battle_requests_beyond_the_pool_are_answered() {
+        let pool = create_pool(&two_connections()).await.expect("pool");
+        let held = (
+            get_connection(&pool).await.expect("first"),
+            get_connection(&pool).await.expect("second"),
+        );
+        let asked = std::time::Instant::now();
+        let refused = get_connection_or_shutdown(&pool, None).await;
+        assert!(matches!(refused, Err(AppError::Unavailable { .. })));
+        assert!(asked.elapsed() < POOL_WAIT * 2);
+        drop(held);
+        assert!(get_connection(&pool).await.is_ok());
+    }
+
+    /// A statement ends by itself; a limit of the operator is kept.
+    #[tokio::test]
+    async fn every_connection_limits_its_statements() {
+        use diesel_async::RunQueryDsl;
+        #[derive(diesel::QueryableByName)]
+        struct Shown {
+            #[diesel(sql_type = diesel::sql_types::Text)]
+            shown: String,
+        }
+        let config = two_connections();
+        let url = config.database.url.expose_secret();
+        for (url, want) in [
+            (url.to_string(), "20s"),
+            (format!("{url}?options=-cstatement_timeout%3D1000"), "1s"),
+        ] {
+            let pool = Pool::builder(manager(&url))
+                .max_size(1)
+                .build()
+                .expect("pool");
+            let mut conn = pool.get().await.expect("connection");
+            let row: Shown =
+                diesel::sql_query("SELECT current_setting('statement_timeout') AS shown")
+                    .get_result(&mut conn)
+                    .await
+                    .expect("shown");
+            assert_eq!(row.shown, want);
+        }
     }
 
     #[test]

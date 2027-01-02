@@ -29,6 +29,8 @@ pub struct ApiKey {
     pub expires_at: Option<DateTime<Utc>>,
     pub is_active: bool,
     pub created_at: DateTime<Utc>,
+    /// When it was revoked. It never works again after that.
+    pub revoked_at: Option<DateTime<Utc>>,
 }
 
 /// New API key for insertion.
@@ -279,6 +281,7 @@ mod tests {
             expires_at: None,
             is_active: true,
             created_at: Utc::now(),
+            revoked_at: None,
         };
 
         let scopes = key.scopes_vec();
@@ -300,6 +303,7 @@ mod tests {
             expires_at: None,
             is_active: true,
             created_at: Utc::now(),
+            revoked_at: None,
         };
 
         assert!(key.has_scope("read"));
@@ -322,6 +326,7 @@ mod tests {
             expires_at: None,
             is_active: true,
             created_at: Utc::now(),
+            revoked_at: None,
         };
 
         assert!(key.is_valid());
@@ -342,6 +347,7 @@ mod tests {
             expires_at: None,
             is_active: false,
             created_at: Utc::now(),
+            revoked_at: None,
         };
 
         assert!(!key.is_valid());
@@ -362,6 +368,7 @@ mod tests {
             expires_at: Some(Utc::now() - chrono::Duration::hours(1)),
             is_active: true,
             created_at: Utc::now(),
+            revoked_at: None,
         };
 
         assert!(key.is_expired());
@@ -386,6 +393,7 @@ mod tests {
             expires_at: None,
             is_active: true,
             created_at: Utc::now(),
+            revoked_at: None,
         };
 
         assert_eq!(key.last_used_display(), "Never used");
@@ -459,6 +467,7 @@ mod tests {
             expires_at: None,
             is_active: true,
             created_at: Utc::now(),
+            revoked_at: None,
         }
     }
 

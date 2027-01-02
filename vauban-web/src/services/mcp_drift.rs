@@ -769,13 +769,6 @@ const SANCTION_WAITS: [std::time::Duration; 3] = [
     std::time::Duration::from_secs(3),
 ];
 
-/// A name given back by a deleted account: it ends with `suffix` and fits its
-/// column of `max` characters, or the deletion itself would be refused.
-fn retired(name: &str, suffix: &str, max: usize) -> String {
-    let kept = max.saturating_sub(suffix.chars().count());
-    name.chars().take(kept).chain(suffix.chars()).collect()
-}
-
 /// Whether the step of a sanction may have been made, or could not be asked:
 /// the database is away.
 fn is_away(error: &CheckError) -> bool {
@@ -950,7 +943,7 @@ async fn apply_revoke_opener_key(state: &AppState, session: &ProxySession, user_
                         .filter(api_keys::uuid.eq(key_uuid))
                         .filter(api_keys::is_active.eq(true)),
                 )
-                .set(api_keys::is_active.eq(false))
+                .set(crate::services::api_key_lifecycle::revoked_now())
                 .execute(c)
                 .await?;
                 if updated == 0 {
@@ -1071,8 +1064,16 @@ async fn apply_soft_delete_user(state: &AppState, session: &ProxySession, user_u
                         users::is_active.eq(false),
                         users::deleted_at.eq(now),
                         users::updated_at.eq(now),
-                        users::username.eq(retired(&current_username, &suffix, 150)),
-                        users::email.eq(retired(&current_email, &suffix, 255)),
+                        users::username.eq(crate::services::accounts::retired(
+                            &current_username,
+                            &suffix,
+                            150,
+                        )),
+                        users::email.eq(crate::services::accounts::retired(
+                            &current_email,
+                            &suffix,
+                            255,
+                        )),
                     ))
                     .execute(c)
                     .await

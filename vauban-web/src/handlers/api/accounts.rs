@@ -5,6 +5,8 @@ use ::uuid::Uuid;
 use axum::{
     Json,
     extract::{Path, Query, State},
+    http::StatusCode,
+    response::{IntoResponse, Response},
 };
 use diesel::prelude::*;
 use diesel_async::RunQueryDsl;
@@ -221,7 +223,7 @@ pub async fn update_user(
     perms: PermissionContext,
     Path(user_uuid_str): Path<String>,
     ApiJson(request): ApiJson<UpdateUserRequest>,
-) -> AppResult<Json<UserDto>> {
+) -> AppResult<Response> {
     use crate::services::role_invariants::{
         ChangeIntent, CheckError, RoleSnapshot, check_last_active_superuser, check_self_change,
         check_superuser_target_edit, run_serializable,
@@ -456,22 +458,22 @@ pub async fn update_user(
     // Trigger side effects on is_active change (SEC-07). Same rationale
     // as `update_user_web`: best-effort, post-commit, kept out of the
     // SERIALIZABLE tx to bound its lock window.
-    if let Some(new_active) = new_is_active {
-        if old_is_active && !new_active {
-            crate::handlers::web::deactivate_user(
-                &state,
-                target_user_id,
-                &user_uuid_str,
-                "account_deactivated",
-                closer,
-            )
-            .await;
-        } else if !old_is_active && new_active {
-            crate::handlers::web::reactivate_user(&state, target_user_id).await;
+    if old_is_active && new_is_active == Some(false) {
+        let finished = crate::handlers::web::deactivate_user(
+            &state,
+            target_user_id,
+            &user_uuid_str,
+            "account_deactivated",
+            closer,
+        )
+        .await;
+        if !finished {
+            // Made, and not finished: what it still owes goes on.
+            return Ok((StatusCode::ACCEPTED, Json(updated_user.to_dto())).into_response());
         }
     }
 
-    Ok(Json(updated_user.to_dto()))
+    Ok(Json(updated_user.to_dto()).into_response())
 }
 
 #[cfg(test)]

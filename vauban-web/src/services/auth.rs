@@ -124,9 +124,44 @@ pub enum TotpVerification {
     /// later) has already been consumed by the same user. Refused per
     /// RFC 6238 §5.2.
     Replayed,
+    /// Code of the window just before: it came too late.
+    Expired,
     /// Code does not match the current window, the secret is malformed, or
     /// the format is invalid.
     Invalid,
+}
+
+/// What a TOTP code is, its use aside.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TotpCheck {
+    /// The code of the current 30 seconds.
+    Valid,
+    /// The code of the 30 seconds before: refused.
+    Expired,
+    Wrong,
+}
+
+/// Shown when a code is refused, by reason.
+pub const CODE_WRONG: &str = "Invalid verification code. Please try again.";
+pub const CODE_EXPIRED: &str =
+    "This code has expired. Wait for the next one in your application, then enter it.";
+pub const CODE_REPLAYED: &str =
+    "This code has already been used. Wait for the next one in your application, then enter it.";
+
+/// Check a code against the secret of an account, in the vault when the
+/// secret is encrypted there. `Err`: the vault is away.
+pub async fn check_totp(
+    vault: Option<&crate::ipc::VaultCryptoClient>,
+    secret: &str,
+    code: &str,
+) -> Result<TotpCheck, AppError> {
+    if !is_encrypted_mfa_secret(secret) {
+        return Ok(AuthService::check_totp(secret, code));
+    }
+    match vault {
+        Some(vault) => vault.mfa_check(secret, code).await,
+        None => Err(AppError::Ipc("no vault to check a code".to_string())),
+    }
 }
 
 /// JWT claims.
@@ -339,10 +374,15 @@ impl AuthService {
     ///
     /// Checks the code against the current 30-second window only (no tolerance).
     pub fn verify_totp(secret: &str, code: &str) -> bool {
+        Self::check_totp(secret, code) == TotpCheck::Valid
+    }
+
+    /// As [`Self::verify_totp`], and tells a code that came too late.
+    pub fn check_totp(secret: &str, code: &str) -> TotpCheck {
         let secret_obj = TotpSecret::Encoded(secret.to_string());
         let secret_bytes = match secret_obj.to_bytes() {
             Ok(bytes) => bytes,
-            Err(_) => return false,
+            Err(_) => return TotpCheck::Wrong,
         };
 
         let totp = match TOTP::new(
@@ -355,10 +395,16 @@ impl AuthService {
             String::new(), // account_name not needed for verification
         ) {
             Ok(t) => t,
-            Err(_) => return false,
+            Err(_) => return TotpCheck::Wrong,
         };
 
-        totp.check_current(code).unwrap_or(false)
+        if totp.check_current(code).unwrap_or(false) {
+            TotpCheck::Valid
+        } else if shared::totp::is_previous_code(|at| totp.check(code, at)) {
+            TotpCheck::Expired
+        } else {
+            TotpCheck::Wrong
+        }
     }
 
     /// Verify a TOTP code AND classify it for replay protection.
@@ -380,8 +426,10 @@ impl AuthService {
         code: &str,
         last_used_window: Option<i64>,
     ) -> TotpVerification {
-        if !Self::verify_totp(secret, code) {
-            return TotpVerification::Invalid;
+        match Self::check_totp(secret, code) {
+            TotpCheck::Valid => {}
+            TotpCheck::Expired => return TotpVerification::Expired,
+            TotpCheck::Wrong => return TotpVerification::Invalid,
         }
         let now = chrono::Utc::now().timestamp();
         let window = now / (TOTP_STEP as i64);

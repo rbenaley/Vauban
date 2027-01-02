@@ -2,6 +2,7 @@
 use super::rule_form::named_texts;
 use super::*;
 use crate::services::announced::Announced;
+use crate::services::directory_holds;
 use crate::services::mcp_lost_answer::Fate;
 use crate::services::mcp_rule_audit::{
     GROUP_DELETION_UNKNOWN, GroupDeletion, GroupJoin, RuleChange, announce_group_join,
@@ -896,6 +897,23 @@ pub async fn add_group_member_web(
     }
     match added {
         Ok(_) => {
+            // Given by an administrator: the directory may give it too.
+            let owned = state.clone();
+            let group_id = group_info.id;
+            crate::services::mcp_persist::done_or_carried_on(
+                "group allowed to the directory again",
+                move || {
+                    let state = owned.clone();
+                    async move {
+                        let mut conn = state.db_pool.get().await.map_err(|e| e.to_string())?;
+                        directory_holds::release_group(&mut conn, user_id, group_id)
+                            .await
+                            .map(|_| ())
+                            .map_err(|e| e.to_string())
+                    }
+                },
+            )
+            .await;
             // A new group brings its rules: the MCP Allow intersection of
             // the member's open visits can only shrink, never widen.
             crate::services::mcp_recheck::notify_policy_changed(
@@ -1055,6 +1073,22 @@ pub async fn remove_group_member_web(
         actor: &auth_user.uuid,
     };
     let leaving = RuleChange::group_leave(&leaving);
+    // Before the removal: a directory login between the two would give the
+    // group back.
+    let held = async {
+        let mut conn = state.db_pool.get().await.map_err(|e| e.to_string())?;
+        directory_holds::hold_group(&mut conn, user_id, group_info.id, &auth_user.username)
+            .await
+            .map_err(|e| e.to_string())
+    };
+    if let Err(e) = held.await {
+        tracing::error!(error = %e, "group removal not kept from the directory: not made");
+        return htmx_or_flash_redirect(
+            &headers,
+            flash.error("Failed to remove member. Please try again."),
+            &format!("/accounts/groups/{group_uuid_str}"),
+        );
+    }
     if let Err(said) = leaving.announce(&state).await {
         return htmx_or_flash_redirect(
             &headers,

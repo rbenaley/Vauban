@@ -691,8 +691,10 @@ fn every_password_write_site_revokes_sessions() {
 #[test]
 fn session_revocation_seam_is_fail_loud_and_single_sourced() {
     assert!(
-        SESSION_REVOCATION_SRC.contains("sessions NOT revoked"),
-        "revoke_auth_sessions must log an error when the DB pool is unavailable"
+        SESSION_REVOCATION_SRC.contains("done_or_carried_on(\"revocation of login sessions\"")
+            && !SESSION_REVOCATION_SRC.contains("unwrap_or(0)")
+            && !SESSION_REVOCATION_SRC.contains("unwrap_or_default"),
+        "a refused revocation is tried again and told, never taken for done"
     );
     assert!(
         SESSION_REVOCATION_SRC.contains("force_logout_oob("),

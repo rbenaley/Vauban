@@ -2254,6 +2254,19 @@ async fn create_app(state: AppState) -> Result<Router, AppError> {
         )
         .route("/{uuid}/edit", get(handlers::web::user_edit_form))
         .route("/{uuid}/delete", post(handlers::web::delete_user_web))
+        .route("/{uuid}/unlock", post(handlers::web::unlock_user_web))
+        .route(
+            "/directory",
+            get(handlers::web::directory_holds::directory_holds_page),
+        )
+        .route(
+            "/directory/accounts/{hold}/allow",
+            post(handlers::web::directory_holds::allow_directory_account),
+        )
+        .route(
+            "/directory/groups/{user}/{group}/allow",
+            post(handlers::web::directory_holds::allow_directory_group),
+        )
         .route(
             "/{uuid}",
             get(handlers::web::user_detail).post(handlers::web::update_user_web),

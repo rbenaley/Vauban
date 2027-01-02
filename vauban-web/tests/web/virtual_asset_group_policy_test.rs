@@ -105,7 +105,7 @@ async fn p20_dynamic_property_new_asset_visible_via_virtual_rule() {
 
     let before = access::list_accessible_asset_ids(
         &app._access_service.access_client,
-        &mut conn,
+        &app.db_pool,
         user.user.id,
     )
     .await
@@ -118,7 +118,7 @@ async fn p20_dynamic_property_new_asset_visible_via_virtual_rule() {
 
     let after = access::list_accessible_asset_ids(
         &app._access_service.access_client,
-        &mut conn,
+        &app.db_pool,
         user.user.id,
     )
     .await
@@ -158,7 +158,7 @@ async fn p21_soft_delete_evicts_asset_from_virtual_rule() {
 
     let visible_before = access::list_accessible_asset_ids(
         &app._access_service.access_client,
-        &mut conn,
+        &app.db_pool,
         user.user.id,
     )
     .await
@@ -179,7 +179,7 @@ async fn p21_soft_delete_evicts_asset_from_virtual_rule() {
 
     let visible_after = access::list_accessible_asset_ids(
         &app._access_service.access_client,
-        &mut conn,
+        &app.db_pool,
         user.user.id,
     )
     .await
@@ -229,7 +229,7 @@ async fn p22_protocol_filter_excludes_rdp_assets() {
 
     let visible = access::list_accessible_asset_ids(
         &app._access_service.access_client,
-        &mut conn,
+        &app.db_pool,
         user.user.id,
     )
     .await
@@ -274,7 +274,7 @@ async fn p23_inactive_virtual_rule_returns_empty() {
 
     let visible = access::list_accessible_asset_ids(
         &app._access_service.access_client,
-        &mut conn,
+        &app.db_pool,
         user.user.id,
     )
     .await
@@ -318,7 +318,7 @@ async fn p24_expired_virtual_rule_returns_empty() {
 
     let visible = access::list_accessible_asset_ids(
         &app._access_service.access_client,
-        &mut conn,
+        &app.db_pool,
         user.user.id,
     )
     .await
@@ -359,7 +359,7 @@ async fn p25_or_aggregation_mfa_and_approval() {
 
     let result = access::can_access_asset(
         &app._access_service.access_client,
-        &mut conn,
+        &app.db_pool,
         user.user.id,
         asset_id,
         "ssh",
@@ -425,7 +425,7 @@ async fn p26_min_aggregation_on_session_duration() {
 
     let result = access::can_access_asset(
         &app._access_service.access_client,
-        &mut conn,
+        &app.db_pool,
         user.user.id,
         asset_id,
         "ssh",
@@ -473,7 +473,7 @@ async fn p27_inactive_static_overlap_does_not_block_virtual() {
 
     let result = access::can_access_asset(
         &app._access_service.access_client,
-        &mut conn,
+        &app.db_pool,
         user.user.id,
         asset_id,
         "ssh",
@@ -509,7 +509,7 @@ async fn p28_orphan_asset_covered_by_virtual_rule() {
     // List path
     let visible = access::list_accessible_asset_ids(
         &app._access_service.access_client,
-        &mut conn,
+        &app.db_pool,
         user.user.id,
     )
     .await
@@ -522,7 +522,7 @@ async fn p28_orphan_asset_covered_by_virtual_rule() {
     // Per-asset path
     let result = access::can_access_asset(
         &app._access_service.access_client,
-        &mut conn,
+        &app.db_pool,
         user.user.id,
         orphan_id,
         "ssh",
@@ -563,14 +563,14 @@ async fn p29_user_group_isolation_for_virtual_rules() {
 
     let visible_a = access::list_accessible_asset_ids(
         &app._access_service.access_client,
-        &mut conn,
+        &app.db_pool,
         user_a.user.id,
     )
     .await
     .expect("list a");
     let visible_b = access::list_accessible_asset_ids(
         &app._access_service.access_client,
-        &mut conn,
+        &app.db_pool,
         user_b.user.id,
     )
     .await
@@ -629,7 +629,7 @@ async fn p30_accessguard_parity_for_virtual_rule() {
 
     for (asset_id, asset_uuid, protocol) in [(ssh_id, ssh_uuid, "ssh"), (rdp_id, rdp_uuid, "rdp")] {
         let web_decision =
-            access::can_access_asset(client, &mut conn, user.user.id, asset_id, protocol)
+            access::can_access_asset(client, &app.db_pool, user.user.id, asset_id, protocol)
                 .await
                 .expect("web can_access_asset");
 

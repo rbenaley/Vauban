@@ -171,13 +171,16 @@ pub async fn list_vault_secrets(
 
     let user_internal_id = resolve_user_internal_id(&mut conn, &user.uuid).await?;
 
+    drop(conn);
+
     let accessible_ids = crate::services::secret_access::list_accessible_secret_ids(
         &state.access_client,
-        &mut conn,
+        &state.db_pool,
         user_internal_id,
         source_asset.id,
     )
     .await?;
+    let mut conn = crate::db::get_connection(&state.db_pool).await?;
 
     let rows: Vec<VaultSecret> = vault_secrets::table
         .filter(vault_secrets::id.eq_any(accessible_ids))
