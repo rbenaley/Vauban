@@ -214,6 +214,7 @@ fn proxy_iacs_never_binds_a_tcp_listener() {
         ("ipc.rs", PROXY_IPC),
         ("upstream.rs", PROXY_UPSTREAM),
     ] {
+        let src = src.split("#[cfg(test)]").next().unwrap();
         assert!(
             !src.contains("TcpListener::bind"),
             "vauban-proxy-iacs/src/{} MUST NOT call TcpListener::bind. \

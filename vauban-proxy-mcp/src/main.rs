@@ -98,10 +98,7 @@ use axum::{
     routing::post,
 };
 use data_pipe::{DataLoopPoll, McpIngress};
-use fd_passing::{
-    FdPassingState, PendingConnections, claim_pending_wait, owned_fd_to_tcp_stream,
-    receive_fd_with_retry,
-};
+use fd_passing::{FdPassingState, PendingConnections, claim_pending_wait, owned_fd_to_tcp_stream};
 use hitl_requests::handle_mcp_hitl_decision;
 use mcp_recording::RecordingLeaseReq;
 use serde_json::{Value, json};
@@ -5620,14 +5617,20 @@ async fn supervisor_control_loop(
                 }
             }
             Ok(Message::TcpConnectResponse {
+                request_id,
                 session_id,
                 success,
                 error,
-                ..
             }) => {
                 if success {
                     if let Some(ref fp) = fd_passing {
-                        match receive_fd_with_retry(fp.socket_fd, 10, 50).await {
+                        match shared::correlated_ipc::await_fd_of(
+                            fp.socket_fd,
+                            request_id,
+                            shared::correlated_ipc::FD_WITHIN,
+                        )
+                        .await
+                        {
                             Ok(fd) => {
                                 debug!(
                                     session_id = %session_id,
@@ -5675,10 +5678,14 @@ async fn supervisor_control_loop(
                     // Always consume the FD (even with no live requester) so it
                     // cannot shift onto the next brokered TCP / recording FD.
                     let file_result = if let Some(ref fp) = fd_passing {
-                        receive_fd_with_retry(fp.socket_fd, 10, 50)
-                            .await
-                            .map(File::from)
-                            .map_err(|e| e.to_string())
+                        shared::correlated_ipc::await_fd_of(
+                            fp.socket_fd,
+                            request_id,
+                            shared::correlated_ipc::FD_WITHIN,
+                        )
+                        .await
+                        .map(File::from)
+                        .map_err(|e| e.to_string())
                     } else {
                         Err("FD passing is not configured".to_string())
                     };

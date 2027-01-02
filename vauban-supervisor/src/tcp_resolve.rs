@@ -77,47 +77,6 @@ pub fn connect_within(
     })
 }
 
-/// Connect to the first accepted address that accepts a TCP handshake.
-pub fn connect_first_reachable(
-    addrs: &[SocketAddr],
-    timeout: Duration,
-    mut decide: impl FnMut(SocketAddr) -> AddrDecision,
-) -> Result<(TcpStream, SocketAddr), ConnectAllError> {
-    let mut last_io: Option<(SocketAddr, io::Error)> = None;
-    let mut last_skip: Option<String> = None;
-    let mut attempted = 0usize;
-    for &addr in addrs {
-        match decide(addr) {
-            AddrDecision::Skip(reason) => {
-                last_skip = Some(reason);
-                continue;
-            }
-            AddrDecision::Accept => {}
-        }
-        attempted += 1;
-        match TcpStream::connect_timeout(&addr, timeout) {
-            Ok(stream) => return Ok((stream, addr)),
-            Err(e) => last_io = Some((addr, e)),
-        }
-    }
-    if attempted == 0 {
-        return Err(ConnectAllError::AllSkipped(
-            last_skip.unwrap_or_else(|| "Access denied".into()),
-        ));
-    }
-    let Some((addr, err)) = last_io else {
-        return Err(ConnectAllError::AllSkipped(
-            last_skip.unwrap_or_else(|| "Access denied".into()),
-        ));
-    };
-    Err(ConnectAllError::AllFailed {
-        last_addr: addr,
-        last_error: err,
-        attempted,
-        resolved: addrs.len(),
-    })
-}
-
 /// Why every candidate failed.
 #[derive(Debug)]
 pub enum ConnectAllError {
@@ -201,25 +160,24 @@ mod tests {
     }
 
     #[test]
-    fn connect_first_reachable_skips_refused_then_uses_ipv4() {
+    fn connect_within_skips_refused_then_uses_ipv4() {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind ipv4");
         let good = listener.local_addr().expect("local_addr");
         thread::spawn(move || accept_once(listener));
 
         let addrs = [unused_ipv6(), unused_ipv4(), good];
         let (stream, used) =
-            connect_first_reachable(&addrs, Duration::from_secs(2), |_| AddrDecision::Accept)
+            connect_within(&addrs, Duration::from_secs(2), |_| AddrDecision::Accept)
                 .expect("IPv4 listener must be reached after refused ::1 / 127.0.0.1:1");
         assert_eq!(used, good);
         assert_eq!(stream.peer_addr().expect("peer"), good);
     }
 
     #[test]
-    fn connect_first_reachable_all_refused_is_rejected() {
+    fn connect_within_all_refused_is_rejected() {
         let addrs = [unused_ipv6(), unused_ipv4()];
-        let err =
-            connect_first_reachable(&addrs, Duration::from_millis(200), |_| AddrDecision::Accept)
-                .expect_err("closed ports must fail");
+        let err = connect_within(&addrs, Duration::from_millis(200), |_| AddrDecision::Accept)
+            .expect_err("closed ports must fail");
         assert!(!err.is_access_denied());
         let msg = err.broker_message();
         assert!(msg.contains("tried 2/2"), "{msg}");
@@ -227,10 +185,10 @@ mod tests {
     }
 
     #[test]
-    fn connect_first_reachable_all_skipped_is_access_denied() {
+    fn connect_within_all_skipped_is_access_denied() {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind");
         let good = listener.local_addr().expect("local_addr");
-        let err = connect_first_reachable(&[good], Duration::from_secs(1), |_| {
+        let err = connect_within(&[good], Duration::from_secs(1), |_| {
             AddrDecision::Skip("Access denied".into())
         })
         .expect_err("skip-all must not connect");
@@ -239,27 +197,26 @@ mod tests {
     }
 
     #[test]
-    fn connect_first_reachable_skips_then_accepts_later() {
+    fn connect_within_skips_then_accepts_later() {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind");
         let good = listener.local_addr().expect("local_addr");
         thread::spawn(move || accept_once(listener));
 
         let forbidden = SocketAddr::from((Ipv4Addr::LOCALHOST, 9));
-        let (stream, used) =
-            connect_first_reachable(&[forbidden, good], Duration::from_secs(2), |addr| {
-                if addr.port() == 9 {
-                    AddrDecision::Skip("loopback".into())
-                } else {
-                    AddrDecision::Accept
-                }
-            })
-            .expect("later accepted address must win");
+        let (stream, used) = connect_within(&[forbidden, good], Duration::from_secs(2), |addr| {
+            if addr.port() == 9 {
+                AddrDecision::Skip("loopback".into())
+            } else {
+                AddrDecision::Accept
+            }
+        })
+        .expect("later accepted address must win");
         assert_eq!(used, good);
         drop(stream);
     }
 
     #[test]
-    fn battle_connect_first_reachable_under_contention() {
+    fn battle_connect_within_under_contention() {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind");
         let good = listener.local_addr().expect("local_addr");
         let n = 8;
@@ -277,7 +234,7 @@ mod tests {
                 let barrier = Arc::clone(&barrier);
                 thread::spawn(move || {
                     barrier.wait();
-                    connect_first_reachable(&[unused_ipv6(), good], Duration::from_secs(3), |_| {
+                    connect_within(&[unused_ipv6(), good], Duration::from_secs(3), |_| {
                         AddrDecision::Accept
                     })
                 })
@@ -343,7 +300,7 @@ mod proptests {
                 SocketAddr::from((Ipv4Addr::LOCALHOST, 1)),
                 n_after,
             ));
-            let result = connect_first_reachable(
+            let result = connect_within(
                 &addrs,
                 Duration::from_secs(2),
                 |_| AddrDecision::Accept,

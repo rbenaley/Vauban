@@ -5,6 +5,8 @@ use nix::poll::{PollFd, PollFlags, PollTimeout};
 use nix::unistd::{pipe, read, write};
 use std::io;
 use std::os::unix::io::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 use thiserror::Error;
 
 /// Maximum message size (256 KiB). Sized for H.264 I-frames which can exceed
@@ -33,27 +35,83 @@ pub enum IpcError {
 
     #[error("Invalid message header")]
     InvalidHeader,
+
+    /// Nothing of the message was written: the other side reads no more.
+    #[error("The other service does not read its pipe")]
+    NotRead,
 }
 
 /// Result type for IPC operations.
 pub type Result<T> = std::result::Result<T, IpcError>;
 
+/// How long the rest of a message may take once it began. The writer writes
+/// it in one go: past this it is gone, or stopped in the middle.
+pub const MESSAGE_WITHIN: Duration = Duration::from_secs(5);
+
+/// How long a service that serves several others waits for one of them to
+/// read its answer.
+pub const ANSWER_WITHIN: Duration = Duration::from_secs(2);
+
+/// Size of a mark in a frame.
+const MARK: usize = 8;
+/// Length of the message, then the mark of the pipe.
+const HEADER: usize = 4 + MARK;
+
 /// A bidirectional IPC channel using Unix pipes.
+///
+/// A frame is the length of the message, the mark of the pipe, the message,
+/// and the mark again. A pipe may outlive the process at one of its ends: the
+/// next one may then find the end of a message whose beginning was read by the
+/// one before, or write after one cut short. Nothing says where the next
+/// message begins, and text chosen by a user could be read as one. The mark,
+/// drawn by the supervisor for each pipe, tells: a frame without it is never a
+/// message, and the channel is lost for good.
 pub struct IpcChannel {
     read_fd: OwnedFd,
     write_fd: OwnedFd,
     /// One message at a time: a write larger than the pipe has room for is
     /// made in several, and another thread's would land in the middle.
     writing: std::sync::Mutex<()>,
+    mark: u64,
+    /// The code this process ends with when it cannot read the pipe any more:
+    /// the supervisor then gives both ends a new one. `None` in the supervisor
+    /// and in tests: the channel reads as closed.
+    lost_exit: Option<i32>,
+    unreadable: AtomicBool,
+    unwritable: AtomicBool,
+    /// A send gives up after this; `None`: it waits for the reader.
+    send_within: Option<Duration>,
+    /// The rest of a message that began is given up after this.
+    message_within: Duration,
+}
+
+/// A first request id drawn at random, never low. A pipe may outlive the
+/// process that asked: counted from 1 again, the ids of the next process would
+/// match the answers still on their way to the one before. Not a secret.
+#[must_use]
+pub fn random_first_id() -> u64 {
+    use std::hash::BuildHasher;
+    let drawn = std::collections::hash_map::RandomState::new().hash_one(std::process::id());
+    // Room to count without wrapping.
+    (drawn >> 1) | (1 << 62)
 }
 
 /// Room left in a message beside a page: its header and its ids.
 const PAGE_MARGIN: usize = 1024;
 
 /// The size of `value` in a message; `usize::MAX` when it has none.
-fn encoded_len<T: serde::Serialize>(value: &T) -> usize {
+pub(crate) fn encoded_len<T: serde::Serialize>(value: &T) -> usize {
     bincode::serde::encode_to_vec(value, bincode::config::standard())
         .map_or(usize::MAX, |bytes| bytes.len())
+}
+
+/// Whether `msg` may be sent at all.
+pub fn fits(msg: &Message) -> Result<()> {
+    let size = encoded_len(msg);
+    if size > MAX_MESSAGE_SIZE {
+        return Err(IpcError::MessageTooLarge { size });
+    }
+    Ok(())
 }
 
 /// The first of `items` that fit in one message, and whether more follow:
@@ -87,13 +145,59 @@ impl IpcChannel {
     /// The caller must ensure the file descriptors are valid and owned.
     pub unsafe fn from_raw_fds(read_fd: RawFd, write_fd: RawFd) -> Self {
         // SAFETY: Caller guarantees the file descriptors are valid and owned.
-        unsafe {
-            Self {
-                read_fd: OwnedFd::from_raw_fd(read_fd),
-                write_fd: OwnedFd::from_raw_fd(write_fd),
-                writing: std::sync::Mutex::new(()),
-            }
+        let mut channel = unsafe {
+            Self::around(
+                OwnedFd::from_raw_fd(read_fd),
+                OwnedFd::from_raw_fd(write_fd),
+            )
+        };
+        let given = std::env::var(crate::pipe_store::pipe_env_name(read_fd)).ok();
+        if let Some((mark, peer)) = given.as_deref().and_then(crate::pipe_store::parse_pipe_env) {
+            channel.mark = mark;
+            channel.lost_exit = Some(crate::pipe_store::exit_code_for_lost_pipe(peer));
         }
+        channel
+    }
+
+    fn around(read_fd: OwnedFd, write_fd: OwnedFd) -> Self {
+        Self {
+            read_fd,
+            write_fd,
+            writing: std::sync::Mutex::new(()),
+            mark: 0,
+            lost_exit: None,
+            unreadable: AtomicBool::new(false),
+            unwritable: AtomicBool::new(false),
+            send_within: None,
+            message_within: MESSAGE_WITHIN,
+        }
+    }
+
+    /// From now on the rest of a message that began is waited for `within` at
+    /// most, for a loop that serves others.
+    pub fn limit_reads(&mut self, within: Duration) {
+        self.message_within = within;
+    }
+
+    /// From now on a send waits `within` at most for room in the pipe, so a
+    /// service that reads no more never stops the one that writes to it.
+    pub fn limit_sends(&mut self, within: Duration) -> Result<()> {
+        use nix::fcntl::{FcntlArg, OFlag, fcntl};
+        let flags = fcntl(&self.write_fd, FcntlArg::F_GETFL).map_err(|e| IpcError::Io(e.into()))?;
+        let flags = OFlag::from_bits_retain(flags) | OFlag::O_NONBLOCK;
+        fcntl(&self.write_fd, FcntlArg::F_SETFL(flags)).map_err(|e| IpcError::Io(e.into()))?;
+        self.send_within = Some(within);
+        Ok(())
+    }
+
+    /// Nothing read from this pipe can be trusted any more.
+    fn lost(&self, why: &str) -> IpcError {
+        tracing::error!(fd = self.read_fd(), "IPC pipe unreadable: {why}");
+        if let Some(code) = self.lost_exit {
+            std::process::exit(code);
+        }
+        self.unreadable.store(true, Ordering::SeqCst);
+        IpcError::ConnectionClosed
     }
 
     /// Create a pair of connected IPC channels.
@@ -136,17 +240,8 @@ impl IpcChannel {
 
         // Parent reads from child_to_parent, writes to parent_to_child
         // Child reads from parent_to_child, writes to child_to_parent
-        let parent_channel = Self {
-            read_fd: c2p_read,
-            write_fd: p2c_write,
-            writing: std::sync::Mutex::new(()),
-        };
-
-        let child_channel = Self {
-            read_fd: p2c_read,
-            write_fd: c2p_write,
-            writing: std::sync::Mutex::new(()),
-        };
+        let parent_channel = Self::around(c2p_read, p2c_write);
+        let child_channel = Self::around(p2c_read, c2p_write);
 
         Ok((parent_channel, child_channel))
     }
@@ -163,48 +258,46 @@ impl IpcChannel {
 
     /// Send a message through the channel.
     pub fn send(&self, msg: &Message) -> Result<()> {
+        self.send_for(msg, self.send_within)
+    }
+
+    /// [`Self::send`], with another wait than the one of
+    /// [`Self::limit_sends`]: a service that starts reads its first messages
+    /// late.
+    pub fn send_waiting(&self, msg: &Message, within: Duration) -> Result<()> {
+        self.send_for(msg, Some(within))
+    }
+
+    fn send_for(&self, msg: &Message, within: Option<Duration>) -> Result<()> {
         let data = bincode::serde::encode_to_vec(msg, bincode::config::standard())?;
 
         if data.len() > MAX_MESSAGE_SIZE {
             return Err(IpcError::MessageTooLarge { size: data.len() });
         }
 
-        // Write length header (4 bytes, little-endian)
-        let len = data.len() as u32;
-        let len_bytes = len.to_le_bytes();
-
-        let mut buffer = Vec::with_capacity(4 + data.len());
-        buffer.extend_from_slice(&len_bytes);
+        let mark = self.mark.to_le_bytes();
+        let mut buffer = Vec::with_capacity(HEADER + data.len() + MARK);
+        buffer.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        buffer.extend_from_slice(&mark);
         buffer.extend_from_slice(&data);
+        buffer.extend_from_slice(&mark);
 
         let _turn = self.writing.lock().unwrap_or_else(|p| p.into_inner());
-        write_all_fd(self.write_fd.as_raw_fd(), &buffer)?;
-        Ok(())
+        if self.unwritable.load(Ordering::SeqCst) {
+            return Err(IpcError::ConnectionClosed);
+        }
+        let until = within.map(|within| Instant::now() + within);
+        write_all_fd(self.write_fd.as_raw_fd(), &buffer, until).inspect_err(|e| {
+            // Cut short, it would be read with the next one.
+            if !matches!(e, IpcError::NotRead) {
+                self.unwritable.store(true, Ordering::SeqCst);
+            }
+        })
     }
 
     /// Receive a message from the channel (blocking).
     pub fn recv(&self) -> Result<Message> {
-        // Read length header
-        let mut len_bytes = [0u8; 4];
-        read_exact_fd(self.read_fd.as_raw_fd(), &mut len_bytes)?;
-
-        let len = u32::from_le_bytes(len_bytes) as usize;
-
-        if len > MAX_MESSAGE_SIZE {
-            return Err(IpcError::MessageTooLarge { size: len });
-        }
-
-        if len == 0 {
-            return Err(IpcError::InvalidHeader);
-        }
-
-        // Read message data
-        let mut data = vec![0u8; len];
-        read_exact_fd(self.read_fd.as_raw_fd(), &mut data)?;
-
-        let (msg, _): (Message, _) =
-            bincode::serde::decode_from_slice(&data, bincode::config::standard())?;
-        Ok(msg)
+        self.read_message(true)
     }
 
     /// Try to receive a message without blocking.
@@ -212,27 +305,54 @@ impl IpcChannel {
     /// Returns `Err(IpcError::Io)` with `WouldBlock` kind if no data is available.
     /// The file descriptor must be in non-blocking mode for this to work correctly.
     pub fn try_recv(&self) -> Result<Message> {
-        // Try to read length header
-        let mut len_bytes = [0u8; 4];
-        try_read_exact_fd(self.read_fd.as_raw_fd(), &mut len_bytes)?;
+        self.read_message(false)
+    }
 
-        let len = u32::from_le_bytes(len_bytes) as usize;
+    fn read_message(&self, wait: bool) -> Result<Message> {
+        if self.unreadable.load(Ordering::SeqCst) {
+            return Err(IpcError::ConnectionClosed);
+        }
+        let fd = self.read_fd.as_raw_fd();
+        let mut header = [0u8; HEADER];
+        let begun = read_first(fd, &mut header, wait)?;
+        let until = Instant::now() + self.message_within;
+        self.read_rest(&mut header[begun..], until)?;
 
+        let (len, mark) = header.split_at(4);
+        let len = len
+            .iter()
+            .rev()
+            .fold(0usize, |n, b| (n << 8) | usize::from(*b));
+        if mark != self.mark.to_le_bytes() {
+            return Err(self.lost("a message does not begin where it should"));
+        }
         if len > MAX_MESSAGE_SIZE {
+            self.lost("a message is announced larger than any");
             return Err(IpcError::MessageTooLarge { size: len });
         }
-
         if len == 0 {
+            self.lost("an empty message is announced");
             return Err(IpcError::InvalidHeader);
         }
 
-        // Read message data (blocking now that we have the header)
-        let mut data = vec![0u8; len];
-        read_exact_fd(self.read_fd.as_raw_fd(), &mut data)?;
-
+        let mut data = vec![0u8; len + MARK];
+        self.read_rest(&mut data, until)?;
+        if data[len..] != self.mark.to_le_bytes() {
+            return Err(self.lost("a message does not end where it should"));
+        }
         let (msg, _): (Message, _) =
-            bincode::serde::decode_from_slice(&data, bincode::config::standard())?;
+            bincode::serde::decode_from_slice(&data[..len], bincode::config::standard())?;
         Ok(msg)
+    }
+
+    /// The rest of a message that began.
+    fn read_rest(&self, buf: &mut [u8], until: Instant) -> Result<()> {
+        match read_until(self.read_fd.as_raw_fd(), buf, until) {
+            Err(IpcError::Io(e)) if e.kind() == io::ErrorKind::TimedOut => {
+                Err(self.lost("a message began and never ended"))
+            }
+            other => other,
+        }
     }
 }
 
@@ -261,77 +381,92 @@ pub fn clear_cloexec(fd: RawFd) -> Result<()> {
     Ok(())
 }
 
-/// Try to read exact number of bytes without blocking.
-/// Returns WouldBlock if no data is available.
-fn try_read_exact_fd(fd: RawFd, buf: &mut [u8]) -> Result<()> {
-    // SAFETY: We borrow the fd for the duration of this function.
-    let borrowed = unsafe { BorrowedFd::borrow_raw(fd) };
-
-    let mut pos = 0;
-    while pos < buf.len() {
-        match read(borrowed, &mut buf[pos..]) {
-            Ok(0) => return Err(IpcError::ConnectionClosed),
-            Ok(n) => pos += n,
-            Err(nix::errno::Errno::EINTR) => continue,
-            Err(nix::errno::Errno::EAGAIN) => {
-                if pos == 0 {
-                    // No data available at all
-                    return Err(IpcError::Io(std::io::Error::new(
-                        std::io::ErrorKind::WouldBlock,
-                        "no data available",
-                    )));
-                }
-                // Partial read - continue with blocking reads
-                continue;
+/// Wait for `fd` to be ready, until `until` at most.
+fn ready(fd: BorrowedFd<'_>, for_what: PollFlags, until: Option<Instant>) -> Result<()> {
+    loop {
+        let wait = match until {
+            None => PollTimeout::NONE,
+            Some(until) => {
+                let left = until.saturating_duration_since(Instant::now());
+                // Rounded up: a wait of zero would turn without end.
+                PollTimeout::try_from(left.as_millis().saturating_add(1))
+                    .unwrap_or(PollTimeout::MAX)
             }
+        };
+        match nix::poll::poll(&mut [PollFd::new(fd, for_what)], wait) {
+            Ok(0) if until.is_some_and(|until| Instant::now() >= until) => {
+                return Err(IpcError::Io(io::ErrorKind::TimedOut.into()));
+            }
+            Ok(0) | Err(nix::errno::Errno::EINTR) => {}
+            Ok(_) => return Ok(()),
             Err(e) => return Err(IpcError::Io(e.into())),
         }
     }
-    Ok(())
 }
 
-/// Write all bytes to a file descriptor.
-fn write_all_fd(fd: RawFd, mut buf: &[u8]) -> Result<()> {
+/// Write all bytes to a file descriptor. [`IpcError::NotRead`]: the time is
+/// over and not one was written.
+fn write_all_fd(fd: RawFd, mut buf: &[u8], until: Option<Instant>) -> Result<()> {
     // SAFETY: We borrow the fd for the duration of this function.
     // The caller ensures the fd is valid.
     let borrowed = unsafe { BorrowedFd::borrow_raw(fd) };
+    let whole = buf.len();
 
     while !buf.is_empty() {
         match write(borrowed, buf) {
             Ok(0) => return Err(IpcError::ConnectionClosed),
             Ok(n) => buf = &buf[n..],
             Err(nix::errno::Errno::EINTR) => continue,
+            Err(nix::errno::Errno::EAGAIN) => {
+                match ready(borrowed, PollFlags::POLLOUT, until) {
+                    Err(IpcError::Io(e)) if e.kind() == io::ErrorKind::TimedOut => {
+                        return Err(if buf.len() == whole {
+                            IpcError::NotRead
+                        } else {
+                            IpcError::ConnectionClosed
+                        });
+                    }
+                    other => other?,
+                }
+                // Room for a few bytes only: a pipe says it is ready from
+                // `PIPE_BUF` on, and a long message goes in by pieces.
+            }
             Err(e) => return Err(IpcError::Io(e.into())),
         }
     }
     Ok(())
 }
 
-/// Read exact number of bytes from a file descriptor.
-/// Handles non-blocking FDs by waiting with poll when EAGAIN is returned.
-fn read_exact_fd(fd: RawFd, buf: &mut [u8]) -> Result<()> {
+/// The first bytes of a message: how many were read. Without `wait`,
+/// `WouldBlock` when there is none.
+fn read_first(fd: RawFd, buf: &mut [u8], wait: bool) -> Result<usize> {
     // SAFETY: We borrow the fd for the duration of this function.
     // The caller ensures the fd is valid.
     let borrowed = unsafe { BorrowedFd::borrow_raw(fd) };
+    loop {
+        match read(borrowed, buf) {
+            Ok(0) => return Err(IpcError::ConnectionClosed),
+            Ok(n) => return Ok(n),
+            Err(nix::errno::Errno::EINTR) => {}
+            Err(nix::errno::Errno::EAGAIN) if wait => ready(borrowed, PollFlags::POLLIN, None)?,
+            Err(e) => return Err(IpcError::Io(e.into())),
+        }
+    }
+}
 
+/// Fill `buf`, or `TimedOut` at `until`. Asks before each read: a descriptor
+/// that blocks would wait past it.
+fn read_until(fd: RawFd, buf: &mut [u8], until: Instant) -> Result<()> {
+    // SAFETY: We borrow the fd for the duration of this function.
+    // The caller ensures the fd is valid.
+    let borrowed = unsafe { BorrowedFd::borrow_raw(fd) };
     let mut pos = 0;
     while pos < buf.len() {
+        ready(borrowed, PollFlags::POLLIN, Some(until))?;
         match read(borrowed, &mut buf[pos..]) {
             Ok(0) => return Err(IpcError::ConnectionClosed),
             Ok(n) => pos += n,
-            Err(nix::errno::Errno::EINTR) => continue,
-            Err(nix::errno::Errno::EAGAIN) => {
-                // Non-blocking FD with no data available - wait for data using poll
-                loop {
-                    let pollfd = PollFd::new(borrowed, PollFlags::POLLIN);
-                    match nix::poll::poll(&mut [pollfd], PollTimeout::NONE) {
-                        Ok(_) => break,
-                        Err(nix::errno::Errno::EINTR) => continue,
-                        Err(e) => return Err(IpcError::Io(e.into())),
-                    }
-                }
-                continue;
-            }
+            Err(nix::errno::Errno::EINTR | nix::errno::Errno::EAGAIN) => {}
             Err(e) => return Err(IpcError::Io(e.into())),
         }
     }
@@ -363,14 +498,25 @@ pub fn socketpair_for_fd_passing() -> Result<(OwnedFd, OwnedFd)> {
     Ok((sock1, sock2))
 }
 
-/// Send a file descriptor over a Unix socket using SCM_RIGHTS.
+/// The number of a descriptor that answers no request: the listening socket
+/// of vauban-web.
+pub const NO_REQUEST: u64 = 0;
+
+/// Send a file descriptor over a Unix socket using SCM_RIGHTS, with the number
+/// of the request it answers.
+///
+/// A descriptor has no name of its own. The number is what tells the one of a
+/// session from the one of the session before, whose receipt failed or which
+/// nobody waited for any more: a session never gets the connection, or the
+/// recording file, of another one.
 ///
 /// SCM_RIGHTS is POSIX and works on FreeBSD, Linux, and macOS.
 /// Used to pass pre-opened file descriptors to sandboxed child processes.
-pub fn send_fd(socket_fd: RawFd, fd_to_send: RawFd) -> Result<()> {
+pub fn send_fd(socket_fd: RawFd, fd_to_send: RawFd, request_id: u64) -> Result<()> {
     use nix::sys::socket::{ControlMessage, MsgFlags, sendmsg};
 
-    let iov = [io::IoSlice::new(b"F")];
+    let number = request_id.to_le_bytes();
+    let iov = [io::IoSlice::new(&number)];
     let fds = [fd_to_send];
     let cmsg = [ControlMessage::ScmRights(&fds)];
 
@@ -383,23 +529,24 @@ pub fn send_fd(socket_fd: RawFd, fd_to_send: RawFd) -> Result<()> {
 /// [`send_fd`] that never waits: a reader that takes nothing any more is an
 /// error, not a caller stopped with it. The socket itself stops waiting from
 /// then on: macOS does not read `MSG_DONTWAIT` on a send.
-pub fn send_fd_now(socket_fd: RawFd, fd_to_send: RawFd) -> Result<()> {
+pub fn send_fd_now(socket_fd: RawFd, fd_to_send: RawFd, request_id: u64) -> Result<()> {
     use nix::fcntl::{FcntlArg, OFlag, fcntl};
     // SAFETY: the caller owns `socket_fd` for the length of this call.
     let socket = unsafe { BorrowedFd::borrow_raw(socket_fd) };
     let flags = fcntl(socket, FcntlArg::F_GETFL).map_err(|e| IpcError::Io(e.into()))?;
     let flags = OFlag::from_bits_retain(flags) | OFlag::O_NONBLOCK;
     fcntl(socket, FcntlArg::F_SETFL(flags)).map_err(|e| IpcError::Io(e.into()))?;
-    send_fd(socket_fd, fd_to_send)
+    send_fd(socket_fd, fd_to_send, request_id)
 }
 
-/// Receive a file descriptor over a Unix socket using SCM_RIGHTS.
+/// Receive a file descriptor over a Unix socket using SCM_RIGHTS, whatever
+/// request it answers.
 ///
 /// Blocks until a file descriptor is available on the socket.
 pub fn recv_fd(socket_fd: RawFd) -> Result<OwnedFd> {
     use nix::sys::socket::{ControlMessageOwned, MsgFlags, recvmsg};
 
-    let mut buf = [0u8; 1];
+    let mut buf = [0u8; size_of::<u64>()];
     let mut iov = [io::IoSliceMut::new(&mut buf)];
     let mut cmsg_buf = nix::cmsg_space!([RawFd; 1]);
 
@@ -424,15 +571,78 @@ pub fn recv_fd(socket_fd: RawFd) -> Result<OwnedFd> {
     Err(IpcError::InvalidHeader)
 }
 
+/// The number of the next descriptor that waits, which stays there.
+fn next_fd_number(socket_fd: RawFd) -> Result<u64> {
+    use nix::sys::socket::{MsgFlags, recv};
+    let mut number = [0u8; size_of::<u64>()];
+    let read = recv(socket_fd, &mut number, MsgFlags::MSG_PEEK);
+    match read.map_err(|e| IpcError::Io(e.into()))? {
+        0 => Err(IpcError::ConnectionClosed),
+        n if n == number.len() => Ok(u64::from_le_bytes(number)),
+        _ => Err(IpcError::InvalidHeader),
+    }
+}
+
+/// Take the next descriptor, whose number is `request_id`. Received without
+/// one (no number is free in this process), or not at all, it leaves the
+/// queue: it must not stand before the next ones.
+fn take_fd(socket_fd: RawFd, request_id: u64) -> Result<OwnedFd> {
+    use nix::sys::socket::{MsgFlags, recv};
+    recv_fd(socket_fd).inspect_err(|_| {
+        let waits = |r: Result<Vec<usize>>| r.is_ok_and(|ready| !ready.is_empty());
+        if waits(poll_readable(&[socket_fd], 0))
+            && next_fd_number(socket_fd).is_ok_and(|n| n == request_id)
+        {
+            let mut number = [0u8; size_of::<u64>()];
+            let _ = recv(socket_fd, &mut number, MsgFlags::empty());
+        }
+    })
+}
+
+/// The descriptor that answers `request_id`, for a service that reads every
+/// answer of the supervisor in turn: the descriptors come in the order of the
+/// answers. `WouldBlock`: none is there. `NotFound`: the next one is of a
+/// later answer, so this one was lost; it stays for its own.
+pub fn next_fd_of(socket_fd: RawFd, request_id: u64) -> Result<OwnedFd> {
+    if poll_readable(&[socket_fd], 0)?.is_empty() {
+        return Err(IpcError::Io(io::ErrorKind::WouldBlock.into()));
+    }
+    if next_fd_number(socket_fd)? != request_id {
+        return Err(IpcError::Io(io::Error::new(
+            io::ErrorKind::NotFound,
+            "the descriptor of this request did not come",
+        )));
+    }
+    take_fd(socket_fd, request_id)
+}
+
+/// The descriptor that answers `request_id`, for a service with one request at
+/// a time: any other belongs to a request it gave up, and is closed. Never
+/// waits past `until`.
+pub fn only_fd_of(socket_fd: RawFd, request_id: u64, until: Instant) -> Result<OwnedFd> {
+    // SAFETY: the caller owns `socket_fd` for the length of this call.
+    let socket = unsafe { BorrowedFd::borrow_raw(socket_fd) };
+    loop {
+        ready(socket, PollFlags::POLLIN, Some(until))?;
+        let number = next_fd_number(socket_fd)?;
+        let taken = take_fd(socket_fd, number);
+        if number == request_id {
+            return taken;
+        }
+        tracing::warn!("a descriptor of a request given up is closed");
+    }
+}
+
 /// Wait for readability on multiple file descriptors using poll(2).
 ///
-/// Returns the indices of ready file descriptors.
+/// Returns the indices of ready file descriptors. A negative one, as of a
+/// peer that is gone, is skipped and never ready.
 pub fn poll_readable(fds: &[RawFd], timeout_ms: i32) -> Result<Vec<usize>> {
     // Create PollFd structs for nix::poll
     // SAFETY: We borrow the fds for the duration of this function.
-    let mut pollfds: Vec<PollFd> = fds
-        .iter()
-        .map(|&fd| {
+    let asked = || (0..).zip(fds).filter(|(_, fd)| **fd >= 0);
+    let mut pollfds: Vec<PollFd> = asked()
+        .map(|(_, &fd)| {
             let borrowed = unsafe { BorrowedFd::borrow_raw(fd) };
             PollFd::new(borrowed, PollFlags::POLLIN)
         })
@@ -447,9 +657,9 @@ pub fn poll_readable(fds: &[RawFd], timeout_ms: i32) -> Result<Vec<usize>> {
 
     match nix::poll::poll(&mut pollfds, timeout) {
         Ok(_) => {
-            let ready: Vec<usize> = pollfds
-                .iter()
-                .enumerate()
+            let ready: Vec<usize> = asked()
+                .map(|(i, _)| i)
+                .zip(&pollfds)
                 .filter(|(_, pfd)| {
                     pfd.revents()
                         .map(|r| r.contains(PollFlags::POLLIN))
@@ -634,6 +844,208 @@ mod tests {
             }
             assert_eq!(seen.len() as u64, senders * each);
         });
+    }
+
+    fn ping(seq: u64) -> Message {
+        Message::Control(ControlMessage::Ping { seq })
+    }
+
+    /// Bytes written by hand on the pipe `reader` reads.
+    fn write_raw(writer: &IpcChannel, bytes: &[u8]) {
+        write_all_fd(writer.write_fd(), bytes, None).unwrap();
+    }
+
+    fn frame(mark: u64, msg: &Message) -> Vec<u8> {
+        let data = encode_message(msg);
+        let mut bytes = (data.len() as u32).to_le_bytes().to_vec();
+        bytes.extend(mark.to_le_bytes());
+        bytes.extend(data);
+        bytes.extend(mark.to_le_bytes());
+        bytes
+    }
+
+    fn marked_pair(mark: u64) -> (IpcChannel, IpcChannel) {
+        let (mut ours, mut theirs) = IpcChannel::pair().unwrap();
+        (ours.mark, theirs.mark) = (mark, mark);
+        (ours, theirs)
+    }
+
+    /// The reader of a service that was killed had read the beginning of a
+    /// message. Its end holds text a user chose, a whole message of its own:
+    /// the next reader never takes it for one, nor anything after it.
+    #[test]
+    fn attack_the_end_of_a_cut_message_is_never_read_as_a_message() {
+        let (ours, theirs) = marked_pair(0x5eed_1234_5eed_1234);
+        // What a user can write, the mark of a pipe being unknown to them.
+        let forged = frame(0, &ping(666));
+        write_raw(&ours, &forged);
+        ours.send(&ping(1)).unwrap();
+        for _ in 0..3 {
+            assert!(matches!(theirs.try_recv(), Err(IpcError::ConnectionClosed)));
+        }
+        assert!(matches!(theirs.recv(), Err(IpcError::ConnectionClosed)));
+    }
+
+    /// A writer killed in the middle of a message, then its successor: what
+    /// is read is not half of one and half of the other.
+    #[test]
+    fn attack_two_halves_make_no_message() {
+        let (ours, theirs) = marked_pair(0x1357_2468_1357_2468);
+        let long = AccessResponse::Error("x".repeat(400));
+        let whole = frame(
+            ours.mark,
+            &Message::AccessResponse {
+                request_id: 7,
+                response: long,
+            },
+        );
+        write_raw(&ours, &whole[..200]);
+        for seq in 0..40 {
+            ours.send(&ping(seq)).unwrap();
+        }
+        assert!(matches!(theirs.try_recv(), Err(IpcError::ConnectionClosed)));
+        assert!(matches!(theirs.try_recv(), Err(IpcError::ConnectionClosed)));
+    }
+
+    /// A message that began and never ends gives its reader back.
+    #[test]
+    fn a_message_never_finished_frees_its_reader() {
+        let (ours, theirs) = marked_pair(3);
+        write_raw(&ours, &frame(3, &ping(1))[..14]);
+        let began = Instant::now();
+        // Seen without the whole wait: the time of a message is a parameter
+        // of the read, tested as it is.
+        let mut rest = [0u8; 4];
+        let mut head = [0u8; HEADER + 2];
+        read_until(
+            theirs.read_fd(),
+            &mut head,
+            Instant::now() + Duration::from_secs(1),
+        )
+        .unwrap();
+        let end = theirs.read_rest(&mut rest, Instant::now() + Duration::from_millis(50));
+        assert!(matches!(end, Err(IpcError::ConnectionClosed)));
+        assert!(began.elapsed() < Duration::from_secs(1));
+        assert!(matches!(theirs.recv(), Err(IpcError::ConnectionClosed)));
+    }
+
+    /// A service that reads no more: what does not fit is refused in time,
+    /// whole, and the channel serves again once it reads. Cut in the middle,
+    /// the pipe is given up.
+    #[test]
+    fn limit_a_send_to_a_service_that_reads_no_more_ends() {
+        let (mut ours, theirs) = marked_pair(9);
+        ours.limit_sends(Duration::from_millis(30)).unwrap();
+        let mut sent = 0;
+        let refused = loop {
+            match ours.send(&ping(sent)) {
+                Ok(()) => sent += 1,
+                Err(e) => break e,
+            }
+            assert!(sent < 100_000, "a pipe has an end");
+        };
+        if matches!(refused, IpcError::NotRead) {
+            for seq in 0..sent {
+                let Message::Control(ControlMessage::Ping { seq: read }) = theirs.recv().unwrap()
+                else {
+                    panic!("a ping")
+                };
+                assert_eq!(read, seq);
+            }
+            ours.send(&ping(1)).unwrap();
+            assert!(theirs.recv().is_ok());
+        }
+        let long = Message::AccessResponse {
+            request_id: 1,
+            response: AccessResponse::Error("x".repeat(200_000)),
+        };
+        assert!(matches!(ours.send(&long), Err(IpcError::ConnectionClosed)));
+        assert!(matches!(
+            ours.send(&ping(1)),
+            Err(IpcError::ConnectionClosed)
+        ));
+    }
+
+    proptest::proptest! {
+        /// Whatever stands before a message, it is read as it was sent or
+        /// not at all.
+        #[test]
+        fn prop_no_noise_makes_a_message(
+            noise in proptest::collection::vec(proptest::num::u8::ANY, 1..300),
+            mark in 1u64..,
+        ) {
+            let (ours, theirs) = marked_pair(mark);
+            write_raw(&ours, &noise);
+            drop(ours);
+            proptest::prop_assert!(theirs.recv().is_err());
+            proptest::prop_assert!(theirs.try_recv().is_err());
+        }
+    }
+
+    /// Two files told apart by their size, and the sockets to pass them.
+    fn files_to_pass() -> (OwnedFd, OwnedFd, Vec<std::fs::File>) {
+        let (ours, theirs) = socketpair_for_fd_passing().unwrap();
+        let files = (1..=3)
+            .map(|size| {
+                let file = tempfile::tempfile().unwrap();
+                file.set_len(size).unwrap();
+                file
+            })
+            .collect();
+        (ours, theirs, files)
+    }
+
+    fn size_of_fd(fd: OwnedFd) -> u64 {
+        std::fs::File::from(fd).metadata().unwrap().len()
+    }
+
+    /// The descriptor of one session is lost on its way: that session fails,
+    /// and the next one gets its own, not the one before nor after.
+    #[test]
+    fn attack_a_lost_descriptor_never_shifts_the_next_ones() {
+        let (ours, theirs, files) = files_to_pass();
+        let (to, from) = (ours.as_raw_fd(), theirs.as_raw_fd());
+        // The one of request 1 never left.
+        send_fd(to, files[1].as_raw_fd(), 2).unwrap();
+        send_fd_now(to, files[2].as_raw_fd(), 3).unwrap();
+        let lost = next_fd_of(from, 1);
+        assert!(matches!(lost, Err(IpcError::Io(e)) if e.kind() == io::ErrorKind::NotFound));
+        assert_eq!(size_of_fd(next_fd_of(from, 2).unwrap()), 2);
+        assert_eq!(size_of_fd(next_fd_of(from, 3).unwrap()), 3);
+        let none = next_fd_of(from, 4);
+        assert!(matches!(none, Err(IpcError::Io(e)) if e.kind() == io::ErrorKind::WouldBlock));
+    }
+
+    /// The answer of a request given up comes late: the next request does not
+    /// take its descriptor.
+    #[test]
+    fn attack_a_late_descriptor_is_closed_not_used() {
+        let (ours, theirs, files) = files_to_pass();
+        let (to, from) = (ours.as_raw_fd(), theirs.as_raw_fd());
+        send_fd(to, files[0].as_raw_fd(), 1).unwrap();
+        send_fd(to, files[1].as_raw_fd(), 2).unwrap();
+        let soon = Instant::now() + Duration::from_millis(500);
+        assert_eq!(size_of_fd(only_fd_of(from, 2, soon).unwrap()), 2);
+        send_fd(to, files[2].as_raw_fd(), 3).unwrap();
+        let soon = Instant::now() + Duration::from_millis(40);
+        assert!(only_fd_of(from, 4, soon).is_err());
+        drop(ours);
+        let soon = Instant::now() + Duration::from_millis(500);
+        assert!(matches!(
+            only_fd_of(from, 5, soon),
+            Err(IpcError::ConnectionClosed)
+        ));
+    }
+
+    #[test]
+    fn a_peer_that_is_gone_is_not_waited_for_again() {
+        let (ours, theirs) = IpcChannel::pair().unwrap();
+        theirs.send(&ping(1)).unwrap();
+        assert_eq!(poll_readable(&[-1, ours.read_fd()], 0).unwrap(), [1]);
+        assert!(poll_readable(&[-1], 0).unwrap().is_empty());
+        drop(theirs);
+        let _ = ours.try_recv();
+        assert!(matches!(ours.try_recv(), Err(IpcError::ConnectionClosed)));
     }
 
     /// A page of rules whose MCP tools pass one message is cut short and
@@ -1046,7 +1458,7 @@ mod tests {
         let (ours, _theirs) = socketpair_for_fd_passing().unwrap();
         let sent = std::fs::File::open("/dev/null").unwrap();
         let taken = (0..10_000)
-            .take_while(|_| send_fd_now(ours.as_raw_fd(), sent.as_raw_fd()).is_ok())
+            .take_while(|_| send_fd_now(ours.as_raw_fd(), sent.as_raw_fd(), 1).is_ok())
             .count();
         assert!((1..10_000).contains(&taken), "{taken}");
     }

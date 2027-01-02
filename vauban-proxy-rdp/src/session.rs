@@ -2286,7 +2286,7 @@ pub fn decode_kdc_reply_len(be: [u8; 4]) -> Result<usize, String> {
 /// keyed by `session_id` and from recording leases). `kdc_round_trip`
 /// parks a oneshot, sends [`Message::KerberosKdcLeaseRequest`] (realm only),
 /// and `main_loop` completes with the leased [`OwnedFd`] after
-/// `recv_fd_timed`.
+/// `await_fd_of`.
 type KdcLeaseResult = Result<OwnedFd, String>;
 
 pub struct SupervisorRelay {
@@ -2308,7 +2308,7 @@ impl SupervisorRelay {
         Self {
             tx,
             pending: tokio::sync::Mutex::new(std::collections::HashMap::new()),
-            next_request_id: std::sync::atomic::AtomicU64::new(1),
+            next_request_id: std::sync::atomic::AtomicU64::new(shared::ipc::random_first_id()),
         }
     }
 

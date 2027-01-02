@@ -1,10 +1,10 @@
 //! Supervisor-brokered SMTP TCP connect (Service::Mailer target).
 
-use std::os::fd::{FromRawFd, IntoRawFd, OwnedFd};
+use std::os::fd::{FromRawFd, IntoRawFd};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use shared::ipc::{IpcChannel, poll_readable, recv_fd};
+use shared::ipc::{IpcChannel, only_fd_of, poll_readable};
 use shared::messages::{ControlMessage, Message, Service};
 use tokio::net::TcpStream;
 use tracing::info;
@@ -63,7 +63,13 @@ pub async fn request_smtp_connect(
                 if !success {
                     return Err(error.unwrap_or_else(|| "broker refused".into()));
                 }
-                let owned = recv_fd_with_poll(fd_passing_socket, Duration::from_secs(2))?;
+                let owned = {
+                    // The one of this request: that of a request given up is
+                    // closed, not written an e-mail to.
+                    let until = std::time::Instant::now() + Duration::from_secs(2);
+                    only_fd_of(fd_passing_socket, request_id, until)
+                        .map_err(|e| format!("brokered socket: {e}"))?
+                };
                 let std_stream = unsafe { std::net::TcpStream::from_raw_fd(owned.into_raw_fd()) };
                 std_stream
                     .set_nonblocking(true)
@@ -73,24 +79,6 @@ pub async fn request_smtp_connect(
             }
             Ok(_) => {}
             Err(e) => return Err(format!("recv broker response: {e}")),
-        }
-    }
-}
-
-fn recv_fd_with_poll(fd_socket: i32, timeout: Duration) -> Result<OwnedFd, String> {
-    let deadline = std::time::Instant::now() + timeout;
-    loop {
-        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-        if remaining.is_zero() {
-            return Err("no SCM_RIGHTS FD after broker success".into());
-        }
-        let ms = remaining.as_millis().min(i32::MAX as u128) as i32;
-        match poll_readable(&[fd_socket], ms) {
-            Ok(ready) if !ready.is_empty() => {
-                return recv_fd(fd_socket).map_err(|e| format!("recv_fd: {e}"));
-            }
-            Ok(_) => {}
-            Err(e) => return Err(format!("poll fd socket: {e}")),
         }
     }
 }

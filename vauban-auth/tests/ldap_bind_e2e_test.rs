@@ -348,7 +348,7 @@ impl TestBroker {
                         Ok(stream) => {
                             // FD first (queued in the socket), THEN the response:
                             // mirrors the supervisor's ordering that auth relies on.
-                            let _ = send_fd(fd_raw, stream.as_raw_fd());
+                            let _ = send_fd(fd_raw, stream.as_raw_fd(), request_id);
                             let _ = channel.send(&Message::TcpConnectResponse {
                                 request_id,
                                 session_id,

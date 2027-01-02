@@ -15,7 +15,7 @@ fn kdc_lease_demux_is_isolated_from_asset_and_recording() {
         .expect("KDC response arm");
     let arm = &main_rs[kdc_arm..kdc_arm + 700];
     assert!(
-        arm.contains("recv_fd_timed"),
+        arm.contains("await_fd_of"),
         "KDC success must take FD from SCM_RIGHTS"
     );
     assert!(
@@ -30,9 +30,9 @@ fn kdc_lease_demux_is_isolated_from_asset_and_recording() {
 
 #[test]
 fn supervisor_logs_fd_leased_not_payload_round_trip() {
-    let sup = include_str!("../../vauban-supervisor/src/main.rs");
+    let sup = include_str!("../../vauban-supervisor/src/connects.rs");
     assert!(
-        sup.contains("Kerberos KDC FD leased to proxy_rdp"),
+        sup.contains("\"connection handed over\""),
         "supervisor success log must reflect FD lease"
     );
     assert!(

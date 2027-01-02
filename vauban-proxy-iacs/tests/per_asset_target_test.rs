@@ -220,6 +220,7 @@ fn proxy_iacs_does_not_call_socket_or_bind() {
     // single seam for outbound TCP.
     let main = read_src("main.rs");
     let upstream = read_src("upstream.rs");
+    let upstream = upstream.split("#[cfg(test)]").next().unwrap().to_string();
     let server = read_src("server.rs");
     for src in [&main, &upstream, &server] {
         assert!(

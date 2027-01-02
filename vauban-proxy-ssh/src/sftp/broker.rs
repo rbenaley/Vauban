@@ -46,7 +46,7 @@ impl BrokerClient {
         Self {
             to_supervisor,
             waiting: Mutex::new(HashMap::new()),
-            next_request_id: AtomicU64::new(1),
+            next_request_id: AtomicU64::new(shared::ipc::random_first_id()),
             timeout,
         }
     }

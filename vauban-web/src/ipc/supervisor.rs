@@ -15,7 +15,7 @@
 
 use crate::services::broker_latency::BrokerLatencyTracker;
 use shared::correlated_ipc::CorrelatedIpcCore;
-use shared::ipc::{IpcChannel, recv_fd};
+use shared::ipc::{IpcChannel, next_fd_of};
 use shared::messages::{ControlMessage, Message, SensitiveString, Service, ServiceStats};
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -170,7 +170,7 @@ impl SupervisorClient {
         let inner = Arc::new(SupervisorClientInner {
             channel,
             fd_passing_socket,
-            next_request_id: AtomicU64::new(1),
+            next_request_id: AtomicU64::new(shared::ipc::random_first_id()),
             pending_tcp_connects: Mutex::new(HashMap::new()),
             pending_recording_files: Mutex::new(HashMap::new()),
             pending_recording_deletes: Mutex::new(HashMap::new()),
@@ -564,7 +564,8 @@ fn supervisor_ipc_loop(inner: Arc<SupervisorClientInner>) {
 
                 let file = if success {
                     if let Some(fd_socket) = inner.fd_passing_socket {
-                        match recv_fd(fd_socket) {
+                        // In the order of the answers, each with its number.
+                        match next_fd_of(fd_socket, request_id) {
                             Ok(owned_fd) => {
                                 // SAFETY: fd received via SCM_RIGHTS from supervisor
                                 Some(unsafe { std::fs::File::from_raw_fd(owned_fd.into_raw_fd()) })

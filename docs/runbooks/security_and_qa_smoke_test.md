@@ -262,6 +262,55 @@ line has `secret_kept_over`.
 
 **Pass:** the search field still holds `a&b`. 2 answers at most 500 rows.
 
+## 7. Connections and services (*security*)
+
+### 7.1 A silent target stops nobody
+
+1. Create an SSH and an RDP asset on an address that answers nothing (an unused
+   address of a routed network). Open both.
+2. Meanwhile, open a session to another asset, and sign in with a directory
+   account.
+
+**Pass:** 2 opens at its usual speed. Each of 1 is refused after about 10
+seconds. No service is restarted (`grep -i respawn` in the log of the
+supervisor).
+
+### 7.2 The bastion is no target
+
+With `[targets]` as it is delivered.
+
+1. Create an SSH, an RDP and an IACS asset with the host `localhost`, then with
+   the address of the bastion. Open each.
+2. On a cloud machine: an SSH asset on the metadata address, port 80.
+
+**Pass:** each is refused with *Access denied*, and the log of the supervisor
+has *anti-SSRF* with the address.
+
+### 7.3 A busy service is not restarted
+
+1. Open 30 SSH sessions at once with a script, recording on.
+
+**Pass:** no *unresponsive* line in the log of the supervisor.
+
+### 7.4 A stopped service
+
+On a staging bastion.
+
+1. `kill -STOP` the process of `vauban-vault`. Create an asset with a secret.
+2. Wait for the supervisor to restart the vault. Create the asset again.
+
+**Pass:** 1 answers within about 10 seconds that the vault is unavailable, and
+the other pages go on. 2 works. The open sessions are not cut.
+
+### 7.5 Renewal of the certificate
+
+Only with ACME configured.
+
+1. Point `directory_url` at a host that does not answer, restart, and wait for
+   the renewal to begin.
+
+**Pass:** sessions open normally during the two minutes it takes to give up.
+
 ## Related
 
 - [Adversarial review](adversarial_review.md)

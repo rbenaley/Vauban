@@ -145,7 +145,7 @@ fn rebroker_open_claims_supervisor_fd() {
                 assert_eq!(host, "127.0.0.1");
                 assert_eq!(port, 19001);
                 assert_eq!(session_token.len(), 32);
-                assert_eq!(request_id, 1);
+                assert!(request_id >= 1 << 62, "no number of a former process");
             }
             pending_inject
                 .lock()

@@ -352,6 +352,15 @@ pub fn verify_streaming(jsonl: &mut File, cast: &mut File) -> io::Result<StreamC
 /// for it.
 pub const DEFAULT_MAX_RECORDING_BYTES: u64 = 256 * 1024 * 1024;
 
+/// The limit the supervisor emits (`[mcp].max_recording_bytes`), or the
+/// default when it is missing or is no number.
+fn max_recording_bytes(given: Option<&str>) -> u64 {
+    given
+        .and_then(|v| v.trim().parse().ok())
+        .filter(|v| *v > 0)
+        .unwrap_or(DEFAULT_MAX_RECORDING_BYTES)
+}
+
 /// Why a visit ends when its recording reached its cap (`data.reason`,
 /// web's stored reason, the `session_end` reason).
 pub const RECORDING_LIMIT: &str = "recording_limit";
@@ -501,7 +510,11 @@ impl McpRecording {
         Self {
             inner: Arc::new(McpRecordingInner {
                 storage_base,
-                max_bytes: DEFAULT_MAX_RECORDING_BYTES,
+                max_bytes: max_recording_bytes(
+                    std::env::var("VAUBAN_MCP_MAX_RECORDING_BYTES")
+                        .ok()
+                        .as_deref(),
+                ),
                 lease_tx,
                 sessions: Mutex::new(HashMap::new()),
                 opening: Mutex::new(HashMap::new()),
@@ -2047,6 +2060,10 @@ mod tests {
         assert_eq!(DEFAULT_MAX_RECORDING_BYTES, 268_435_456);
         let rec = McpRecording::with_storage_base(std::env::temp_dir());
         assert_eq!(rec.inner.max_bytes, DEFAULT_MAX_RECORDING_BYTES);
+        assert_eq!(max_recording_bytes(Some(" 33554432 ")), 33_554_432);
+        for none in [None, Some(""), Some("0"), Some("-1"), Some("lots")] {
+            assert_eq!(max_recording_bytes(none), DEFAULT_MAX_RECORDING_BYTES);
+        }
     }
 
     fn cap_dir(tag: &str) -> PathBuf {

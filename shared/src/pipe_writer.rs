@@ -274,7 +274,8 @@ fn cost(msg: &Message) -> usize {
             allowed_tools,
             ..
         } => tool_constraints_json.len() + tools_len(allowed_tools),
-        _ => 0,
+        // Any other: what it weighs on the pipe.
+        _ => crate::ipc::encoded_len(msg).min(crate::ipc::MAX_MESSAGE_SIZE),
     };
     long + MESSAGE_COST
 }

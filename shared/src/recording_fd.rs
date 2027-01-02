@@ -93,27 +93,16 @@ pub fn recv_until(
     }
 }
 
-/// Timed `recv_fd` so a missing SCM_RIGHTS payload cannot wedge the caller.
-///
-/// SAFETY INVARIANT: never falls through to a blocking `recv_fd` after the
-/// deadline — the FD-passing socketpair is blocking by default, so a bare
-/// `recv_fd` would park the thread (or tokio worker) indefinitely.
-pub fn recv_fd_timed(socket_fd: RawFd, deadline: Instant) -> Result<OwnedFd, RecordingFdError> {
-    loop {
-        let now = Instant::now();
-        if now >= deadline {
-            return Err(RecordingFdError::FdTimeout);
-        }
-        let remaining_ms = (deadline - now).as_millis().min(i32::MAX as u128) as i32;
-        let ready = ipc::poll_readable(&[socket_fd], remaining_ms.max(1))?;
-        if ready.is_empty() {
-            if Instant::now() >= deadline {
-                return Err(RecordingFdError::FdTimeout);
-            }
-            continue;
-        }
-        return ipc::recv_fd(socket_fd).map_err(RecordingFdError::Ipc);
-    }
+/// [`ipc::only_fd_of`], with the errors of a lease.
+pub fn recv_fd_of(
+    socket_fd: RawFd,
+    request_id: u64,
+    deadline: Instant,
+) -> Result<OwnedFd, RecordingFdError> {
+    ipc::only_fd_of(socket_fd, request_id, deadline).map_err(|e| match e {
+        IpcError::Io(e) if e.kind() == std::io::ErrorKind::TimedOut => RecordingFdError::FdTimeout,
+        e => RecordingFdError::Ipc(e),
+    })
 }
 
 /// The identifier of a request to the supervisor: its answer carries it, so
@@ -122,22 +111,6 @@ pub fn recv_fd_timed(socket_fd: RawFd, deadline: Instant) -> Result<OwnedFd, Rec
 pub fn next_request_id() -> u64 {
     static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     LAST.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1
-}
-
-/// The descriptor of the answer just received: the last one that waits. The
-/// supervisor sends it before its answer, so any earlier one belongs to a
-/// request that was given up; it is closed, never used.
-pub fn recv_last_fd(socket_fd: RawFd, deadline: Instant) -> Result<OwnedFd, RecordingFdError> {
-    let mut last = recv_fd_timed(socket_fd, deadline)?;
-    while !ipc::poll_readable(&[socket_fd], 0)?.is_empty() {
-        // Readable and without a descriptor: the supervisor is gone.
-        let Ok(newer) = ipc::recv_fd(socket_fd) else {
-            break;
-        };
-        warn!("a descriptor of a request given up is closed");
-        last = newer;
-    }
-    Ok(last)
 }
 
 /// Lease a write-side recording file FD from the supervisor broker.
@@ -193,7 +166,7 @@ pub fn lease_write_fd(
                 if !success {
                     return Err(RecordingFdError::Refused(error.unwrap_or_default()));
                 }
-                let owned_fd = recv_last_fd(fd_passing_socket, deadline)?;
+                let owned_fd = recv_fd_of(fd_passing_socket, asked, deadline)?;
                 return Ok(File::from(owned_fd));
             }
             other => {
@@ -263,7 +236,7 @@ mod tests {
                     wait.recv().unwrap();
                 }
                 let file = File::create(root.join(format!("{request_id}"))).unwrap();
-                ipc::send_fd(theirs.as_raw_fd(), file.as_raw_fd()).unwrap();
+                ipc::send_fd(theirs.as_raw_fd(), file.as_raw_fd(), request_id).unwrap();
                 supervisor
                     .send(&Message::RecordingFileResponse {
                         request_id,

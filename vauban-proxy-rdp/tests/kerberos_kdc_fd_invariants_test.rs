@@ -27,8 +27,8 @@ fn main_loop_kdc_response_uses_recv_fd_not_payload() {
         .expect("KerberosKdcResponse arm");
     let arm = &main_rs[idx..idx + 600.min(main_rs.len() - idx)];
     assert!(
-        arm.contains("recv_fd_timed"),
-        "KerberosKdcResponse success path must recv_fd_timed"
+        arm.contains("await_fd_of"),
+        "KerberosKdcResponse success path must await_fd_of"
     );
     assert!(
         !arm.contains("into_inner()"),

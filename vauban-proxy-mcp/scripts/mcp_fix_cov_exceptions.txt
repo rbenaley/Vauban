@@ -297,10 +297,10 @@ vauban-web/src/services/mcp_session.rs:~"MCP visit ended while opening: terminat
 # connection whose thread cannot start is answered as a failure.
 vauban-supervisor/src/main.rs:2661
 vauban-supervisor/src/main.rs:2662
-vauban-supervisor/src/mcp_connect.rs:155
-vauban-supervisor/src/mcp_connect.rs:156
-vauban-supervisor/src/mcp_connect.rs:157
-vauban-supervisor/src/mcp_connect.rs:158
+vauban-supervisor/src/connects.rs:155
+vauban-supervisor/src/connects.rs:156
+vauban-supervisor/src/connects.rs:157
+vauban-supervisor/src/connects.rs:158
 # The semaphore of the data pipe is never closed: acquire cannot fail.
 vauban-proxy-mcp/src/data_pipe.rs:511
 # The boot of web hands its audit client to the hydrator; the daily pass

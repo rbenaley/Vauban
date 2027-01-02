@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 use shared::kerberos::Realm;
 
 use crate::config::{KdcEndpoints, KerberosConfig};
-use crate::tcp_resolve::{AddrDecision, connect_first_reachable, resolve_tcp_targets};
+use crate::tcp_resolve::{AddrDecision, connect_within};
 
 /// Floor of the per-endpoint connect budget. Below this a healthy but
 /// distant KDC would be skipped.
@@ -118,13 +118,14 @@ pub struct KdcConnection {
 /// Connect to the first reachable endpoint, in order, within `budget`.
 ///
 /// Each endpoint gets an equal share of the budget (never less than
-/// [`MIN_ATTEMPT`], never more than what is left), so one unreachable
-/// host cannot starve the ones after it. Name resolution failures and
+/// [`MIN_ATTEMPT`], never more than what is left), its name included, so one
+/// unreachable host cannot starve the ones after it. Name resolution failures and
 /// refused connections move on to the next endpoint. The error is the
 /// last failure, prefixed with how many endpoints were tried.
 pub fn connect_first_kdc(
     endpoints: &[(String, u16)],
     budget: Duration,
+    resolve: impl Fn(&str, u16, Duration) -> Result<Vec<SocketAddr>, String>,
 ) -> Result<KdcConnection, String> {
     if endpoints.is_empty() {
         return Err("no KDC endpoint configured".to_string());
@@ -141,14 +142,17 @@ pub fn connect_first_kdc(
         }
         tried += 1;
         let attempt = share.min(remaining);
-        let addrs = match resolve_tcp_targets(host, *port) {
+        let began = Instant::now();
+        let addrs = match resolve(host, *port, attempt) {
             Ok(addrs) => addrs,
             Err(e) => {
-                last_error = format!("{host}:{port}: resolution failed: {e}");
+                last_error = format!("{host}:{port}: {e}");
                 continue;
             }
         };
-        match connect_first_reachable(&addrs, attempt, |_| AddrDecision::Accept) {
+        // The name and every address of this host share its time.
+        let left = attempt.saturating_sub(began.elapsed());
+        match connect_within(&addrs, left, |_| AddrDecision::Accept) {
             Ok((stream, addr)) => {
                 return Ok(KdcConnection {
                     stream,
@@ -190,6 +194,10 @@ mod tests {
 
     fn realm(s: &str) -> Realm {
         shared::kerberos::normalize_realm(s).unwrap()
+    }
+
+    fn resolve(host: &str, port: u16, _: Duration) -> Result<Vec<SocketAddr>, String> {
+        crate::tcp_resolve::resolve_tcp_targets(host, port).map_err(|e| e.to_string())
     }
 
     /// A port nothing listens on: bind, read the port, drop the listener.
@@ -383,7 +391,7 @@ mod tests {
             ("127.0.0.1".to_string(), first.local_addr().unwrap().port()),
             ("127.0.0.1".to_string(), second.local_addr().unwrap().port()),
         ];
-        let conn = connect_first_kdc(&endpoints, Duration::from_secs(5)).unwrap();
+        let conn = connect_first_kdc(&endpoints, Duration::from_secs(5), resolve).unwrap();
         assert_eq!(conn.endpoint_index, 0);
         assert_eq!(conn.addr, first.local_addr().unwrap());
     }
@@ -396,7 +404,7 @@ mod tests {
             ("no-such-host.vauban.invalid".to_string(), 88),
             ("127.0.0.1".to_string(), live.local_addr().unwrap().port()),
         ];
-        let conn = connect_first_kdc(&endpoints, Duration::from_secs(5)).unwrap();
+        let conn = connect_first_kdc(&endpoints, Duration::from_secs(5), resolve).unwrap();
         assert_eq!(conn.endpoint_index, 2);
         assert_eq!(conn.addr, live.local_addr().unwrap());
     }
@@ -407,20 +415,20 @@ mod tests {
             ("127.0.0.1".to_string(), closed_port()),
             ("127.0.0.1".to_string(), closed_port()),
         ];
-        let err = connect_first_kdc(&endpoints, Duration::from_secs(5)).unwrap_err();
+        let err = connect_first_kdc(&endpoints, Duration::from_secs(5), resolve).unwrap_err();
         assert!(err.contains("tried 2/2"), "{err}");
     }
 
     #[test]
     fn test_connect_first_kdc_without_endpoint_is_an_error() {
-        assert!(connect_first_kdc(&[], Duration::from_secs(1)).is_err());
+        assert!(connect_first_kdc(&[], Duration::from_secs(1), resolve).is_err());
     }
 
     #[test]
     fn test_connect_first_kdc_stops_when_the_budget_is_spent() {
         let endpoints = vec![("127.0.0.1".to_string(), closed_port())];
         let started = Instant::now();
-        let err = connect_first_kdc(&endpoints, Duration::ZERO).unwrap_err();
+        let err = connect_first_kdc(&endpoints, Duration::ZERO, resolve).unwrap_err();
         assert!(err.contains("tried 0/1"), "{err}");
         assert!(started.elapsed() < Duration::from_secs(1));
     }
@@ -442,7 +450,7 @@ mod tests {
                 let barrier = std::sync::Arc::clone(&barrier);
                 std::thread::spawn(move || {
                     barrier.wait();
-                    connect_first_kdc(&endpoints, Duration::from_secs(10))
+                    connect_first_kdc(&endpoints, Duration::from_secs(10), resolve)
                 })
             })
             .collect();

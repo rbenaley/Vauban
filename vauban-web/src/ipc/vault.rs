@@ -3,8 +3,7 @@
 //! Provides async methods to encrypt/decrypt secrets and manage TOTP MFA
 //! via IPC pipes to the vault service.
 //!
-//! Transport/correlation is owned by [`CorrelatedIpcCore`] (no timeout —
-//! INV-CORR-5).
+//! Transport/correlation is owned by [`CorrelatedIpcCore`].
 
 use crate::error::{AppError, AppResult};
 use crate::ipc::correlated::{CorrelatedIpcCore, CorrelatedIpcErrorExt, deliver_or_warn};
@@ -44,6 +43,10 @@ enum VaultResponse {
     },
 }
 
+/// How long the vault may take to answer. Its work is a matter of
+/// milliseconds: past this it is stopped or stuck.
+const VAULT_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// Async IPC client for vauban-vault cryptographic operations.
 pub struct VaultCryptoClient {
     core: CorrelatedIpcCore,
@@ -63,7 +66,7 @@ impl VaultCryptoClient {
 
     async fn call(&self, msg: Message, request_id: u64) -> AppResult<VaultResponse> {
         self.core
-            .request(&self.pending_requests, request_id, &msg, None)
+            .request(&self.pending_requests, request_id, &msg, Some(VAULT_WAIT))
             .await
             .map_err(|e| e.into_app_ipc())
     }
@@ -290,6 +293,25 @@ mod tests {
     use super::*;
     use std::os::fd::AsRawFd;
     use std::sync::atomic::{AtomicU64, Ordering};
+
+    /// A service that is alive and answers nothing: the request ends in its
+    /// time, as a refusal, and leaves nothing behind.
+    #[tokio::test(start_paused = true)]
+    async fn limit_a_request_never_answered_ends_after_its_wait() {
+        let (web, peer) = shared::ipc::IpcChannel::pair().unwrap();
+        let client = super::VaultCryptoClient::new(web.read_fd(), web.write_fd()).unwrap();
+        // The client closes its own end.
+        std::mem::forget(web);
+        let start = tokio::time::Instant::now();
+        assert!(client.encrypt("credentials", "x").await.is_err());
+        let took = start.elapsed();
+        assert!(
+            took >= super::VAULT_WAIT && took < 2 * super::VAULT_WAIT,
+            "{took:?}"
+        );
+        assert!(client.pending_requests.lock().unwrap().is_empty());
+        drop(peer);
+    }
 
     #[test]
     fn test_set_nonblocking() {

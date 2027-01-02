@@ -60,8 +60,13 @@ impl Control {
     }
 
     /// Hand `fd` to the leaf over SCM_RIGHTS, as the supervisor does.
-    fn pass(&self, fd: &impl AsRawFd) {
-        send_fd(self.fd_socket.as_ref().unwrap().as_raw_fd(), fd.as_raw_fd()).unwrap();
+    fn pass(&self, fd: &impl AsRawFd, request_id: u64) {
+        send_fd(
+            self.fd_socket.as_ref().unwrap().as_raw_fd(),
+            fd.as_raw_fd(),
+            request_id,
+        )
+        .unwrap();
     }
 
     /// Next message from the leaf, waiting for it.
@@ -134,7 +139,7 @@ async fn a_brokered_upstream_fd_waits_for_its_visit() {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let brokered = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
     let (mut upstream, _) = listener.accept().unwrap();
-    control.pass(&brokered);
+    control.pass(&brokered, 1);
     control
         .sup
         .send(&Message::TcpConnectResponse {
@@ -176,7 +181,7 @@ async fn attack_a_descriptor_that_does_not_come_is_never_replaced_by_the_next() 
         // SAFETY: one byte from a live buffer, to a socket this test owns.
         let sent = unsafe { libc::send(socket, b"F".as_ptr().cast(), 1, 0) };
         assert_eq!(sent, 1);
-        control.pass(&tempfile::tempfile().unwrap());
+        control.pass(&tempfile::tempfile().unwrap(), announced);
         let (request_id, session_id, error) = (announced, "visit-1".to_string(), None);
         let first = if lease {
             Message::RecordingFileResponse {
@@ -265,7 +270,7 @@ async fn a_recording_lease_gets_the_file_the_supervisor_opened() {
     assert_eq!(relative_path, "2026/12/visit-r/session.mcp.jsonl");
     assert!(!read_only);
     let mut opened = tempfile::tempfile().unwrap();
-    control.pass(&opened);
+    control.pass(&opened, request_id);
     control
         .sup
         .send(&Message::RecordingFileResponse {
@@ -290,7 +295,7 @@ async fn a_recording_lease_gets_the_file_the_supervisor_opened() {
 async fn a_late_recording_reply_never_shifts_onto_the_next_lease() {
     let control = Control::start(true);
     let mut stale = tempfile::tempfile().unwrap();
-    control.pass(&stale);
+    control.pass(&stale, 999);
     control
         .sup
         .send(&Message::RecordingFileResponse {
@@ -307,7 +312,7 @@ async fn a_late_recording_reply_never_shifts_onto_the_next_lease() {
         panic!("expected RecordingFileRequest");
     };
     let mut fresh = tempfile::tempfile().unwrap();
-    control.pass(&fresh);
+    control.pass(&fresh, request_id);
     control
         .sup
         .send(&Message::RecordingFileResponse {

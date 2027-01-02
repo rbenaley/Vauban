@@ -10,7 +10,7 @@ use std::os::unix::io::{FromRawFd, IntoRawFd, RawFd};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use shared::ipc::{IpcChannel, poll_readable, recv_fd};
+use shared::ipc::{IpcChannel, only_fd_of, poll_readable};
 use shared::messages::{
     ControlMessage, LdapBindAndSearchOutcome, LdapBindOutcome, Message, Service,
 };
@@ -101,7 +101,7 @@ fn connect<F: FnMut(ControlMessage)>(
 
     // Step 3: receive the connected FD (non-blocking: poll then a single
     // recv_fd). Never block the mono-thread loop on a missing FD.
-    let Some(owned_fd) = receive_brokered_fd(rt.fd_passing_socket) else {
+    let Some(owned_fd) = receive_brokered_fd(rt.fd_passing_socket, broker_request_id) else {
         warn!("no brokered FD available after successful broker response");
         return Err(NotConnected::Unreachable);
     };
@@ -263,21 +263,12 @@ fn wait_for_tcp_connect_response<F: FnMut(ControlMessage)>(
     }
 }
 
-/// Non-blocking receive of the brokered FD: poll the fd-passing socket briefly
-/// then do a single `recv_fd`. Returns `None` rather than blocking the loop.
-fn receive_brokered_fd(fd_passing_socket: RawFd) -> Option<OwnedFd> {
-    for _ in 0..10 {
-        match poll_readable(&[fd_passing_socket], 50) {
-            Ok(ready) if !ready.is_empty() => match recv_fd(fd_passing_socket) {
-                Ok(fd) => return Some(fd),
-                Err(e) => {
-                    warn!("recv_fd on brokered socket failed: {e}");
-                    return None;
-                }
-            },
-            Ok(_) => continue,
-            Err(_) => return None,
-        }
-    }
-    None
+/// The socket that answers `request_id`, waited for half a second at most:
+/// the supervisor sends it before its answer. The one of a request given up
+/// is closed.
+fn receive_brokered_fd(fd_passing_socket: RawFd, request_id: u64) -> Option<OwnedFd> {
+    let until = Instant::now() + Duration::from_millis(500);
+    only_fd_of(fd_passing_socket, request_id, until)
+        .inspect_err(|e| warn!("recv_fd on brokered socket failed: {e}"))
+        .ok()
 }

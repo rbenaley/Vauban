@@ -11,9 +11,6 @@ use nix::unistd::Pid;
 use std::time::{Duration, Instant};
 use tracing::{error, warn};
 
-/// The one service that may write other messages before its Pong.
-const SERVICE: &str = "proxy_mcp";
-
 /// How long a killed process may take to leave before the watchdog goes on.
 const REAPED_WITHIN: Duration = Duration::from_secs(2);
 
@@ -33,24 +30,25 @@ pub(crate) fn signal(pid: i32, signal: Signal) -> bool {
 /// Wait for one killed process, and for no other: the exit of another
 /// service read here would be lost to the one that restarts it.
 pub(crate) fn reap(service_key: &str, pid: i32) {
-    if pid <= 0 {
-        return;
-    }
-    let until = Instant::now() + REAPED_WITHIN;
-    while let Ok(WaitStatus::StillAlive) = waitpid(Pid::from_raw(pid), Some(WaitPidFlag::WNOHANG)) {
-        if Instant::now() >= until {
-            warn!(pid, "{service_key} was killed and has not left yet");
-            return;
-        }
-        std::thread::sleep(Duration::from_millis(10));
+    if !left_within(pid, REAPED_WITHIN) {
+        warn!(pid, "{service_key} was killed and has not left yet");
     }
 }
 
-/// The service has the whole heartbeat wait to answer, even when it writes
-/// other messages first: the MCP proxy asks for a connection or a recording
-/// at any time, and a busy one is not a dead one.
-pub(crate) fn may_ask_before_it_answers(service_key: &str) -> bool {
-    service_key == SERVICE
+/// Wait for a process that was told to leave, no longer than it takes.
+/// `false`: it is still there after `within`.
+pub(crate) fn left_within(pid: i32, within: Duration) -> bool {
+    if pid <= 0 {
+        return true;
+    }
+    let until = Instant::now() + within;
+    while let Ok(WaitStatus::StillAlive) = waitpid(Pid::from_raw(pid), Some(WaitPidFlag::WNOHANG)) {
+        if Instant::now() >= until {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    true
 }
 
 /// `true` when the watchdog leaves this service as it is. One that answers

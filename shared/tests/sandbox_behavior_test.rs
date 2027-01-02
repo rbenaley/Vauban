@@ -227,7 +227,7 @@ fn delegated_fd_lifecycle_operations_all_work() {
         }
         pid => {
             // Parent = supervisor: delegate the file fd, then reap the child.
-            shared::ipc::send_fd(parent_sock, file.as_raw_fd()).expect("send_fd failed");
+            shared::ipc::send_fd(parent_sock, file.as_raw_fd(), 1).expect("send_fd failed");
             let mut status: libc::c_int = 0;
             // SAFETY: valid pid and status pointer.
             let rc = unsafe { libc::waitpid(pid, &mut status, 0) };

@@ -3,8 +3,8 @@
 //! Provides async methods to check access permissions via IPC pipes
 //! to the Access service (Casbin enforcer).
 //!
-//! Transport/correlation is owned by [`CorrelatedIpcCore`] (no timeout —
-//! INV-CORR-5 — but for the background checks, see [`ANSWER_WAIT`]).
+//! Transport/correlation is owned by [`CorrelatedIpcCore`]; every request ends
+//! within [`ANSWER_WAIT`].
 
 use crate::error::{AppError, AppResult};
 use crate::ipc::correlated::{CorrelatedIpcCore, CorrelatedIpcErrorExt, deliver_or_warn};
@@ -82,12 +82,13 @@ pub struct AccessIpcClient {
     pending_access_requests: StdMutex<HashMap<u64, oneshot::Sender<AccessResp>>>,
 }
 
-/// Longest wait for an answer to a background request of the MCP checks. vauban-access
-/// killed in the middle of one is started again on the same pipes and never
-/// answers it: without a limit, the background check of the visits and the
-/// sanction of a drift would wait until vauban-web restarts. Longer than the
-/// supervisor takes to replace a frozen service.
-pub const ANSWER_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+/// Longest wait for an answer. vauban-access killed in the middle of a request
+/// is started again on the same pipes and never answers it: without a limit,
+/// a page, the background check of the visits and the sanction of a drift
+/// would wait until vauban-web restarts. Longer than the supervisor takes to
+/// replace a frozen service, shorter than a page may take (30 s), which then
+/// says what it does not know.
+pub const ANSWER_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
 
 /// `call`, for [`ANSWER_WAIT`] at most. Past it nobody can say what became of
 /// the request.
@@ -123,17 +124,27 @@ impl AccessIpcClient {
     }
 
     async fn call_rbac(&self, msg: Message, request_id: u64) -> AppResult<RbacResult> {
-        self.core
-            .request(&self.pending_requests, request_id, &msg, None)
-            .await
-            .map_err(|e| e.into_app_ipc())
+        // No request waits for a silent service without end: a page would, and
+        // the periodic check of the sessions too.
+        in_time(async {
+            self.core
+                .request(&self.pending_requests, request_id, &msg, None)
+                .await
+                .map_err(|e| e.into_app_ipc())
+        })
+        .await
     }
 
     async fn call_access(&self, msg: Message, request_id: u64) -> AppResult<AccessResp> {
-        self.core
-            .request(&self.pending_access_requests, request_id, &msg, None)
-            .await
-            .map_err(|e| e.into_app_ipc())
+        // No request waits for a silent service without end: a page would, and
+        // the periodic check of the sessions too.
+        in_time(async {
+            self.core
+                .request(&self.pending_access_requests, request_id, &msg, None)
+                .await
+                .map_err(|e| e.into_app_ipc())
+        })
+        .await
     }
 
     /// Check if a subject has permission to perform an action on a resource.
@@ -1136,10 +1147,9 @@ impl AccessIpcClient {
         group_id: i32,
         user_id: i32,
     ) -> AppResult<Option<Result<(), String>>> {
-        let asked = self.try_remove_group_member(group_id, user_id);
-        match tokio::time::timeout(crate::waits::wait(ANSWER_WAIT), asked).await {
-            Ok(answer) => answer.map(Some),
-            Err(_) => Ok(None),
+        match self.try_remove_group_member(group_id, user_id).await {
+            Err(AppError::Ipc(said)) if said == NO_ANSWER => Ok(None),
+            answer => answer.map(Some),
         }
     }
 
@@ -1687,6 +1697,8 @@ mod tests {
     async fn limit_an_mcp_request_never_answered_ends_after_its_wait() {
         let (web, peer) = shared::ipc::IpcChannel::pair().unwrap();
         let client = super::AccessIpcClient::new(web.read_fd(), web.write_fd()).unwrap();
+        // The client closes its own end.
+        std::mem::forget(web);
         let start = tokio::time::Instant::now();
         let tools = client.compute_mcp_effective_tools("u", "a").await;
         assert!(matches!(tools, Err(crate::error::AppError::Ipc(e)) if e == super::NO_ANSWER));
@@ -1694,10 +1706,17 @@ mod tests {
         assert!(took >= super::ANSWER_WAIT && took < 2 * super::ANSWER_WAIT);
         let check = client.check_access_by_uuid("u", "a", "mcp").await;
         assert!(matches!(check, Err(crate::error::AppError::Ipc(e)) if e == super::NO_ANSWER));
+        // Nor do the requests of a page: a permission nobody confirms is not
+        // granted.
+        assert!(
+            !client
+                .check_permission("u", "assets", "read")
+                .await
+                .unwrap_or(false)
+        );
+        assert!(client.get_asset_group("g").await.is_err());
         // For a removal, "not answered" is no refusal.
         assert_eq!(client.remove_drifted_member(1, 2).await.unwrap(), None);
-        // The client closes its own end.
-        std::mem::forget(web);
         drop(peer);
     }
 

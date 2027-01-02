@@ -36,11 +36,6 @@ use tracing::{debug, warn};
 /// How long the supervisor is given to resolve, connect and answer.
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 
-/// How long the descriptor of a success is waited for. The supervisor
-/// sends it before the answer: it is there already, or lost.
-const FD_WAIT_STEP: Duration = Duration::from_millis(20);
-const FD_WAIT_STEPS: u32 = 25;
-
 /// Why a socket was not obtained. A closed set.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum BrokerError {
@@ -98,7 +93,7 @@ impl Broker {
         Self {
             supervisor_tx,
             fd_socket,
-            next_request_id: AtomicU64::new(1),
+            next_request_id: AtomicU64::new(shared::ipc::random_first_id()),
             pending: Mutex::new(HashMap::new()),
             poisoned: AtomicBool::new(false),
             timeout: CONNECT_TIMEOUT,
@@ -250,7 +245,7 @@ impl Broker {
             return Ok(());
         }
         // A success has a descriptor, whoever waits for it or not.
-        let Some(fd) = self.take_descriptor().await else {
+        let Some(fd) = self.take_descriptor(request_id).await else {
             self.poison();
             return Err(Desynchronised);
         };
@@ -276,27 +271,14 @@ impl Broker {
         self.lock().clear();
     }
 
-    /// The descriptor of the success being handled. Never blocks on
-    /// the socket: it is polled, and read only when readable.
-    async fn take_descriptor(&self) -> Option<OwnedFd> {
+    /// The descriptor of the success being handled, by the number of its
+    /// request. Never blocks on the socket.
+    async fn take_descriptor(&self, request_id: u64) -> Option<OwnedFd> {
         let socket = self.fd_socket?;
-        for _ in 0..FD_WAIT_STEPS {
-            match shared::ipc::poll_readable(&[socket], 0) {
-                Ok(ready) if !ready.is_empty() => {
-                    return match shared::ipc::recv_fd(socket) {
-                        Ok(fd) => Some(fd),
-                        Err(e) => {
-                            warn!(error = %e, "descriptor-passing socket failed");
-                            None
-                        }
-                    };
-                }
-                Ok(_) => {}
-                Err(e) => warn!(error = %e, "poll of the descriptor-passing socket failed"),
-            }
-            tokio::time::sleep(FD_WAIT_STEP).await;
-        }
-        None
+        shared::correlated_ipc::await_fd_of(socket, request_id, shared::correlated_ipc::FD_WITHIN)
+            .await
+            .inspect_err(|e| warn!(request_id, error = %e, "brokered descriptor not received"))
+            .ok()
     }
 }
 
@@ -384,7 +366,7 @@ mod tests {
         assert_eq!(token, vec![1, 2, 3]);
 
         let (near, mut far) = connected_pair().await;
-        shared::ipc::send_fd(bench.supervisor_fd_socket.as_raw_fd(), near.as_raw_fd()).unwrap();
+        shared::ipc::send_fd(bench.supervisor_fd_socket.as_raw_fd(), near.as_raw_fd(), id).unwrap();
         drop(near);
         bench.broker.on_response(id, "s-1", true).await.unwrap();
 
@@ -408,11 +390,21 @@ mod tests {
 
         // The supervisor serves b, then a.
         let (near_b, mut far_b) = connected_pair().await;
-        shared::ipc::send_fd(bench.supervisor_fd_socket.as_raw_fd(), near_b.as_raw_fd()).unwrap();
+        shared::ipc::send_fd(
+            bench.supervisor_fd_socket.as_raw_fd(),
+            near_b.as_raw_fd(),
+            id_b,
+        )
+        .unwrap();
         drop(near_b);
         bench.broker.on_response(id_b, "s-b", true).await.unwrap();
         let (near_a, mut far_a) = connected_pair().await;
-        shared::ipc::send_fd(bench.supervisor_fd_socket.as_raw_fd(), near_a.as_raw_fd()).unwrap();
+        shared::ipc::send_fd(
+            bench.supervisor_fd_socket.as_raw_fd(),
+            near_a.as_raw_fd(),
+            id_a,
+        )
+        .unwrap();
         drop(near_a);
         bench.broker.on_response(id_a, "s-a", true).await.unwrap();
 
@@ -453,6 +445,7 @@ mod tests {
         shared::ipc::send_fd(
             bench.supervisor_fd_socket.as_raw_fd(),
             near_late.as_raw_fd(),
+            id_late,
         )
         .unwrap();
         drop(near_late);
@@ -468,7 +461,12 @@ mod tests {
         let next = ask(&bench, "s-next");
         let (id_next, ..) = next_request(&mut bench).await;
         let (near, mut far) = connected_pair().await;
-        shared::ipc::send_fd(bench.supervisor_fd_socket.as_raw_fd(), near.as_raw_fd()).unwrap();
+        shared::ipc::send_fd(
+            bench.supervisor_fd_socket.as_raw_fd(),
+            near.as_raw_fd(),
+            id_next,
+        )
+        .unwrap();
         drop(near);
         bench
             .broker
@@ -489,7 +487,7 @@ mod tests {
         let waiting = ask(&bench, "s-mine");
         let (id, ..) = next_request(&mut bench).await;
         let (near, mut far) = connected_pair().await;
-        shared::ipc::send_fd(bench.supervisor_fd_socket.as_raw_fd(), near.as_raw_fd()).unwrap();
+        shared::ipc::send_fd(bench.supervisor_fd_socket.as_raw_fd(), near.as_raw_fd(), id).unwrap();
         drop(near);
         bench.broker.on_response(id, "s-other", true).await.unwrap();
         assert_eq!(waiting.await.unwrap().err(), Some(BrokerError::Refused));
@@ -602,6 +600,7 @@ mod tests {
         shared::ipc::send_fd(
             bench.supervisor_fd_socket.as_raw_fd(),
             supervisor_side.as_raw_fd(),
+            id,
         )
         .unwrap();
         bench.broker.on_response(id, "s-1", true).await.unwrap();
@@ -638,10 +637,10 @@ mod tests {
     fn the_descriptor_socket_is_read_only_when_readable() {
         let src = include_str!("broker.rs");
         let shipped = src.split("#[cfg(test)]").next().unwrap();
-        assert_eq!(shipped.matches("recv_fd(").count(), 1);
-        let poll = shipped.find("poll_readable(&[socket], 0)").unwrap();
-        let recv = shipped.find("recv_fd(socket)").unwrap();
-        assert!(poll < recv);
+        assert_eq!(shipped.matches("await_fd_of(").count(), 1);
+        for blocking in ["recv_fd(", "only_fd_of(", "recvmsg("] {
+            assert!(!shipped.contains(blocking), "`{blocking}`");
+        }
         for forbidden in [
             "TcpStream::connect",
             "TcpSocket",

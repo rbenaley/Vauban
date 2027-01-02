@@ -28,7 +28,7 @@
 //! returns [`AccessDecision`] (NEVER `Result`), and every variant other
 //! than `Granted` MUST be treated as a denial by the caller.
 
-use crate::correlated_ipc::{CorrelatedIpcCore, CorrelatedIpcError, random_first_id};
+use crate::correlated_ipc::{CorrelatedIpcCore, CorrelatedIpcError};
 use crate::messages::{AccessRequest, AccessResponse, Message};
 use std::collections::HashMap;
 use std::io;
@@ -393,12 +393,7 @@ impl AccessGuard {
         read_fd: RawFd,
         write_fd: RawFd,
     ) -> Result<AccessGuardWiring, AccessGuardError> {
-        let mut client = RbacClient::new(read_fd, write_fd)?;
-        if protocol == PROTOCOL_MCP {
-            // This pipe outlives the proxy when it restarts with web.
-            client.core = client.core.starting_at(random_first_id());
-            client.own_writer = true;
-        }
+        let client = RbacClient::new(read_fd, write_fd)?;
         let guard = Arc::new(Self {
             client,
             timeout: RBAC_RECHECK_TIMEOUT,
@@ -423,10 +418,6 @@ impl AccessGuard {
     /// and the supervisor's restart loop will eventually replace us.
     pub fn spawn_dispatcher(self: &Arc<Self>) -> tokio::task::JoinHandle<()> {
         let this = Arc::clone(self);
-        if let Err(e) = this.client.start_writer() {
-            // Every request is refused: nothing writes them.
-            error!(protocol = this.protocol, error = %e, "AccessGuard writer not started");
-        }
         tokio::spawn(async move {
             info!(protocol = this.protocol, "AccessGuard dispatcher started");
             if let Err(e) = this.client.run_dispatcher().await {
@@ -749,19 +740,7 @@ fn read_fd_from_env(name: &'static str) -> Result<RawFd, AccessGuardError> {
 struct RbacClient {
     core: CorrelatedIpcCore,
     pending: StdMutex<HashMap<u64, oneshot::Sender<AccessResponse>>>,
-    /// The pipe is written by a thread of its own (proxy-mcp, whose requests
-    /// carry the arguments of a call). Its write end blocks when access stops
-    /// reading: that thread is then held, never one of the runtime, and a
-    /// request still fails within the guard's timeout.
-    own_writer: bool,
-    writer: std::sync::OnceLock<std::sync::mpsc::SyncSender<Outgoing>>,
 }
-
-/// Requests waiting for the writer thread; past it one fails at once.
-const ACCESS_SEND_QUEUE: usize = 64;
-
-/// A request for the writer thread, and where it says how the write went.
-type Outgoing = (Message, oneshot::Sender<Result<(), String>>);
 
 #[derive(Debug, thiserror::Error)]
 enum RbacClientError {
@@ -791,51 +770,17 @@ impl RbacClient {
         Ok(Self {
             core: CorrelatedIpcCore::from_fds(read_fd, write_fd)?,
             pending: StdMutex::new(HashMap::new()),
-            own_writer: false,
-            writer: std::sync::OnceLock::new(),
         })
     }
 
-    /// Start the thread that writes, when there is one. It ends with the
-    /// client: its queue closes.
-    fn start_writer(&self) -> io::Result<()> {
-        if !self.own_writer {
-            return Ok(());
-        }
-        let (writer, queue) = std::sync::mpsc::sync_channel::<Outgoing>(ACCESS_SEND_QUEUE);
-        let pipe = self.core.channel_arc();
-        std::thread::Builder::new()
-            .name("access-send".into())
-            .spawn(move || {
-                while let Ok((msg, done)) = queue.recv() {
-                    let _ = done.send(pipe.send(&msg).map_err(|e| e.to_string()));
-                }
-            })?;
-        let _ = self.writer.set(writer);
-        Ok(())
-    }
-
-    /// Send `msg`, which carries `request_id`, and wait for its answer.
+    /// Send `msg`, which carries `request_id`, and wait for its answer. The
+    /// pipe is written by the thread of the core: an access service that reads
+    /// no more holds that thread, never the proxy's.
     async fn ask(&self, request_id: u64, msg: Message) -> Result<AccessResponse, RbacClientError> {
-        if !self.own_writer {
-            return Ok(self
-                .core
-                .request(&self.pending, request_id, &msg, None)
-                .await?);
-        }
-        let not_sent = |why: &str| RbacClientError::SendFailed(why.to_string());
-        let writer = self.writer.get().ok_or_else(|| not_sent("no writer"))?;
-        let (tx, answer) = oneshot::channel();
-        let _pending = CorrelatedIpcCore::insert_pending(&self.pending, request_id, tx);
-        let (done, written) = oneshot::channel();
-        writer
-            .try_send((msg, done))
-            .map_err(|_| not_sent("access send queue full"))?;
-        written
-            .await
-            .map_err(|_| not_sent("writer stopped"))?
-            .map_err(RbacClientError::SendFailed)?;
-        answer.await.map_err(|_| RbacClientError::ConnectionClosed)
+        Ok(self
+            .core
+            .request(&self.pending, request_id, &msg, None)
+            .await?)
     }
 
     /// Snapshot of the pending-map size. Test-only observability:
@@ -1559,7 +1504,7 @@ mod tests {
     /// answers the supervisor, which would restart every proxy otherwise.
     #[test]
     fn battle_an_access_that_stops_reading_never_freezes_the_proxy() {
-        const CALLS: usize = ACCESS_SEND_QUEUE + 20;
+        const CALLS: usize = 84;
         let (read_fd, write_fd, stub) = pipe_pair();
         let (told, seen) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
@@ -1569,8 +1514,7 @@ mod tests {
                 .build()
                 .unwrap();
             rt.block_on(async move {
-                let mut client = RbacClient::new(read_fd, write_fd).unwrap();
-                client.own_writer = true;
+                let client = RbacClient::new(read_fd, write_fd).unwrap();
                 let metrics = Arc::new(CountingMetrics::default());
                 let guard = Arc::new(AccessGuard {
                     client,
@@ -1600,17 +1544,6 @@ mod tests {
         // Frees what is still held on the pipe.
         drop(stub);
         assert_eq!(end, Ok((0, CALLS as u64, 0)), "(granted, refused, waiting)");
-    }
-
-    /// Without its writer, nothing is sent and nothing granted.
-    #[tokio::test]
-    async fn a_guard_whose_writer_never_started_refuses() {
-        let (read_fd, write_fd, _stub) = pipe_pair();
-        let mut client = RbacClient::new(read_fd, write_fd).unwrap();
-        client.own_writer = true;
-        let refused = client.check_access_by_uuid("u", "a", PROTOCOL_MCP).await;
-        assert!(matches!(refused, Err(RbacClientError::SendFailed(_))));
-        assert_eq!(client.pending_count(), 0);
     }
 
     /// Attack: proxy-mcp restarts while access is slow. What access answers to

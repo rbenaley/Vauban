@@ -3,9 +3,10 @@
 //! proxy from stopping the others.
 #![allow(clippy::unwrap_used, clippy::panic)]
 
+use super::tests::send_heartbeat;
 use super::*;
-use crate::mcp_connect::{
-    Asked, CONNECTS_BUSY, MAX_CONNECTS, MAX_CONNECTS_PER_SERVER, MAX_LOOKUPS, McpConnects,
+use crate::connects::{
+    Asked, CONNECTS_BUSY, Connects, MAX_CONNECTS, MAX_CONNECTS_PER_SERVER, MAX_LOOKUPS,
 };
 use crate::tcp_resolve::{AddrDecision, connect_within};
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -38,7 +39,7 @@ struct Bastion {
     web: IpcChannel,
     proxy: IpcChannel,
     fds: std::os::unix::net::UnixStream,
-    guards: McpConnectGuards,
+    guards: ConnectGuards,
 }
 
 fn bastion() -> Bastion {
@@ -46,10 +47,6 @@ fn bastion() -> Bastion {
     let (mut proxy_state, proxy) = child("proxy_mcp", 12);
     let (ours, fds) = std::os::unix::net::UnixStream::pair().unwrap();
     proxy_state.fd_passing_socket = Some(ours.into());
-    let mcp = crate::config::McpConfig {
-        allow_loopback_targets: true,
-        ..Default::default()
-    };
     Bastion {
         children: HashMap::from([
             ("web".to_string(), web_state),
@@ -58,7 +55,7 @@ fn bastion() -> Bastion {
         web,
         proxy,
         fds,
-        guards: McpConnectGuards::from_config(&mcp, 443),
+        guards: tests::guards(true),
     }
 }
 
@@ -70,7 +67,9 @@ fn asked(request_id: u64, port: u16) -> Asked {
         port,
         requester: "web".into(),
         requester_pid: 11,
-        proxy_pid: 12,
+        target: "proxy_mcp",
+        target_pid: 12,
+        answer: crate::connects::Answer::Tcp,
     }
 }
 
@@ -186,7 +185,6 @@ fn e2e_a_silent_mcp_server_does_not_hold_the_loop() {
         &b.children,
         &crate::config::MailerConfig::default(),
         &crate::config::LdapConfig::default(),
-        &IacsTunnelGuards::from_config(&crate::config::IacsTunnelSupervisorConfig::default()),
         &b.guards,
     );
     assert!(
@@ -209,7 +207,7 @@ fn a_ready_connection_wakes_the_loop() {
     let port = server.local_addr().unwrap().port();
     let connects = &b.guards.connects;
     connects
-        .start(asked(1, port), Duration::from_secs(5), |_| false)
+        .start_now(asked(1, port), Duration::from_secs(5), |_| false)
         .unwrap();
     let began = Instant::now();
     connects.wait(Duration::from_secs(20));
@@ -228,7 +226,7 @@ fn limit_connections_under_way_are_bounded() {
     let gate = Arc::new((Mutex::new(false), Condvar::new()));
     let start = |id: usize, port: u16| {
         let gate = Arc::clone(&gate);
-        connects.start(asked(id as u64, port), Duration::from_secs(1), move |_| {
+        connects.start_now(asked(id as u64, port), Duration::from_secs(1), move |_| {
             let (open, turn) = &*gate;
             drop(
                 turn.wait_while(open.lock().unwrap(), |open| !*open)
@@ -270,7 +268,7 @@ fn battle_connections_at_once_are_each_handed_over_once() {
     for id in 0..40u64 {
         let port = servers[id as usize % 4].local_addr().unwrap().port();
         connects
-            .start(asked(id, port), Duration::from_secs(5), |_| false)
+            .start_now(asked(id, port), Duration::from_secs(5), |_| false)
             .unwrap();
     }
     while connects.under_way() > 0 {
@@ -297,7 +295,7 @@ fn attack_a_connection_of_a_former_proxy_reaches_no_one() {
     let mut b = bastion();
     let connects = b.guards.connects.clone();
     connects
-        .start(asked(3, port), Duration::from_secs(5), |_| false)
+        .start_now(asked(3, port), Duration::from_secs(5), |_| false)
         .unwrap();
     b.children.get_mut("proxy_mcp").unwrap().pid = 99;
     connects.settle(&b.children);
@@ -317,7 +315,7 @@ fn attack_a_connection_of_a_former_web_reaches_no_one() {
     let mut b = bastion();
     let connects = b.guards.connects.clone();
     connects
-        .start(asked(4, port), Duration::from_secs(5), |_| false)
+        .start_now(asked(4, port), Duration::from_secs(5), |_| false)
         .unwrap();
     b.children.get_mut("web").unwrap().pid = 98;
     connects.settle(&b.children);
@@ -341,7 +339,7 @@ fn a_proxy_that_asks_for_itself_is_told_once() {
         ..asked(5, port)
     };
     connects
-        .start(own, Duration::from_secs(5), |_| false)
+        .start_now(own, Duration::from_secs(5), |_| false)
         .unwrap();
     connects.settle(&b.children);
     assert_eq!(answers(&b.proxy), [(5, true)]);
@@ -395,25 +393,279 @@ fn a_proxy_that_asks_before_it_answers_is_not_judged_dead() {
     assert_eq!(deferred.len(), 2, "and its requests are kept");
 }
 
-/// The heartbeat of the other services is read as before: their first
-/// message ends the wait, and one without a Pong counts as missed.
+/// Any service that asks for something before it answers is alive, and every
+/// one of them has the same time: together, not one after the other.
 #[test]
-fn the_heartbeat_of_the_other_services_is_read_once() {
-    for key in ["proxy_ssh", "proxy_rdp", "proxy_db", "proxy_iacs", "web"] {
-        let (mut state, side) = child(key, 12);
-        let ask = Message::RecordingFileRequest {
-            request_id: 1,
-            session_id: "s".into(),
-            relative_path: "2026/12/s/session.cast".into(),
-            read_only: false,
-        };
-        side.send(&ask).unwrap();
-        let mut deferred = Vec::new();
-        let began = Instant::now();
-        send_heartbeat(key, &mut state, &mut deferred);
-        assert!(began.elapsed() < PONG_WITHIN / 2, "{key}");
-        assert_eq!((state.missed_heartbeats, deferred.len()), (1, 1), "{key}");
+fn attack_a_busy_service_is_not_judged_dead() {
+    let keys = ["proxy_ssh", "proxy_rdp", "proxy_db", "proxy_iacs", "web"];
+    let mut children = HashMap::new();
+    let mut busy = Vec::new();
+    for key in keys {
+        let (state, side) = child(key, 12);
+        children.insert(key.to_string(), state);
+        busy.push(std::thread::spawn(move || {
+            let ask = Message::RecordingFileRequest {
+                request_id: 1,
+                session_id: "s".into(),
+                relative_path: "2026/12/s/session.cast".into(),
+                read_only: false,
+            };
+            side.send(&ask).unwrap();
+            let _ = side.recv().unwrap();
+            std::thread::sleep(Duration::from_millis(300));
+            let stats = ServiceStats::default();
+            let pong = Message::Control(ControlMessage::Pong { seq: 1, stats });
+            side.send(&pong).unwrap();
+            side
+        }));
     }
+    let mut deferred = Vec::new();
+    let began = Instant::now();
+    send_heartbeats(&mut children, &mut deferred);
+    assert!(began.elapsed() < Duration::from_millis(1200), "at once");
+    let _sides: Vec<_> = busy.into_iter().map(|t| t.join().unwrap()).collect();
+    assert_eq!(deferred.len(), keys.len());
+    assert!(deferred.iter().all(|(_, pid, _)| *pid == 12));
+    assert!(children.values().all(|c| c.missed_heartbeats == 0));
+}
+
+/// A silent service holds the loop once; the next Pings wait for it a moment
+/// only, and its late Pong still counts.
+#[test]
+fn limit_a_silent_service_holds_the_loop_once() {
+    let (mut state, side) = child("vault", 12);
+    let began = Instant::now();
+    send_heartbeat("vault", &mut state, &mut Vec::new());
+    assert!(began.elapsed() >= PONG_WITHIN - Duration::from_millis(100));
+    let began = Instant::now();
+    send_heartbeat("vault", &mut state, &mut Vec::new());
+    assert!(began.elapsed() < PONG_WITHIN / 2);
+    assert_eq!(state.missed_heartbeats, 2);
+    let stats = ServiceStats::default();
+    side.send(&Message::Control(ControlMessage::Pong { seq: 2, stats }))
+        .unwrap();
+    send_heartbeat("vault", &mut state, &mut Vec::new());
+    assert_eq!(state.missed_heartbeats, 0);
+}
+
+/// A request read from a process that left is not answered to the one that
+/// took its place: its numbers are its own.
+#[test]
+fn attack_a_request_of_a_former_process_is_not_answered_to_the_next() {
+    let b = bastion();
+    let dir = tempfile::tempdir().unwrap();
+    let ask = |request_id| Message::RecordingFileRequest {
+        request_id,
+        session_id: "s".into(),
+        relative_path: "nowhere".into(),
+        read_only: true,
+    };
+    let config = SupervisorConfig::load_from_dir_with_env(
+        &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../config"),
+        crate::config::Environment::Development,
+    )
+    .unwrap();
+    process_service_messages(
+        &b.children,
+        dir.path().to_str().unwrap(),
+        "",
+        &config.mailer,
+        &config.auth.ldaps,
+        &config.auth.kerberos,
+        &config.server.tls,
+        &b.guards,
+        vec![("web".into(), 10, ask(1)), ("web".into(), 11, ask(2))],
+    );
+    let answered: Vec<u64> = std::iter::from_fn(|| b.web.try_recv().ok())
+        .map(|m| match m {
+            Message::RecordingFileResponse { request_id, .. } => request_id,
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    assert_eq!(answered, [2]);
+}
+
+/// Two members of a group that left together, and a service nobody is linked
+/// to: each is restarted once.
+#[test]
+fn a_group_is_restarted_once() {
+    let left = |keys: &[&str]| restarted_together(keys.iter().map(|k| k.to_string()).collect());
+    let group = left(&["web"]);
+    assert!(group.contains(&"proxy_ssh") && !group.contains(&"vault"));
+    assert_eq!(left(&["web", "proxy_ssh", "proxy_rdp", "web"]), group);
+    assert_eq!(left(&["access", "vault", "access"]), ["access", "vault"]);
+    assert!(left(&[]).is_empty());
+}
+
+/// A service that could not read its pipe names the other end: both get a new
+/// pipe, so both are restarted, even before their first heartbeat.
+#[test]
+fn an_unreadable_pipe_restarts_both_of_its_ends() {
+    use shared::pipe_store::exit_code_for_lost_pipe;
+    let (mut access, _side) = child("access", 0);
+    access.ever_ponged = false;
+    let config = SupervisorConfig::load_from_dir_with_env(
+        &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../config"),
+        crate::config::Environment::Development,
+    )
+    .unwrap();
+    let mut pending = Vec::new();
+    apply_respawn_policy(
+        "access",
+        Some(exit_code_for_lost_pipe(Service::Vault)),
+        &mut access,
+        &config,
+        &HashMap::new(),
+        3,
+        &mut pending,
+        -1,
+        None,
+        None,
+    );
+    assert_eq!(pending, ["access", "vault"]);
+}
+
+/// Every protocol, through the real broker handler: a silent target is waited
+/// for beside the loop, and the socket of a live one is handed over with its
+/// number.
+#[test]
+fn e2e_no_protocol_holds_the_loop() {
+    let quiet = silent();
+    let live = TcpListener::bind("127.0.0.1:0").unwrap();
+    let live = live.local_addr().unwrap();
+    for (target, key, protocol, asker) in [
+        (Service::ProxySsh, "proxy_ssh", "ssh", "web"),
+        (Service::ProxyRdp, "proxy_rdp", "rdp", "web"),
+        (
+            Service::ProxyIacs,
+            "proxy_iacs",
+            "iacs_modbus",
+            "proxy_iacs",
+        ),
+        (Service::Mailer, "mailer", "", "mailer"),
+        (Service::Auth, "auth", "", "auth"),
+    ] {
+        let mut b = bastion();
+        let (mut state, side) = child(key, 13);
+        let (ours, fds) = std::os::unix::net::UnixStream::pair().unwrap();
+        state.fd_passing_socket = Some(ours.into());
+        b.children.insert(key.to_string(), state);
+        let began = Instant::now();
+        for (request_id, port) in [(5, quiet.addr.port()), (6, live.port())] {
+            let sid = format!("loop-{key}-{port}");
+            let session_token = if protocol.is_empty() {
+                Vec::new()
+            } else {
+                tests::token_for_at("127.0.0.1", port, &sid, target, protocol)
+            };
+            let mailer = crate::config::MailerConfig {
+                enabled: true,
+                smtp_host: "127.0.0.1".into(),
+                smtp_port: port,
+                ..Default::default()
+            };
+            let ldap = crate::config::LdapConfig {
+                enabled: true,
+                url: format!("ldaps://127.0.0.1:{port}"),
+                ..Default::default()
+            };
+            handle_tcp_connect_request(
+                TcpConnectPayload {
+                    request_id,
+                    session_id: sid,
+                    host: "127.0.0.1".into(),
+                    port,
+                    target_service: target,
+                    session_token,
+                },
+                &b.children[asker].channel,
+                asker,
+                &b.children,
+                &mailer,
+                &ldap,
+                &b.guards,
+            );
+        }
+        assert!(began.elapsed() < Duration::from_millis(900), "{key}");
+        // The live one does not wait for the silent one.
+        while answers(&side).is_empty() {
+            assert!(began.elapsed() < Duration::from_secs(5), "{key}");
+            b.guards.connects.wait(Duration::from_millis(20));
+            b.guards.connects.finish(&b.children, mcp_connect_budget());
+        }
+        let fd = shared::ipc::next_fd_of(fds.as_raw_fd(), 6).expect("its socket, by number");
+        let stream = TcpStream::from(fd);
+        assert_eq!(stream.peer_addr().unwrap(), live, "{key}");
+        assert_eq!(b.guards.connects.under_way(), 1, "{key}: the silent one");
+    }
+}
+
+/// The bastion and the metadata service of a cloud, for each protocol an
+/// asset names: refused before any connection, whatever the token.
+#[test]
+fn attack_an_asset_that_points_at_the_bastion_is_rejected() {
+    let own = TcpListener::bind("127.0.0.1:0").unwrap();
+    own.set_nonblocking(true).unwrap();
+    let port = own.local_addr().unwrap().port();
+    for (target, key, protocol, asker) in [
+        (Service::ProxySsh, "proxy_ssh", "ssh", "web"),
+        (Service::ProxyRdp, "proxy_rdp", "rdp", "web"),
+        (
+            Service::ProxyIacs,
+            "proxy_iacs",
+            "iacs_modbus",
+            "proxy_iacs",
+        ),
+        (Service::ProxyDb, "proxy_db", "postgres", "proxy_db"),
+        (Service::ProxyMcp, "proxy_mcp", "mcp", "web"),
+    ] {
+        let mut b = bastion();
+        b.guards = tests::guards(false);
+        let (mut state, side) = child(key, 13);
+        let (ours, _fds) = std::os::unix::net::UnixStream::pair().unwrap();
+        state.fd_passing_socket = Some(ours.into());
+        b.children.insert(key.to_string(), state);
+        let metadata = std::net::Ipv4Addr::new(169, 254, 169, 254);
+        let mapped = metadata.to_ipv6_mapped().to_string();
+        for host in ["127.0.0.1", &metadata.to_string(), &mapped] {
+            let sid = format!("own-{key}-{host}-{port}");
+            let token = tests::token_for_at(host, port, &sid, target, protocol);
+            handle_tcp_connect_request(
+                TcpConnectPayload {
+                    request_id: 8,
+                    session_id: sid,
+                    host: host.into(),
+                    port,
+                    target_service: target,
+                    session_token: token,
+                },
+                &b.children[asker].channel,
+                asker,
+                &b.children,
+                &crate::config::MailerConfig::default(),
+                &crate::config::LdapConfig::default(),
+                &b.guards,
+            );
+            b.guards.connects.settle(&b.children);
+            let reader = if asker == "web" { &b.web } else { &side };
+            assert_eq!(refusal(reader), "Access denied", "{key} {host}");
+        }
+    }
+    assert!(own.accept().is_err(), "nothing reached the bastion");
+}
+
+/// The places of one protocol are not those of another.
+#[test]
+fn attack_silent_ssh_targets_leave_their_places_to_the_directory() {
+    let connects = Connects::default();
+    let mut held = Vec::new();
+    for n in 0..MAX_CONNECTS {
+        held.push(connects.place("proxy_ssh", &format!("h{n}"), 22).unwrap());
+    }
+    assert!(connects.place("proxy_ssh", "one-more", 22).is_none());
+    assert!(connects.place("auth", "dc01.contoso.com", 636).is_some());
+    drop(held);
+    assert!(connects.place("proxy_ssh", "one-more", 22).is_some());
 }
 
 /// A proxy that writes without end and never answers does not hold the loop.
@@ -448,7 +700,7 @@ fn a_stopped_mcp_proxy_restarts_no_one() {
     assert!(ssh_side.try_recv().is_ok(), "the others are");
     let stopped = children.get_mut("proxy_mcp").unwrap();
     assert_eq!(stopped.missed_heartbeats, 9);
-    assert!(mcp_watchdog::left_alone("proxy_mcp", stopped, 3, 10));
+    assert!(watchdog::left_alone("proxy_mcp", stopped, 3, 10));
 }
 
 /// Past the hourly limit a proxy that answers no more is stopped alone.
@@ -460,7 +712,7 @@ fn limit_a_proxy_that_never_answers_is_stopped_alone() {
         .unwrap();
     let (mut state, _proxy) = child("proxy_mcp", process.id() as i32);
     state.respawn_count = 3;
-    let left = |key: &str, state: &mut ChildState| mcp_watchdog::left_alone(key, state, 3, 3);
+    let left = |key: &str, state: &mut ChildState| watchdog::left_alone(key, state, 3, 3);
     assert!(!left("proxy_mcp", &mut state), "it answers");
     state.missed_heartbeats = 3;
     state.respawn_count = 2;
@@ -483,9 +735,9 @@ fn limit_any_service_past_its_restarts_is_stopped_alone() {
         let mut process = tests::standing_process();
         let (mut state, _side) = child(key, process.id() as i32);
         (state.missed_heartbeats, state.respawn_count) = (3, 2);
-        assert!(!mcp_watchdog::left_alone(key, &mut state, 3, 3), "{key}");
+        assert!(!watchdog::left_alone(key, &mut state, 3, 3), "{key}");
         state.respawn_count = 3;
-        assert!(mcp_watchdog::left_alone(key, &mut state, 3, 3), "{key}");
+        assert!(watchdog::left_alone(key, &mut state, 3, 3), "{key}");
         assert_eq!(state.pid, 0, "{key}");
         assert!(!process.wait().unwrap().success(), "{key}: by a signal");
     }
@@ -495,11 +747,11 @@ fn limit_any_service_past_its_restarts_is_stopped_alone() {
 #[test]
 fn attack_a_signal_for_a_stopped_service_reaches_nobody() {
     for pid in [0, -1, -2, i32::MIN] {
-        assert!(!mcp_watchdog::signal(pid, Signal::SIGTERM), "{pid}");
-        mcp_watchdog::reap("vault", pid);
+        assert!(!watchdog::signal(pid, Signal::SIGTERM), "{pid}");
+        watchdog::reap("vault", pid);
     }
     let mut process = tests::standing_process();
-    assert!(mcp_watchdog::signal(process.id() as i32, Signal::SIGKILL));
+    assert!(watchdog::signal(process.id() as i32, Signal::SIGKILL));
     process.wait().unwrap();
 }
 
@@ -527,9 +779,9 @@ fn a_linked_restart_never_takes_the_exit_of_another_service() {
     let (killed, other) = (tests::standing_process(), tests::standing_process());
     let pids = [killed.id() as i32, other.id() as i32];
     for pid in pids {
-        assert!(mcp_watchdog::signal(pid, Signal::SIGKILL));
+        assert!(watchdog::signal(pid, Signal::SIGKILL));
     }
-    mcp_watchdog::reap("proxy_ssh", pids[0]);
+    watchdog::reap("proxy_ssh", pids[0]);
     assert_eq!(
         waitpid(Pid::from_raw(pids[0]), None),
         Err(nix::errno::Errno::ECHILD),
@@ -639,7 +891,7 @@ fn connect_once(b: &Bastion, server: &TcpListener, request_id: u64) {
     let port = server.local_addr().unwrap().port();
     b.guards
         .connects
-        .start(asked(request_id, port), Duration::from_secs(5), |_| false)
+        .start_now(asked(request_id, port), Duration::from_secs(5), |_| false)
         .unwrap();
     b.guards.connects.settle(&b.children);
     assert_eq!(b.guards.connects.under_way(), 0, "its place is given back");
@@ -680,7 +932,7 @@ fn a_proxy_that_cannot_take_the_socket_is_a_failure_web_reads() {
     drop(fds);
     let port = server.local_addr().unwrap().port();
     let connects = &guards.connects;
-    let start = |id| connects.start(asked(id, port), Duration::from_secs(5), |_| false);
+    let start = |id| connects.start_now(asked(id, port), Duration::from_secs(5), |_| false);
     start(2).unwrap();
     connects.settle(&children);
     let why = refusal(&web);
@@ -707,7 +959,7 @@ fn a_proxy_whose_pipe_is_gone_is_a_failure_web_reads() {
     let port = server.local_addr().unwrap().port();
     let connects = &guards.connects;
     connects
-        .start(asked(1, port), Duration::from_secs(5), |_| false)
+        .start_now(asked(1, port), Duration::from_secs(5), |_| false)
         .unwrap();
     connects.settle(&children);
     let why = refusal(&web);
@@ -732,7 +984,7 @@ fn a_web_that_left_stops_no_connection() {
     let connects = &guards.connects;
     let start = |id, refused| {
         connects
-            .start(asked(id, port), Duration::from_secs(5), move |_| refused)
+            .start_now(asked(id, port), Duration::from_secs(5), move |_| refused)
             .unwrap();
     };
     start(1, true);
@@ -759,7 +1011,7 @@ fn limit_a_connection_past_the_limit_is_told_at_once() {
     for id in 0..MAX_CONNECTS_PER_SERVER as u64 {
         let gate = Arc::clone(&gate);
         connects
-            .start(asked(id, port), Duration::from_secs(1), move |_| {
+            .start_now(asked(id, port), Duration::from_secs(1), move |_| {
                 let (open, turn) = &*gate;
                 drop(
                     turn.wait_while(open.lock().unwrap(), |open| !*open)
@@ -784,14 +1036,13 @@ fn limit_a_connection_past_the_limit_is_told_at_once() {
         &b.children,
         &crate::config::MailerConfig::default(),
         &crate::config::LdapConfig::default(),
-        &IacsTunnelGuards::from_config(&crate::config::IacsTunnelSupervisorConfig::default()),
         &b.guards,
     );
     assert_eq!(refusal(&b.web), CONNECTS_BUSY);
     assert_eq!(connects.under_way(), MAX_CONNECTS_PER_SERVER);
     // What a log of the guards shows: how many, nothing of the visits.
     let shown = format!("{connects:?}");
-    assert_eq!(shown, format!("McpConnects({MAX_CONNECTS_PER_SERVER})"));
+    assert_eq!(shown, format!("Connects({MAX_CONNECTS_PER_SERVER})"));
     *gate.0.lock().unwrap() = true;
     gate.1.notify_all();
     connects.settle(&b.children);
@@ -804,13 +1055,13 @@ struct Dns {
     asked: Arc<std::sync::atomic::AtomicUsize>,
 }
 
-fn silent_dns() -> (McpConnects, Dns) {
+fn silent_dns() -> (Connects, Dns) {
     let dns = Dns {
         gate: Arc::default(),
         asked: Arc::default(),
     };
     let (gate, asked) = (Arc::clone(&dns.gate), Arc::clone(&dns.asked));
-    let connects = McpConnects::resolving_with(move |host, port| {
+    let connects = Connects::resolving_with(move |host, port| {
         asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         if host.ends_with("silent.test") {
             let (open, turn) = &*gate;
@@ -845,12 +1096,12 @@ fn attack_a_silent_dns_server_does_not_hold_the_places_of_the_others() {
     for id in 0..MAX_CONNECTS as u64 {
         let host = format!("mcp{}.silent.test", id % 4);
         connects
-            .start(named(id, &host, port), short, |_| false)
+            .start_now(named(id, &host, port), short, |_| false)
             .unwrap();
     }
     assert!(
         connects
-            .start(named(90, "up.test", port), short, |_| false)
+            .start_now(named(90, "up.test", port), short, |_| false)
             .is_err()
     );
     connects.settle(&b.children);
@@ -865,7 +1116,7 @@ fn attack_a_silent_dns_server_does_not_hold_the_places_of_the_others() {
     assert_eq!(dns.asked.load(std::sync::atomic::Ordering::SeqCst), 4);
     // The names still wait, and a server that has one is reached.
     connects
-        .start(named(91, "UP.test", port), Duration::from_secs(5), |_| {
+        .start_now(named(91, "UP.test", port), Duration::from_secs(5), |_| {
             false
         })
         .unwrap();
@@ -889,7 +1140,7 @@ fn limit_a_name_is_waited_for_within_the_time_of_the_connection() {
     let (connects, dns) = silent_dns();
     let began = Instant::now();
     connects
-        .start(
+        .start_now(
             named(1, "a.silent.test", 443),
             Duration::from_secs(1),
             |_| false,
@@ -906,7 +1157,7 @@ fn limit_a_name_is_waited_for_within_the_time_of_the_connection() {
     let server = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = server.local_addr().unwrap().port();
     connects
-        .start(
+        .start_now(
             named(2, "A.silent.test", port),
             Duration::from_secs(10),
             |_| false,
@@ -932,19 +1183,19 @@ fn limit_silent_names_hold_a_bounded_number_of_threads() {
     for id in 0..MAX_LOOKUPS as u64 {
         let host = format!("n{id}.silent.test");
         connects
-            .start(named(id, &host, port), short, |_| false)
+            .start_now(named(id, &host, port), short, |_| false)
             .unwrap();
     }
     connects.settle(&b.children);
     assert_eq!(answers(&b.web).len(), MAX_LOOKUPS);
     assert_eq!(connects.lookups(), MAX_LOOKUPS);
     connects
-        .start(named(80, "one-more.test", port), short, |_| false)
+        .start_now(named(80, "one-more.test", port), short, |_| false)
         .unwrap();
     connects.settle(&b.children);
     assert_eq!(refusal(&b.web), CONNECTS_BUSY);
     connects
-        .start(asked(81, port), Duration::from_secs(5), |_| false)
+        .start_now(asked(81, port), Duration::from_secs(5), |_| false)
         .unwrap();
     connects.settle(&b.children);
     assert_eq!(answers(&b.web), [(81, true)]);
@@ -960,7 +1211,7 @@ fn attack_a_shared_lookup_does_not_skip_the_refused_addresses() {
     let (connects, _dns) = silent_dns();
     for id in 0..8 {
         connects
-            .start(
+            .start_now(
                 named(id, "metadata.test", 80),
                 Duration::from_secs(5),
                 |_| true,
@@ -995,9 +1246,9 @@ fn limit_a_name_with_many_addresses_is_tried_eight_times() {
 #[test]
 fn attack_bytes_that_are_no_message_are_a_missed_heartbeat() {
     let (mut state, proxy) = child("proxy_mcp", 12);
-    // A length header of zero.
-    let sent = unsafe { libc::write(proxy.write_fd(), [0u8; 4].as_ptr().cast(), 4) };
-    assert_eq!(sent, 4);
+    // A length of zero, and the mark of the pipe.
+    let sent = unsafe { libc::write(proxy.write_fd(), [0u8; 12].as_ptr().cast(), 12) };
+    assert_eq!(sent, 12);
     let began = Instant::now();
     send_heartbeat("proxy_mcp", &mut state, &mut Vec::new());
     assert!(began.elapsed() < PONG_WITHIN / 2);
@@ -1193,7 +1444,6 @@ fn ask_as_web(b: &Bastion, request_id: u64, port: u16) {
         &b.children,
         &crate::config::MailerConfig::default(),
         &crate::config::LdapConfig::default(),
-        &IacsTunnelGuards::from_config(&crate::config::IacsTunnelSupervisorConfig::default()),
         &b.guards,
     );
 }
@@ -1210,18 +1460,18 @@ fn attack_opens_on_a_stopped_mcp_proxy_never_reach_its_socket() {
     b.children.get_mut("proxy_mcp").unwrap().pid = 0;
     for id in 0..200 {
         ask_as_web(&b, id, port);
-        assert_eq!(refusal(&b.web), crate::mcp_connect::PROXY_STOPPED);
+        assert_eq!(refusal(&b.web), crate::connects::PROXY_STOPPED);
     }
     assert_eq!(b.guards.connects.under_way(), 0);
     assert!(server.accept().is_err(), "the server saw nothing");
     // Asked before it stopped, ready after: dropped, not handed over.
     let late = Asked {
-        proxy_pid: 0,
+        target_pid: 0,
         ..asked(900, port)
     };
     b.guards
         .connects
-        .start(late, Duration::from_secs(5), |_| false)
+        .start_now(late, Duration::from_secs(5), |_| false)
         .unwrap();
     b.guards.connects.settle(&b.children);
     assert!(answers(&b.web).is_empty() && answers(&b.proxy).is_empty());

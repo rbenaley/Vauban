@@ -1,8 +1,8 @@
-//! Addresses the broker never opens for the MCP proxy (anti-SSRF).
+//! Addresses the broker never opens for a proxy (anti-SSRF).
 //!
-//! An administrator chooses the host of an MCP asset, so a stolen
-//! administrator account chooses where the bastion connects. Three
-//! families of targets are refused whatever the asset row says:
+//! An administrator chooses the host of an asset, so a stolen administrator
+//! account chooses where the bastion connects. Three families of targets are
+//! refused whatever the asset row says:
 //!
 //! - the bastion itself: loopback, unspecified, and every address one of
 //!   its own interfaces holds;
@@ -11,47 +11,109 @@
 //!   providers put elsewhere;
 //! - what is no single server: multicast and broadcast.
 //!
+//! The configuration can open the first family, and the link-local range for
+//! a plant that uses it, never a metadata service nor a port the bastion
+//! itself listens on. The SMTP relay, the directory and the KDCs are not
+//! judged here: their hosts come from the supervisor's own configuration.
+//!
 //! An IPv4 address written inside an IPv6 one (mapped, compatible,
 //! translated, ISATAP, Teredo, 6to4, NAT64) is judged as the IPv4 address it reaches. The rule runs on each
 //! resolved address, right before the connect.
 
-use crate::mcp_connect::McpConnects;
+use crate::connects::Connects;
+use shared::messages::Service;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 
-/// Guards of the TCP broker for `Service::ProxyMcp`.
-///
-/// `allow_loopback_targets` is for development and tests: it admits the
-/// loopback and the machine's own addresses, never web's HTTPS port there
-/// (hop 2 is served on it, so it would be the bastion itself).
-#[derive(Debug, Clone)]
-pub(crate) struct McpConnectGuards {
-    pub(crate) web_https_port: u16,
-    pub(crate) allow_loopback_targets: bool,
-    /// The connections being opened beside the loop.
-    pub(crate) connects: McpConnects,
+/// What an operator opened for one protocol.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Opened {
+    /// The loopback and the machine's own addresses.
+    pub(crate) own: bool,
+    /// The IPv4 link-local range and `fe80::/10`, but for the metadata
+    /// services.
+    pub(crate) link_local: bool,
 }
 
-impl McpConnectGuards {
-    pub(crate) fn from_config(cfg: &crate::config::McpConfig, https_port: u16) -> Self {
+/// Guards of the TCP broker for the targets an asset names, and the
+/// connections being opened.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ConnectGuards {
+    /// Ports the bastion listens on: HTTPS, which also serves the second hop
+    /// of MCP, and the SSH listeners of SFTP, SQL and IACS. On an address of
+    /// the bastion they are never opened: it would talk to itself.
+    pub(crate) own_ports: Vec<u16>,
+    /// SSH and RDP.
+    pub(crate) terminals: Opened,
+    pub(crate) sql: Opened,
+    pub(crate) iacs: Opened,
+    pub(crate) mcp: Opened,
+    /// The connections being opened beside the loop.
+    pub(crate) connects: Connects,
+}
+
+/// The port of `host:port`.
+fn port_of(bind: &str) -> Option<u16> {
+    bind.rsplit_once(':')
+        .and_then(|(_, port)| port.parse().ok())
+}
+
+impl ConnectGuards {
+    pub(crate) fn from_config(config: &crate::config::SupervisorConfig) -> Self {
+        let link_local = config.targets.allow_link_local_targets;
+        let (ssh, iacs) = (&config.ssh, &config.industrial);
+        let listeners = [
+            (ssh.sftp.enabled, &ssh.sftp.bind_addr),
+            (ssh.database.enabled, &ssh.database.bind_addr),
+            (iacs.enabled, &iacs.iacs_tunnel.bind_addr),
+        ];
+        let ssh_ports = listeners
+            .into_iter()
+            .filter(|(enabled, _)| *enabled)
+            .filter_map(|(_, bind)| port_of(bind));
         Self {
-            web_https_port: https_port,
-            allow_loopback_targets: cfg.allow_loopback_targets,
-            connects: McpConnects::default(),
+            own_ports: std::iter::once(config.server.port)
+                .chain(ssh_ports)
+                .collect(),
+            terminals: Opened {
+                own: config.targets.allow_loopback_targets,
+                link_local,
+            },
+            sql: Opened {
+                own: ssh.database.allow_loopback_targets,
+                link_local,
+            },
+            iacs: Opened {
+                own: iacs.iacs_tunnel.allow_loopback_targets,
+                link_local,
+            },
+            mcp: Opened {
+                own: config.mcp.allow_loopback_targets,
+                link_local: false,
+            },
+            connects: Connects::default(),
         }
+    }
+
+    /// `true` when the broker must not open `addr` for `service`.
+    pub(crate) fn refuse(&self, service: Service, addr: SocketAddr) -> bool {
+        let opened = match service {
+            Service::ProxySsh | Service::ProxyRdp => self.terminals,
+            Service::ProxyDb => self.sql,
+            Service::ProxyIacs => self.iacs,
+            // Any other has no target of an asset: nothing is opened for it.
+            _ => self.mcp,
+        };
+        target_refused(addr, opened, &self.own_ports, is_own_address)
     }
 }
 
-/// `true` when the broker must not open this address for MCP.
-pub(crate) fn mcp_target_refused(ip: IpAddr, port: u16, guards: &McpConnectGuards) -> bool {
-    target_refused(ip, port, guards, is_own_address)
-}
-
 fn target_refused(
-    ip: IpAddr,
-    port: u16,
-    guards: &McpConnectGuards,
+    addr: SocketAddr,
+    opened: Opened,
+    own_ports: &[u16],
     own: impl Fn(IpAddr) -> bool,
 ) -> bool {
+    let ip = addr.ip();
     let reached =
         std::iter::once(ip.to_canonical()).chain(embedded_v4(ip).into_iter().map(IpAddr::V4));
     // One of several readings, most of them of no address anybody wrote: that
@@ -61,12 +123,10 @@ fn target_refused(
         if !guessed && (ip.is_unspecified() || ip.is_multicast() || is_broadcast(ip)) {
             return true;
         }
-        if is_link_local(ip) || is_cloud_service(ip) {
+        if is_cloud_service(ip) || (is_link_local(ip) && !opened.link_local) {
             return true;
         }
-        if (ip.is_loopback() || own(ip))
-            && (!guards.allow_loopback_targets || port == guards.web_https_port)
-        {
+        if (ip.is_loopback() || own(ip)) && (!opened.own || own_ports.contains(&addr.port())) {
             return true;
         }
     }
@@ -85,8 +145,8 @@ fn is_broadcast(ip: IpAddr) -> bool {
     matches!(ip, IpAddr::V4(v4) if v4.is_broadcast())
 }
 
-/// Metadata and agent services of the cloud providers that are not on a
-/// link-local address.
+/// Metadata and agent services of the cloud providers, on a link-local
+/// address or not.
 fn is_cloud_service(ip: IpAddr) -> bool {
     const V4: [Ipv4Addr; 3] = [
         Ipv4Addr::new(100, 100, 100, 200), // Alibaba Cloud
@@ -100,8 +160,12 @@ fn is_cloud_service(ip: IpAddr) -> bool {
         Ipv6Addr::new(0xfd00, 0xc1, 0, 0, 0, 0, 0xa9fe, 0xa9fe), // Oracle Cloud
     ];
     match ip {
-        IpAddr::V4(v4) => V4.contains(&v4),
-        IpAddr::V6(v6) => V6.contains(&v6),
+        // Instance metadata, time and names, then the credentials of a
+        // container.
+        IpAddr::V4(v4) => V4.contains(&v4) || matches!(v4.octets(), [169, 254, 169 | 170, _]),
+        IpAddr::V6(v6) => {
+            V6.contains(&v6) || (is_link_local(ip) && v6.segments()[6..] == [0xa9fe, 0xa9fe])
+        }
     }
 }
 
@@ -175,24 +239,30 @@ fn is_own_address(ip: IpAddr) -> bool {
 mod tests {
     use super::*;
 
-    fn production() -> McpConnectGuards {
-        McpConnectGuards {
-            web_https_port: 443,
-            allow_loopback_targets: false,
-            connects: McpConnects::default(),
-        }
+    /// What is opened, and the ports of the bastion.
+    type Guards = (Opened, u16);
+
+    fn production() -> Guards {
+        (Opened::default(), 443)
     }
 
-    fn development() -> McpConnectGuards {
-        McpConnectGuards {
-            web_https_port: 8443,
-            allow_loopback_targets: true,
-            connects: McpConnects::default(),
-        }
+    fn development() -> Guards {
+        let own = true;
+        (
+            Opened {
+                own,
+                ..Opened::default()
+            },
+            8443,
+        )
     }
 
-    fn refused(ip: IpAddr, guards: &McpConnectGuards) -> bool {
-        target_refused(ip, 19002, guards, |_| false)
+    fn refused(ip: IpAddr, guards: &Guards) -> bool {
+        refused_at(ip, 19002, guards, |_| false)
+    }
+
+    fn refused_at(ip: IpAddr, port: u16, guards: &Guards, own: impl Fn(IpAddr) -> bool) -> bool {
+        target_refused(SocketAddr::new(ip, port), guards.0, &[guards.1], own)
     }
 
     /// Every way this module knows to write an IPv4 address in IPv6.
@@ -243,7 +313,7 @@ mod tests {
         let own = Ipv4Addr::new(192, 0, 2, 7);
         for v4 in [Ipv4Addr::new(169, 254, 169, 254), Ipv4Addr::LOCALHOST, own] {
             for ip in behind_a_local_nat64(v4) {
-                let said = target_refused(ip, 80, &production(), |ip| ip == IpAddr::from(own));
+                let said = refused_at(ip, 80, &production(), |ip| ip == IpAddr::from(own));
                 assert!(said, "{v4} as {ip}");
             }
         }
@@ -287,7 +357,7 @@ mod tests {
         for ip in disguises(Ipv4Addr::LOCALHOST) {
             assert!(refused(ip, &production()), "{ip}");
             assert!(
-                target_refused(ip, development().web_https_port, &development(), |_| false),
+                refused_at(ip, development().1, &development(), |_| false),
                 "{ip}: web's own port, development included"
             );
         }
@@ -298,11 +368,11 @@ mod tests {
     fn attack_another_address_of_the_bastion_is_refused() {
         let own = IpAddr::from(Ipv4Addr::new(192, 0, 2, 7));
         let held = |ip: IpAddr| ip == own;
-        assert!(target_refused(own, 5432, &production(), held));
-        assert!(target_refused(own, 8443, &development(), held));
-        assert!(!target_refused(own, 19002, &development(), held));
+        assert!(refused_at(own, 5432, &production(), held));
+        assert!(refused_at(own, 8443, &development(), held));
+        assert!(!refused_at(own, 19002, &development(), held));
         for ip in disguises(Ipv4Addr::new(192, 0, 2, 7)) {
-            assert!(target_refused(ip, 5432, &production(), held), "{ip}");
+            assert!(refused_at(ip, 5432, &production(), held), "{ip}");
         }
     }
 
@@ -342,6 +412,64 @@ mod tests {
         let lo = Ipv4Addr::LOCALHOST.into();
         assert!(!refused(lo, &development()));
         assert!(refused(lo, &production()));
+    }
+
+    /// A plant on link-local addresses is reached once its operator says so;
+    /// the services that hand out the keys of the machine never are.
+    #[test]
+    fn attack_an_open_link_local_range_keeps_the_metadata_services_shut() {
+        let link_local = true;
+        let plant: Guards = (
+            Opened {
+                link_local,
+                ..Opened::default()
+            },
+            443,
+        );
+        let plc: IpAddr = Ipv4Addr::new(169, 254, 12, 9).into();
+        assert!(!refused(plc, &plant));
+        assert!(refused(plc, &production()));
+        assert!(!refused("fe80::12".parse().unwrap(), &plant));
+        for metadata in [
+            [169, 254, 169, 254],
+            [169, 254, 169, 253],
+            [169, 254, 170, 2],
+        ] {
+            let v4 = Ipv4Addr::from(metadata);
+            for ip in disguises(v4).into_iter().chain([v4.into()]) {
+                assert!(refused(ip, &plant), "{ip}");
+            }
+        }
+        assert!(refused("fe80::a9fe:a9fe".parse().unwrap(), &plant));
+        assert!(refused(Ipv4Addr::LOCALHOST.into(), &plant));
+    }
+
+    /// Each protocol reads its own setting, and the ports the bastion listens
+    /// on are refused to all of them.
+    #[test]
+    fn each_protocol_is_judged_by_its_own_setting() {
+        let own = Opened {
+            own: true,
+            ..Opened::default()
+        };
+        let guards = ConnectGuards {
+            own_ports: vec![443, 2222],
+            iacs: own,
+            ..ConnectGuards::default()
+        };
+        let at = |port| SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+        for service in [
+            Service::ProxySsh,
+            Service::ProxyRdp,
+            Service::ProxyDb,
+            Service::ProxyMcp,
+            Service::Vault,
+        ] {
+            assert!(guards.refuse(service, at(22)), "{service:?}");
+        }
+        assert!(!guards.refuse(Service::ProxyIacs, at(502)));
+        assert!(guards.refuse(Service::ProxyIacs, at(443)));
+        assert!(guards.refuse(Service::ProxyIacs, at(2222)));
     }
 
     proptest::proptest! {

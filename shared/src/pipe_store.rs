@@ -23,6 +23,68 @@ use std::os::unix::io::RawFd;
 /// death / sandboxed DB loss).
 pub const EXIT_CODE_RESPAWN: i32 = 100;
 
+/// The services a pipe may lead to, in the order their exit codes follow.
+const PEERS: [Service; 12] = [
+    Service::Supervisor,
+    Service::Web,
+    Service::Auth,
+    Service::Access,
+    Service::Vault,
+    Service::Audit,
+    Service::ProxySsh,
+    Service::ProxyRdp,
+    Service::ProxyIacs,
+    Service::ProxyMcp,
+    Service::ProxyDb,
+    Service::Mailer,
+];
+
+/// First of the exit codes that say with which service the pipe was lost.
+const EXIT_CODE_PIPE_LOST: i32 = 110;
+
+/// The code a service ends with when it cannot read its pipe with `peer` any
+/// more: both must get a new one, so both are restarted.
+#[must_use]
+pub fn exit_code_for_lost_pipe(peer: Service) -> i32 {
+    let place = PEERS.iter().position(|p| *p == peer).unwrap_or(0);
+    EXIT_CODE_PIPE_LOST + i32::try_from(place).unwrap_or(0)
+}
+
+/// The peer an exit code names, when it is one of a lost pipe.
+#[must_use]
+pub fn peer_of_lost_pipe(code: i32) -> Option<Service> {
+    let place = usize::try_from(code.checked_sub(EXIT_CODE_PIPE_LOST)?).ok()?;
+    PEERS.get(place).copied()
+}
+
+/// The variable that describes to a child the pipe it reads on `read_fd`.
+#[must_use]
+pub fn pipe_env_name(read_fd: RawFd) -> String {
+    format!("VAUBAN_IPC_PIPE_{read_fd}")
+}
+
+/// What [`pipe_env_name`] holds: the mark of the pipe and who is at its other
+/// end.
+#[must_use]
+pub fn pipe_env_value(mark: u64, peer: Service) -> String {
+    format!("{mark:x}:{}", exit_code_for_lost_pipe(peer))
+}
+
+/// Read [`pipe_env_value`].
+#[must_use]
+pub fn parse_pipe_env(value: &str) -> Option<(u64, Service)> {
+    let (mark, code) = value.split_once(':')?;
+    let mark = u64::from_str_radix(mark, 16).ok()?;
+    Some((mark, peer_of_lost_pipe(code.parse().ok()?)?))
+}
+
+/// A mark for a new pipe: it only has to differ from what a user can write.
+fn new_mark() -> u64 {
+    use std::hash::BuildHasher;
+    let drawn = std::collections::hash_map::RandomState::new();
+    drawn.hash_one(std::process::id()) | 1
+}
+
 /// Role of one directed topology edge.
 ///
 /// `Control` keeps the historical `VAUBAN_<PEER>_IPC_*` names. `Data`
@@ -66,17 +128,21 @@ pub struct ServicePipes {
     pub outgoing_data: Vec<(Service, i32, i32)>,
     /// Data pipes where this service is the "to" side.
     pub incoming_data: Vec<(Service, i32, i32)>,
+    /// Of each of them: its read end, its mark, who is at the other end.
+    pub marks: Vec<(i32, u64, Service)>,
 }
 
 /// Owns every live topology pipe pair for the supervisor process.
 pub struct PipeStore {
     pipes: HashMap<(Service, Service, PipeKind), (IpcChannel, IpcChannel)>,
+    marks: HashMap<(Service, Service, PipeKind), u64>,
 }
 
 impl PipeStore {
     /// Create one pipe pair per directed topology edge and retain both ends.
     pub fn new(topology: &[TopologyEdge]) -> Result<Self> {
         let mut pipes = HashMap::with_capacity(topology.len());
+        let mut marks = HashMap::with_capacity(topology.len());
         for &(from, to, kind) in topology {
             if pipes.contains_key(&(from, to, kind)) {
                 return Err(IpcError::Io(io::Error::new(
@@ -85,8 +151,9 @@ impl PipeStore {
                 )));
             }
             pipes.insert((from, to, kind), IpcChannel::pair()?);
+            marks.insert((from, to, kind), new_mark());
         }
-        Ok(Self { pipes })
+        Ok(Self { pipes, marks })
     }
 
     /// Replace the pair for an existing edge. The previous pair is dropped
@@ -99,6 +166,7 @@ impl PipeStore {
             )));
         }
         self.pipes.insert((from, to, kind), IpcChannel::pair()?);
+        self.marks.insert((from, to, kind), new_mark());
         Ok(())
     }
 
@@ -108,12 +176,15 @@ impl PipeStore {
         for ((from, to, kind), (from_channel, to_channel)) in &self.pipes {
             let from_end = (*to, from_channel.read_fd(), from_channel.write_fd());
             let to_end = (*from, to_channel.read_fd(), to_channel.write_fd());
+            let mark = self.marks.get(&(*from, *to, *kind)).copied().unwrap_or(0);
             let from_pipes = service_pipes.entry(*from).or_default();
+            from_pipes.marks.push((from_end.1, mark, *to));
             match kind {
                 PipeKind::Control => from_pipes.outgoing.push(from_end),
                 PipeKind::Data => from_pipes.outgoing_data.push(from_end),
             }
             let to_pipes = service_pipes.entry(*to).or_default();
+            to_pipes.marks.push((to_end.1, mark, *from));
             match kind {
                 PipeKind::Control => to_pipes.incoming.push(to_end),
                 PipeKind::Data => to_pipes.incoming_data.push(to_end),
@@ -242,6 +313,57 @@ mod tests {
 
     fn mini_topology() -> Vec<TopologyEdge> {
         vec![web_rdp(), web_ssh()]
+    }
+
+    /// Both ends of a pipe are told one mark and each other's name, and a
+    /// new pipe has a new mark: what its former reader left is no message.
+    #[test]
+    fn a_pipe_is_described_to_both_of_its_ends() {
+        let mut store = PipeStore::new(&mini_topology()).expect("new");
+        let marks = |store: &PipeStore| {
+            let tables = store.derive_service_pipes();
+            let of = |service: Service, peer: Service| {
+                let (_, mark, _) = tables[&service]
+                    .marks
+                    .iter()
+                    .find(|(_, _, other)| *other == peer)
+                    .copied()
+                    .expect("one pipe");
+                mark
+            };
+            let (web, rdp) = (Service::Web, Service::ProxyRdp);
+            assert_eq!(of(web, rdp), of(rdp, web));
+            assert_ne!(of(web, rdp), of(web, Service::ProxySsh));
+            for table in tables.values() {
+                for (read_fd, mark, peer) in &table.marks {
+                    assert!(pipe_env_name(*read_fd).ends_with(&format!("_{read_fd}")));
+                    let told = parse_pipe_env(&pipe_env_value(*mark, *peer));
+                    assert_eq!(told, Some((*mark, *peer)));
+                }
+            }
+            of(web, rdp)
+        };
+        let first = marks(&store);
+        assert_ne!(first, 0);
+        let (from, to, kind) = web_rdp();
+        store.replace(from, to, kind).expect("replace");
+        assert_ne!(marks(&store), first);
+    }
+
+    #[test]
+    fn an_exit_code_names_the_peer_of_a_lost_pipe() {
+        let mut codes = HashSet::new();
+        for peer in PEERS {
+            let code = exit_code_for_lost_pipe(peer);
+            assert!(codes.insert(code) && (110..=121).contains(&code));
+            assert_eq!(peer_of_lost_pipe(code), Some(peer));
+        }
+        for other in [i32::MIN, 0, 1, EXIT_CODE_RESPAWN, 109, 122, 137] {
+            assert_eq!(peer_of_lost_pipe(other), None, "{other}");
+        }
+        for bad in ["", "12", "x:111", "1:", "1:5", "1:111:2"] {
+            assert_eq!(parse_pipe_env(bad), None, "{bad}");
+        }
     }
 
     #[test]

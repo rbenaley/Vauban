@@ -47,7 +47,8 @@ use anyhow::{Context, Result};
 use shared::access_guard::{
     AccessGuard, AccessGuardMetrics, AccessGuardWiring, PROTOCOL_IACS_TUNNEL,
 };
-use shared::ipc::{IpcChannel, recv_fd};
+use shared::correlated_ipc::{FD_WITHIN, await_fd_of};
+use shared::ipc::IpcChannel;
 use shared::messages::{ControlMessage, Message, ServiceStats};
 use shared::sandbox as capsicum;
 use shared::session_token::proxy_gate as session_token_gate;
@@ -129,66 +130,6 @@ impl AccessGuardMetrics for ServiceState {
     fn record_ipc_error(&self) {
         self.requests_failed.fetch_add(1, Ordering::SeqCst);
     }
-}
-
-/// Receive a file descriptor with retry and async polling.
-///
-/// The FD and IPC notification travel on separate channels, so there
-/// is a race condition: the `TcpConnectResponse` message can land on
-/// the IPC pipe before the SCM_RIGHTS FD lands on the FD-passing
-/// socket. Poll the socket and retry until the FD arrives or the
-/// max-retries is exhausted (mirrors the SSH proxy implementation).
-///
-/// SAFETY INVARIANT: this function MUST NOT make a blocking syscall
-/// on the FD-passing socket under any circumstance. The socket is
-/// blocking by default (`socketpair_for_fd_passing` -- `SockFlag::empty()`),
-/// so a fall-through `recv_fd(socket_fd)` after all polls returned
-/// "not ready" would park the calling tokio worker indefinitely on
-/// `recvmsg(2)`. Historically (pre-fix) such a path existed and would
-/// fire whenever the supervisor delivered an unexpected
-/// `TcpConnectResponse` (e.g. the duplicate self-targeting message
-/// the supervisor used to send to ProxyIacs) -- the wedge would then
-/// starve `main_loop`'s heartbeats and trigger an unresponsive
-/// force-restart. The matching pin tests are
-/// `fn fallback_returns_error_after_all_retries` (in this file's
-/// `mod tests`) and the supervisor-side
-/// `test_supervisor_iacs_broker_skips_duplicate_response_to_self`.
-async fn receive_fd_with_retry(
-    socket_fd: RawFd,
-    max_retries: u32,
-    delay_ms: u64,
-) -> std::result::Result<OwnedFd, shared::ipc::IpcError> {
-    use shared::ipc::poll_readable;
-
-    for attempt in 0..max_retries {
-        match poll_readable(&[socket_fd], 0) {
-            Ok(ready) if !ready.is_empty() => {
-                return recv_fd(socket_fd);
-            }
-            Ok(_) => {
-                if attempt < max_retries - 1 {
-                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
-                }
-            }
-            Err(e) => {
-                warn!(attempt, error = %e, "iacs_tunnel: poll_readable failed");
-                if attempt < max_retries - 1 {
-                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
-                }
-            }
-        }
-    }
-    // All retries exhausted with no SCM_RIGHTS FD ready: fail closed.
-    // NEVER fall through to a blocking `recv_fd(socket_fd)` -- see the
-    // safety invariant in this function's doc comment.
-    Err(shared::ipc::IpcError::Io(std::io::Error::new(
-        std::io::ErrorKind::TimedOut,
-        format!(
-            "iacs_tunnel: receive_fd_with_retry timed out after {} attempts \
-             ({} ms each); refusing to fall through to a blocking recv_fd",
-            max_retries, delay_ms
-        ),
-    )))
 }
 
 fn main() -> ExitCode {
@@ -543,7 +484,7 @@ async fn run_service() -> Result<()> {
         supervisor_tx: sup_tx.clone(),
         pending_connections: Arc::clone(&pending_connections),
         fd_wait: Duration::from_secs(15),
-        next_request_id: AtomicU64::new(1),
+        next_request_id: AtomicU64::new(shared::ipc::random_first_id()),
     });
 
     let server_config = build_server_config(host_key);
@@ -771,44 +712,27 @@ async fn main_loop(
                             debug!("Unhandled supervisor control message");
                         }
                     },
-                    Ok(Message::TcpConnectResponse {
-                        session_id,
-                        success,
-                        error,
-                        ..
-                    }) => {
-                        if success {
-                            if let Some(fd_socket) = fd_passing_socket {
-                                match receive_fd_with_retry(fd_socket, 10, 50).await {
-                                    Ok(fd) => {
-                                        debug!(
-                                            session_id = %session_id,
-                                            "iacs_tunnel: brokered FD received from supervisor"
-                                        );
-                                        pending_connections
-                                            .lock()
-                                            .await
-                                            .insert(session_id, fd);
-                                    }
-                                    Err(e) => {
-                                        error!(
-                                            session_id = %session_id, error = %e,
-                                            "iacs_tunnel: failed to recv brokered FD"
-                                        );
-                                    }
-                                }
-                            } else {
-                                warn!(
-                                    session_id = %session_id,
-                                    "iacs_tunnel: TcpConnectResponse but no FD-passing socket"
-                                );
+                    Ok(Message::TcpConnectResponse { request_id, session_id, success, error }) => {
+                        let socket = match (success, fd_passing_socket) {
+                            (true, Some(fd_socket)) => {
+                                await_fd_of(fd_socket, request_id, FD_WITHIN)
+                                    .await
+                                    .map_err(|e| format!("brokered FD not received: {e}"))
                             }
-                        } else {
-                            warn!(
-                                session_id = %session_id, error = ?error,
+                            (true, None) => Err("no FD-passing socket".to_string()),
+                            (false, _) => Err(error.unwrap_or_else(|| "refused".to_string())),
+                        };
+                        match &socket {
+                            Ok(_) => debug!(
+                                session_id = %session_id,
+                                "iacs_tunnel: brokered FD received from supervisor"
+                            ),
+                            Err(why) => warn!(
+                                session_id = %session_id, error = %why,
                                 "iacs_tunnel: supervisor TCP connect failed"
-                            );
+                            ),
                         }
+                        upstream::answered(&pending_connections, request_id, socket).await;
                     }
                     Ok(other) => {
                         debug!(?other, "Unhandled supervisor message");

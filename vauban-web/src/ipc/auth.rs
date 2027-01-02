@@ -3,8 +3,8 @@
 //! Provides async methods for password hashing and verification
 //! via IPC pipes to the auth service (Argon2id).
 //!
-//! Transport/correlation is owned by [`CorrelatedIpcCore`] (no timeout —
-//! INV-CORR-5).
+//! Transport/correlation is owned by [`CorrelatedIpcCore`]; every request ends
+//! within [`AUTH_WAIT`].
 
 use crate::error::{AppError, AppResult};
 use crate::ipc::correlated::{CorrelatedIpcCore, CorrelatedIpcErrorExt, deliver_or_warn};
@@ -47,6 +47,10 @@ pub struct LdapBindAndSearchReply {
     pub directory_id: Option<String>,
 }
 
+/// How long vauban-auth may take to answer: the connection to a directory, the
+/// bind and the searches, within the limit of a page.
+const AUTH_WAIT: std::time::Duration = std::time::Duration::from_secs(25);
+
 pub struct AuthIpcClient {
     core: CorrelatedIpcCore,
     pending_requests: StdMutex<HashMap<u64, oneshot::Sender<AuthResponse>>>,
@@ -62,7 +66,7 @@ impl AuthIpcClient {
 
     async fn call(&self, msg: Message, request_id: u64) -> AppResult<AuthResponse> {
         self.core
-            .request(&self.pending_requests, request_id, &msg, None)
+            .request(&self.pending_requests, request_id, &msg, Some(AUTH_WAIT))
             .await
             .map_err(|e| e.into_app_ipc())
     }
@@ -217,6 +221,25 @@ impl AuthIpcClient {
 mod tests {
     use std::os::fd::AsRawFd;
     use std::sync::atomic::{AtomicU64, Ordering};
+
+    /// A service that is alive and answers nothing: the request ends in its
+    /// time, as a refusal, and leaves nothing behind.
+    #[tokio::test(start_paused = true)]
+    async fn limit_a_request_never_answered_ends_after_its_wait() {
+        let (web, peer) = shared::ipc::IpcChannel::pair().unwrap();
+        let client = super::AuthIpcClient::new(web.read_fd(), web.write_fd()).unwrap();
+        // The client closes its own end.
+        std::mem::forget(web);
+        let start = tokio::time::Instant::now();
+        assert!(client.verify_password("x", "y").await.is_err());
+        let took = start.elapsed();
+        assert!(
+            took >= super::AUTH_WAIT && took < 2 * super::AUTH_WAIT,
+            "{took:?}"
+        );
+        assert!(client.pending_requests.lock().unwrap().is_empty());
+        drop(peer);
+    }
 
     #[test]
     fn test_set_nonblocking() {

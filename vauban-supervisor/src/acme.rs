@@ -159,11 +159,10 @@ fn absolute_path(configured: &str) -> Result<String, AcmeRefusal> {
 /// How long one renewal may take, from the first request to the
 /// certificate authority to the certificate written to disk.
 ///
-/// The renewal runs on the supervisor's only loop: while it runs, no
-/// connection is brokered, no recording file is granted and no heartbeat
-/// is sent. The ACME client puts no deadline on its HTTP requests, so an
+/// The renewal runs beside the supervisor's loop, one at a time. The ACME
+/// client puts no deadline on its HTTP requests, so an
 /// authority that accepts the connection and then says nothing would
-/// hold the loop for ever. A renewal that goes well takes a few seconds;
+/// refuse every later renewal. A renewal that goes well takes a few seconds;
 /// its two polling phases are bounded at 30 seconds each by the client.
 pub const RENEWAL_DEADLINE: std::time::Duration = std::time::Duration::from_secs(120);
 
@@ -187,11 +186,9 @@ pub const RENEW_WINDOW: std::time::Duration = std::time::Duration::from_secs(15 
 
 /// Bound on how often a renewal runs.
 ///
-/// A renewal talks to the certificate authority and runs on the
-/// supervisor's own loop. vauban-web asks once per renewal window, so a
+/// A renewal talks to the certificate authority. vauban-web asks once per renewal window, so a
 /// legitimate caller never comes near the bound; a caller that asks in a
-/// loop would stall the supervisor and exhaust the authority's rate
-/// limits. Three starts per fifteen minutes leaves an operator room to
+/// loop would exhaust the authority's rate limits. Three starts per fifteen minutes leaves an operator room to
 /// correct a configuration and try again.
 #[derive(Debug, Default)]
 pub struct RenewThrottle {
@@ -247,6 +244,97 @@ pub fn refuse_renewal(channel: &IpcChannel, request_id: u64, refusal: AcmeRefusa
     );
 }
 
+/// Where a renewal writes to `vauban-web`.
+pub trait WebPipe {
+    fn send(&self, msg: &Message) -> Result<(), String>;
+}
+
+impl WebPipe for IpcChannel {
+    fn send(&self, msg: &Message) -> Result<(), String> {
+        IpcChannel::send(self, msg).map_err(|e| e.to_string())
+    }
+}
+
+/// The messages of the renewal under way, for the loop to send: the pipe of a
+/// service is written by nobody else. With the process of `vauban-web` they
+/// are for.
+struct Outbox {
+    web_pid: i32,
+    to_loop: std::sync::mpsc::Sender<(i32, Message)>,
+}
+
+impl WebPipe for Outbox {
+    fn send(&self, msg: &Message) -> Result<(), String> {
+        self.to_loop
+            .send((self.web_pid, msg.clone()))
+            .map_err(|e| e.to_string())
+    }
+}
+
+type Said = (
+    std::sync::mpsc::Sender<(i32, Message)>,
+    std::sync::Mutex<std::sync::mpsc::Receiver<(i32, Message)>>,
+);
+
+fn said() -> &'static Said {
+    static SAID: std::sync::OnceLock<Said> = std::sync::OnceLock::new();
+    SAID.get_or_init(|| {
+        let (to_loop, from_renewal) = std::sync::mpsc::channel();
+        (to_loop, std::sync::Mutex::new(from_renewal))
+    })
+}
+
+/// One renewal at a time: two would write the same files.
+static RENEWING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Ends the turn of a renewal, however it ends.
+struct Renewing;
+
+impl Drop for Renewing {
+    fn drop(&mut self) {
+        RENEWING.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// Run a renewal beside the supervisor's loop, which goes on serving: an
+/// authority may take two minutes to answer, or never do.
+pub fn start_renewal(params: AcmeRenewParams, web: &crate::ChildState) {
+    let request_id = params.request_id;
+    if RENEWING.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        return refuse_renewal(&web.channel, request_id, AcmeRefusal::TooSoon);
+    }
+    let turn = Renewing;
+    let outbox = Outbox {
+        web_pid: web.pid,
+        to_loop: said().0.clone(),
+    };
+    let started = std::thread::Builder::new()
+        .name("acme-renewal".into())
+        .spawn(move || {
+            let _turn = turn;
+            handle_acme_renew(params, &outbox);
+        });
+    if let Err(e) = started {
+        error!(error = %e, "acme-renewal thread not started");
+        refuse_renewal(&web.channel, request_id, AcmeRefusal::TooSoon);
+    }
+}
+
+/// Send `vauban-web` what the renewal has for it. To the process that asked:
+/// another one has no renewal under way.
+pub(crate) fn deliver(children: &std::collections::HashMap<String, crate::ChildState>) {
+    let ready = said().1.lock().unwrap_or_else(|p| p.into_inner());
+    for (web_pid, msg) in ready.try_iter() {
+        let Some(web) = children.get("web").filter(|web| web.pid == web_pid) else {
+            warn!("an ACME message is dropped: vauban-web restarted meanwhile");
+            continue;
+        };
+        if let Err(e) = web.channel.send(&msg) {
+            error!(error = %e, "ACME message not sent to vauban-web");
+        }
+    }
+}
+
 /// Parameters of an ACME renewal. Built only by [`authorize_renewal`],
 /// from the supervisor's configuration. `Debug` does not print the EAB
 /// key: `SensitiveString` redacts itself.
@@ -265,10 +353,9 @@ pub struct AcmeRenewParams {
 
 /// Run the ACME renewal workflow in a dedicated tokio runtime.
 ///
-/// This function is called from the synchronous supervisor main loop.
-/// It creates a single-threaded tokio runtime, runs the async ACME
+/// Called in a thread of its own ([`start_renewal`]). It creates a single-threaded tokio runtime, runs the async ACME
 /// workflow, and blocks until completion.
-pub fn handle_acme_renew(params: AcmeRenewParams, web_channel: &IpcChannel) {
+pub fn handle_acme_renew(params: AcmeRenewParams, web_channel: &dyn WebPipe) {
     let AcmeRenewParams {
         request_id,
         directory_url,
@@ -394,7 +481,7 @@ async fn acme_workflow(
     key_path: &str,
     eab_kid: Option<&str>,
     eab_hmac_key: Option<&str>,
-    web_channel: &IpcChannel,
+    web_channel: &dyn WebPipe,
 ) -> Result<(String, String), Box<dyn std::error::Error>> {
     // Step 1: Create or load ACME account
     let account = get_or_create_account(
@@ -754,7 +841,7 @@ fn temp_sibling(path: &Path) -> std::path::PathBuf {
 
 /// Send an `AcmeRenewResponse` back to vauban-web.
 fn send_renew_response(
-    web_channel: &IpcChannel,
+    web_channel: &dyn WebPipe,
     request_id: u64,
     success: bool,
     error: Option<String>,

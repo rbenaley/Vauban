@@ -44,12 +44,12 @@ use session_manager::{
     RecordingLeaseClient, RecordingLeaseReq, RecordingWriteErrorHook, SessionManager,
 };
 use shared::access_guard::{AccessGuard, AccessGuardMetrics, AccessGuardWiring, PROTOCOL_RDP};
-use shared::ipc::{IpcChannel, recv_fd};
+use shared::correlated_ipc::{FD_WITHIN, await_fd_of};
+use shared::ipc::IpcChannel;
 use shared::messages::{
     ControlMessage, Message, NtlmPolicy, RdpOpenFailure, RdpTargetCompression, RdpVideoEncoding,
     RemoteGuardOutboundIdentity, ServiceStats,
 };
-use shared::recording_fd::{DEFAULT_BROKER_TIMEOUT, recv_fd_timed};
 use shared::sandbox as capsicum;
 use shared::session_token::proxy_gate as session_token_gate;
 use std::collections::HashMap;
@@ -123,59 +123,6 @@ type PendingConnections = Arc<Mutex<HashMap<String, OwnedFd>>>;
 struct FdPassingState {
     socket_fd: RawFd,
     pending: PendingConnections,
-}
-
-/// Receive a file descriptor with retry and async polling.
-///
-/// The FD and IPC notification travel on separate channels, so there's a race condition.
-/// This function polls the socket and retries until the FD arrives or timeout.
-///
-/// SAFETY INVARIANT: this function MUST NOT make a blocking syscall on the
-/// FD-passing socket under any circumstance. The socket is blocking by
-/// default (`socketpair_for_fd_passing` -- `SockFlag::empty()`), so a
-/// fall-through `recv_fd(socket_fd)` after all polls returned "not ready"
-/// would park the calling tokio worker indefinitely on `recvmsg(2)`,
-/// starving the main loop's heartbeats until the supervisor force-restarts
-/// the service. When no SCM_RIGHTS FD arrives in time we fail closed with
-/// a `TimedOut` error instead (same invariant as proxy-iacs; pinned by
-/// `tests/no_blocking_recv_fd_test.rs`).
-async fn receive_fd_with_retry(
-    socket_fd: RawFd,
-    max_retries: u32,
-    delay_ms: u64,
-) -> Result<OwnedFd, shared::ipc::IpcError> {
-    use shared::ipc::poll_readable;
-
-    for attempt in 0..max_retries {
-        match poll_readable(&[socket_fd], 0) {
-            Ok(ready) if !ready.is_empty() => {
-                return recv_fd(socket_fd);
-            }
-            Ok(_) => {
-                if attempt < max_retries - 1 {
-                    tokio::time::sleep(tokio::time::Duration::from_millis(delay_ms)).await;
-                }
-            }
-            Err(e) => {
-                warn!(attempt, error = %e, "poll_readable failed");
-                if attempt < max_retries - 1 {
-                    tokio::time::sleep(tokio::time::Duration::from_millis(delay_ms)).await;
-                }
-            }
-        }
-    }
-
-    // All retries exhausted with no SCM_RIGHTS FD ready: fail closed.
-    // NEVER fall through to a blocking `recv_fd(socket_fd)` -- see the
-    // safety invariant in this function's doc comment.
-    Err(shared::ipc::IpcError::Io(std::io::Error::new(
-        std::io::ErrorKind::TimedOut,
-        format!(
-            "rdp_proxy: receive_fd_with_retry timed out after {} attempts \
-             ({} ms each); refusing to fall through to a blocking recv_fd",
-            max_retries, delay_ms
-        ),
-    )))
 }
 
 impl Default for ServiceState {
@@ -671,7 +618,7 @@ async fn main_loop(
 
     // Kerberos KDC FD lease: sessions in KerberosRestrictedAdmin mode push
     // KerberosKdcRequest (empty data) into this channel; the loop drains it
-    // to the supervisor, then on KerberosKdcResponse success recv_fd_timed
+    // to the supervisor, then on KerberosKdcResponse success await_fd_of
     // and completes the relay's request_id pending map (distinct from
     // asset pending_connections and recording leases).
     let (supervisor_out_tx, mut supervisor_out_rx) = mpsc::unbounded_channel::<Message>();
@@ -685,179 +632,174 @@ async fn main_loop(
         pending_recording_leases.retain(|_, reply| !reply.is_closed());
 
         tokio::select! {
-            result = supervisor_channel.recv() => {
-                match result {
-                    Ok(Message::Control(ctrl)) => {
-                        handle_control_message(&supervisor_channel, &state, &sessions, ctrl).await?;
-                    }
-                    Ok(Message::TcpConnectResponse { session_id, success, error, .. }) => {
-                        if success {
-                            if let Some(ref fp) = fd_passing {
-                                let fd_result = receive_fd_with_retry(fp.socket_fd, 10, 50).await;
-                                match fd_result {
-                                    Ok(fd) => {
-                                        debug!(session_id = %session_id, fd = ?fd, "Received TCP connection FD from supervisor");
-                                        fp.pending.lock().await.insert(session_id, fd);
+                    result = supervisor_channel.recv() => {
+                        match result {
+                            Ok(Message::Control(ctrl)) => {
+                                handle_control_message(&supervisor_channel, &state, &sessions, ctrl).await?;
+                            }
+                            Ok(Message::TcpConnectResponse { request_id, session_id, success, error }) => {
+                                if success {
+                                    if let Some(ref fp) = fd_passing {
+                                        let fd_result = await_fd_of(fp.socket_fd, request_id, FD_WITHIN).await;
+                                        match fd_result {
+                                            Ok(fd) => {
+                                                debug!(session_id = %session_id, fd = ?fd, "Received TCP connection FD from supervisor");
+                                                fp.pending.lock().await.insert(session_id, fd);
+                                            }
+                                            Err(e) if e.to_string().contains("not available") || e.to_string().contains("Unsupported") => {
+                                                debug!(session_id = %session_id, "FD passing not available on this platform");
+                                            }
+                                            Err(e) => {
+                                                error!(session_id = %session_id, error = %e, "Failed to receive FD");
+                                            }
+                                        }
                                     }
-                                    Err(e) if e.to_string().contains("not available") || e.to_string().contains("Unsupported") => {
-                                        debug!(session_id = %session_id, "FD passing not available on this platform");
-                                    }
-                                    Err(e) => {
-                                        error!(session_id = %session_id, error = %e, "Failed to receive FD");
-                                    }
+                                } else {
+                                    warn!(session_id = %session_id, error = ?error, "TCP connection failed");
                                 }
                             }
-                        } else {
-                            warn!(session_id = %session_id, error = ?error, "TCP connection failed");
-                        }
-                    }
-                    Ok(Message::KerberosKdcResponse { request_id, success, error, .. }) => {
-                        let result = if success {
-                            if let Some(ref passing) = fd_passing {
-                                let deadline = Instant::now() + DEFAULT_BROKER_TIMEOUT;
-                                recv_fd_timed(passing.socket_fd, deadline)
-                                    .map_err(|e| e.to_string())
-                            } else {
-                                Err("FD passing is not configured".to_string())
+                            Ok(Message::KerberosKdcResponse { request_id, success, error, .. }) => {
+                                let result = if success {
+                                    if let Some(ref passing) = fd_passing {
+                                        await_fd_of(passing.socket_fd, request_id, FD_WITHIN)
+        .await
+                                            .map_err(|e| e.to_string())
+                                    } else {
+                                        Err("FD passing is not configured".to_string())
+                                    }
+                                } else {
+                                    Err(error.unwrap_or_else(|| "KDC FD lease failed".to_string()))
+                                };
+                                supervisor_relay.complete(request_id, result).await;
                             }
-                        } else {
-                            Err(error.unwrap_or_else(|| "KDC FD lease failed".to_string()))
-                        };
-                        supervisor_relay.complete(request_id, result).await;
-                    }
-                    Ok(Message::RecordingFileResponse {
-                        session_id,
-                        success,
-                        error,
-                        ..
-                    }) => {
-                        let reply = pending_recording_leases.remove(&session_id);
-                        let result = if success {
-                            if let Some(ref passing) = fd_passing {
-                                let deadline = Instant::now() + DEFAULT_BROKER_TIMEOUT;
-                                recv_fd_timed(passing.socket_fd, deadline)
-                                    .map(std::fs::File::from)
-                                    .map_err(|error| error.to_string())
-                            } else {
-                                Err("FD passing is not configured".to_string())
+                            Ok(Message::RecordingFileResponse { request_id, session_id, success, error }) => {
+                                let reply = pending_recording_leases.remove(&session_id);
+                                let result = if success {
+                                    if let Some(ref passing) = fd_passing {
+                                        await_fd_of(passing.socket_fd, request_id, FD_WITHIN)
+        .await
+                                            .map(std::fs::File::from)
+                                            .map_err(|error| error.to_string())
+                                    } else {
+                                        Err("FD passing is not configured".to_string())
+                                    }
+                                } else {
+                                    Err(error.unwrap_or_else(|| {
+                                        "supervisor refused recording file lease".to_string()
+                                    }))
+                                };
+                                if let Some(reply) = reply {
+                                    let _ = reply.send(result);
+                                } else {
+                                    warn!(session_id = %session_id, "RecordingFileResponse has no pending lease");
+                                }
                             }
-                        } else {
-                            Err(error.unwrap_or_else(|| {
-                                "supervisor refused recording file lease".to_string()
-                            }))
+                            Ok(msg) => {
+                                debug!(?msg, "Received non-control message from supervisor");
+                            }
+                            Err(ipc::IpcError::ConnectionClosed) => {
+                                info!("Supervisor connection closed, exiting");
+                                return Ok(ServiceExit::Normal);
+                            }
+                            Err(e) => {
+                                error!(error = %e, "Error receiving from supervisor");
+                                state.increment_failed();
+                            }
+                        }
+                    }
+
+                    result = web_channel.recv() => {
+                        let class = match &result {
+                            Ok(_) => WebRecvClass::Ok,
+                            Err(ipc::IpcError::ConnectionClosed) => WebRecvClass::Closed,
+                            Err(_) => WebRecvClass::Other,
                         };
-                        if let Some(reply) = reply {
-                            let _ = reply.send(result);
-                        } else {
-                            warn!(session_id = %session_id, "RecordingFileResponse has no pending lease");
+                        match classify_web_recv(class, state.shutdown_requested.load(Ordering::SeqCst)) {
+                            WebRecvAction::Handle => {
+                                let Ok(msg) = result else { continue };
+                                if let Err(e) = handle_web_message(
+                                    &response_tx,
+                                    Arc::clone(&state),
+                                    Arc::clone(&sessions),
+                                    web_tx.clone(),
+                                    msg,
+                                    pending_connections.clone(),
+                                    audit_tx.clone(),
+                                    RecordingLeaseClient {
+                                        tx: recording_lease_tx.clone(),
+                                    },
+                                    Arc::clone(&access_guard),
+                                    Arc::clone(&supervisor_relay),
+                                    vault_client.clone(),
+                                ).await {
+                                    warn!(error = %e, "Error handling web message");
+                                    state.increment_failed();
+                                }
+                            }
+                            WebRecvAction::Respawn => {
+                                error!(channel = "web", "Web IPC pipe closed, exiting for linked respawn");
+                                return Ok(ServiceExit::RespawnRequested);
+                            }
+                            WebRecvAction::QuietExit => {
+                                info!(channel = "web", "Web IPC closed during shutdown");
+                                return Ok(ServiceExit::Normal);
+                            }
+                            WebRecvAction::RecordFailure => {
+                                if let Err(e) = result {
+                                    error!(error = %e, "Error receiving from web");
+                                }
+                                state.increment_failed();
+                            }
                         }
                     }
-                    Ok(msg) => {
-                        debug!(?msg, "Received non-control message from supervisor");
-                    }
-                    Err(ipc::IpcError::ConnectionClosed) => {
-                        info!("Supervisor connection closed, exiting");
-                        return Ok(ServiceExit::Normal);
-                    }
-                    Err(e) => {
-                        error!(error = %e, "Error receiving from supervisor");
-                        state.increment_failed();
-                    }
-                }
-            }
 
-            result = web_channel.recv() => {
-                let class = match &result {
-                    Ok(_) => WebRecvClass::Ok,
-                    Err(ipc::IpcError::ConnectionClosed) => WebRecvClass::Closed,
-                    Err(_) => WebRecvClass::Other,
-                };
-                match classify_web_recv(class, state.shutdown_requested.load(Ordering::SeqCst)) {
-                    WebRecvAction::Handle => {
-                        let Ok(msg) = result else { continue };
-                        if let Err(e) = handle_web_message(
-                            &response_tx,
-                            Arc::clone(&state),
-                            Arc::clone(&sessions),
-                            web_tx.clone(),
-                            msg,
-                            pending_connections.clone(),
-                            audit_tx.clone(),
-                            RecordingLeaseClient {
-                                tx: recording_lease_tx.clone(),
-                            },
-                            Arc::clone(&access_guard),
-                            Arc::clone(&supervisor_relay),
-                            vault_client.clone(),
-                        ).await {
-                            warn!(error = %e, "Error handling web message");
-                            state.increment_failed();
+                    Some(msg) = web_rx.recv() => {
+                        if let Err(e) = web_channel.send(&msg) {
+                            warn!(error = %e, "Failed to send RDP data to web");
                         }
                     }
-                    WebRecvAction::Respawn => {
-                        error!(channel = "web", "Web IPC pipe closed, exiting for linked respawn");
-                        return Ok(ServiceExit::RespawnRequested);
-                    }
-                    WebRecvAction::QuietExit => {
-                        info!(channel = "web", "Web IPC closed during shutdown");
-                        return Ok(ServiceExit::Normal);
-                    }
-                    WebRecvAction::RecordFailure => {
-                        if let Err(e) = result {
-                            error!(error = %e, "Error receiving from web");
+
+                    Some(response) = response_rx.recv() => {
+                        if let Err(e) = web_channel.send(&response) {
+                            warn!(error = %e, "Failed to send response to web");
                         }
-                        state.increment_failed();
+                    }
+
+                    Some(kdc_request) = supervisor_out_rx.recv() => {
+                        if let Err(e) = supervisor_channel.send(&kdc_request) {
+                            warn!(error = %e, "Failed to relay KDC request to supervisor");
+                        }
+                    }
+
+                    Some(request) = recording_lease_rx.recv() => {
+                        let RecordingLeaseReq {
+                            session_id,
+                            relative_path,
+                            reply,
+                        } = request;
+                        if fd_passing.is_none() {
+                            let _ = reply.send(Err("FD passing is not configured".to_string()));
+                            continue;
+                        }
+                        if pending_recording_leases.contains_key(&session_id) {
+                            let _ = reply.send(Err("recording lease already pending".to_string()));
+                            continue;
+                        }
+                        recording_request_id = recording_request_id.wrapping_add(1);
+                        pending_recording_leases.insert(session_id.clone(), reply);
+                        let request = Message::RecordingFileRequest {
+                            request_id: recording_request_id,
+                            session_id: session_id.clone(),
+                            relative_path,
+                            read_only: false,
+                        };
+                        if let Err(error) = supervisor_channel.send(&request)
+                            && let Some(reply) = pending_recording_leases.remove(&session_id)
+                        {
+                            let _ = reply.send(Err(error.to_string()));
+                        }
                     }
                 }
-            }
-
-            Some(msg) = web_rx.recv() => {
-                if let Err(e) = web_channel.send(&msg) {
-                    warn!(error = %e, "Failed to send RDP data to web");
-                }
-            }
-
-            Some(response) = response_rx.recv() => {
-                if let Err(e) = web_channel.send(&response) {
-                    warn!(error = %e, "Failed to send response to web");
-                }
-            }
-
-            Some(kdc_request) = supervisor_out_rx.recv() => {
-                if let Err(e) = supervisor_channel.send(&kdc_request) {
-                    warn!(error = %e, "Failed to relay KDC request to supervisor");
-                }
-            }
-
-            Some(request) = recording_lease_rx.recv() => {
-                let RecordingLeaseReq {
-                    session_id,
-                    relative_path,
-                    reply,
-                } = request;
-                if fd_passing.is_none() {
-                    let _ = reply.send(Err("FD passing is not configured".to_string()));
-                    continue;
-                }
-                if pending_recording_leases.contains_key(&session_id) {
-                    let _ = reply.send(Err("recording lease already pending".to_string()));
-                    continue;
-                }
-                recording_request_id = recording_request_id.wrapping_add(1);
-                pending_recording_leases.insert(session_id.clone(), reply);
-                let request = Message::RecordingFileRequest {
-                    request_id: recording_request_id,
-                    session_id: session_id.clone(),
-                    relative_path,
-                    read_only: false,
-                };
-                if let Err(error) = supervisor_channel.send(&request)
-                    && let Some(reply) = pending_recording_leases.remove(&session_id)
-                {
-                    let _ = reply.send(Err(error.to_string()));
-                }
-            }
-        }
     }
 
     Ok(ServiceExit::Normal)
@@ -1601,7 +1543,7 @@ mod tests {
         let response_handler = source
             .find("TcpConnectResponse")
             .expect("TcpConnectResponse handler must exist");
-        let handler_body = &source[response_handler..response_handler + 600];
+        let handler_body = &source[response_handler..response_handler + 700];
         assert!(
             handler_body.contains("fp.pending.lock().await.insert(session_id, fd)"),
             "TcpConnectResponse handler must store received FD in pending_connections"

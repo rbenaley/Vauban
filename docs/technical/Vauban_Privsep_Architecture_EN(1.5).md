@@ -37,6 +37,13 @@
 > and `vauban-proxy-mcp`, which some of them had left out. See §5.8
 > and [Vauban_DB_Architecture_EN(1.0).md](Vauban_DB_Architecture_EN(1.0).md).
 >
+> **1.5 amended 2 January 2027 (no version bump):** each frame carries the
+> mark of its pipe, and a pipe that cannot be read any more restarts both of
+> its ends (§4.1). A descriptor carries the number of the request it answers
+> (§4.4). Every outgoing connection is made beside the supervisor's loop,
+> and one rule refuses the bastion and the metadata services for every
+> protocol (§5.6.2). All services have the whole heartbeat wait (§7.2).
+>
 > **1.4 (crates 0.9.64):** `vauban-proxy-ssh` can hold a listening
 > socket. With `[ssh.sftp].enabled`, the supervisor binds the SFTP
 > listener and opens its Ed25519 host key before it drops privileges,
@@ -447,8 +454,11 @@ Operational triage of the `proxy-* <-> access` failure mode is in
 
 vauban-web AsyncFd peers (access, auth, vault, audit, proxy-ssh,
 proxy-rdp, proxy-iacs, proxy-mcp, proxy-db) and `shared::access_guard::RbacClient` share
-`CorrelatedIpcCore`: AsyncFd `try_io` drain, monotonic request ids, and
-RAII `PendingGuard` pending-map GC (INV-CORR-1..5). `SupervisorClient`
+`CorrelatedIpcCore`: AsyncFd `try_io` drain, a writer thread, request ids
+counted from a random one (an answer to the process before is never taken
+for an answer to this one), and RAII `PendingGuard` pending-map GC
+(INV-CORR-1..5). Every request of `vauban-web` ends: 20 s for access, 10 s
+for the vault, 25 s for auth. `SupervisorClient`
 keeps its sync `poll` + SCM_RIGHTS thread and only reuses `PendingGuard`
 / `insert_pending` hygiene (0.9.31). Structural lint:
 `vauban-web/scripts/check_ipc_correlated_core.sh`.
@@ -469,11 +479,33 @@ supervisor via `KerberosKdcRequest`; the supervisor connects and
 Messages are serialized using **bincode** for efficiency:
 
 ```
-┌─────────────────┬─────────────────────────────────┐
-│ Length (4 bytes)│ Serialized Message (bincode)    │
-│ Little-endian   │ Variable length, max 256 KB     │
-└─────────────────┴─────────────────────────────────┘
+┌─────────────────┬────────────────┬──────────────────────────────┬────────────────┐
+│ Length (4 bytes)│ Mark (8 bytes) │ Serialized Message (bincode) │ Mark (8 bytes) │
+│ Little-endian   │ Of the pipe    │ Variable length, max 256 KB  │ Again          │
+└─────────────────┴────────────────┴──────────────────────────────┴────────────────┘
 ```
+
+**The mark.** A pipe of the topology outlives the process at one of its
+ends. The next process may find the end of a message whose beginning was
+read by the one before, or write after one cut short. That end can hold
+text a user chose, and nothing else would tell where the next message
+begins. The supervisor draws a mark for each pipe and gives it to both
+ends (`VAUBAN_IPC_PIPE_<read fd>`, with the name of the peer). A frame
+without the mark is never read as a message, and nobody looks for the
+next one.
+
+**A pipe that cannot be read any more** is lost: a frame without its
+mark, an impossible length, or a message that began and did not end
+within 5 s. The reader exits with the code 110 + the number of the peer.
+The supervisor gives that pair a new pipe and restarts both ends, each
+with its linked group (§7.5).
+
+**Sending.** A service that reads no more does not stop the one that
+writes to it. In `vauban-web` and in every `AccessGuard` a thread of its
+own writes each pipe, and at most 8 MiB wait behind it. The services with
+one loop (`access`, `vault`, `auth`) wait 2 s for room, the supervisor
+250 ms. Past that the message is refused; if a part of it was written,
+the pipe is given up.
 
 ### 4.2 Message Types
 
@@ -734,12 +766,20 @@ supervisor from closing its copy before the child has called `recvmsg`.
 For connection handoff (e.g., passing a client socket to a proxy), we use **SCM_RIGHTS**:
 
 ```rust
-// Send a file descriptor over a Unix socket
-pub fn send_fd(socket_fd: RawFd, fd_to_send: RawFd) -> Result<()>;
+// Send a file descriptor with the number of the request it answers
+pub fn send_fd(socket_fd: RawFd, fd_to_send: RawFd, request_id: u64) -> Result<()>;
 
-// Receive a file descriptor
-pub fn recv_fd(socket_fd: RawFd) -> Result<OwnedFd>;
+// The next one, when it answers `request_id`; it stays there otherwise
+pub fn next_fd_of(socket_fd: RawFd, request_id: u64) -> Result<OwnedFd>;
+
+// For a service with one request at a time: any other is closed
+pub fn only_fd_of(socket_fd: RawFd, request_id: u64, until: Instant) -> Result<OwnedFd>;
 ```
+
+A descriptor has no name of its own. The number tells the one of a session
+from the one of another session whose receipt failed, or that nobody waited
+for any more: a session never gets the connection, or the recording file, of
+another.
 
 ### 4.5 One log event, one line
 
@@ -980,12 +1020,35 @@ The supervisor acts as a **connection broker** for sandboxed proxies:
 
 1. The supervisor remains outside the sandbox (never calls `cap_enter()`)
 2. Proxies request TCP connections via IPC messages
-3. The supervisor performs DNS resolution and TCP connect
+3. The supervisor performs DNS resolution and TCP connect, in a thread beside its loop
 4. The connected socket is passed to the proxy via **SCM_RIGHTS** over a Unix socket pair
 
 This approach maintains the OpenSSH-style privilege separation model: sandboxed processes handle protocol logic while privileged operations (network access) remain in the supervisor.
 
 > **Cryptographic gating of the broker.** Every `TcpConnectRequest` carries a short-lived session token signed by `vauban-access` (Ed25519 and ML-DSA-65). Before any DNS resolution or `connect(2)`, the supervisor checks that the caller may ask for this target, then verifies the token against the `(host, port, target_service, session_id)` tuple actually being requested, and rejects unverified or replayed tokens fail-closed. This prevents a compromised `vauban-web` from using the broker as an unauthenticated network probe inside the trusted side of the bastion, and a compromised proxy from obtaining a connection `vauban-access` did not decide: a proxy holds the verifying key, which signs nothing. The supervisor draws the pair at start and gives the issuer key to `vauban-access` alone (`VAUBAN_SESSION_TOKEN_ISSUER_KEY`) and the verifying key to each proxy (`VAUBAN_SESSION_TOKEN_VERIFYING_KEY`). Token format, flow, keys and the detailed threat-model argumentation live in [Vauban_AccessGuard_Architecture_EN(1.1).md §6](Vauban_AccessGuard_Architecture_EN(1.1).md#6-cryptographic-session-token-gate).
+
+**Beside the loop** (`connects.rs`). The loop also answers the heartbeats and
+the recording leases of every service. A target that is slow or silent, or a
+DNS server that is, holds a thread and never the loop. Each connection has 10 s
+in all for its name and its addresses (5 s for MCP). At most 64 are under way
+for each service that gets the sockets, 16 of them to one server, and 32 names
+are resolved for it: the targets of one protocol never take the places of the
+directory or of the mail relay. The place is taken before the token is spent.
+The leases of KDC sockets follow the same path.
+
+**Refused targets** (`target.rs`). For SSH, SFTP, RDP, SQL, IACS and MCP, each
+resolved address is judged right before the connect:
+
+| Address | Opened by |
+|---|---|
+| The bastion: loopback and the addresses of its interfaces | `[targets].allow_loopback_targets` for SSH and RDP; `allow_loopback_targets` of `[ssh.database]`, `[industrial.iacs_tunnel]` and `[mcp]` |
+| A port the bastion listens on, on one of these addresses | Never |
+| Link-local | `[targets].allow_link_local_targets`, MCP excepted |
+| The metadata services of a cloud | Never |
+| Unspecified, multicast, broadcast | Never |
+
+The mail relay, the directory and the KDCs are hosts of the supervisor's own
+configuration: their whitelist judges them.
 
 #### 5.6.3 Architecture Diagram (SSH)
 
@@ -1051,9 +1114,7 @@ flowchart TB
 
 1. **Pre-bound listening FD (`VAUBAN_IACS_LISTENER_FD`).** The proxy is EWS-facing and accepts inbound `russh` sshd connections; under Capsicum it cannot call `bind(2)`. The supervisor binds `industrial.iacs_tunnel.bind_addr` BEFORE the proxy is forked, **sets `O_NONBLOCK` on the listener while still pre-Capsicum** (the flag lives on the kernel file table entry and is inherited across `fork+execv`; calling `set_nonblocking` later from the proxy would issue `ioctl(FIONBIO)` post-`cap_enter` and fail with errno 93 because the inherited fd lacks `CAP_IOCTL`), and exports the listener FD via the `VAUBAN_IACS_LISTENER_FD` environment variable. The proxy's `main.rs` reads that FD, calls `setup_service_sandbox_with_listeners` which grants the listener `CapRights::listening_socket()` -- including the `CAP_READ` / `CAP_WRITE` / `CAP_GETPEERNAME` rights propagated by `accept()` to every connected child fd (§5.3) -- and then enters Capsicum.
 2. **Pre-loaded sshd host key FD (`VAUBAN_IACS_HOST_KEY_FD`).** The russh server requires an OpenSSH-encoded Ed25519 host key; under Capsicum the proxy cannot `open(2)` an absolute path (errno 94). The supervisor calls `shared::iacs_host_key::prepare_host_key_fd(host_key_path)` at boot (load-or-generate with mode 0600, then `OpenOptions::new().read(true).open(path)`) and exports the resulting read-only FD via `VAUBAN_IACS_HOST_KEY_FD`. The proxy consumes it (single-shot `read_to_string` + `PrivateKey::from_openssh`) BEFORE entering Capsicum, then drops the FD. The supervisor calls `lseek(fd, 0, SEEK_SET)` BEFORE every `execv` of `proxy_iacs` (boot, `respawn_service`, and `kill_and_respawn`) because the kernel keeps the file position cursor on the file table entry shared between supervisor and forked children -- without this rewind, every respawn after the first crash-loops on `PEM preamble contains invalid data (NUL byte)` (the second proxy reads from EOF). The PEM blob is `zeroize()`d on both supervisor and proxy sides as soon as `PrivateKey` is parsed.
-3. **Per-asset upstream connections.** Once an EWS opens a `direct-tcpip` channel to its asset's pinned `(asset.hostname, asset.port)`, the proxy's `SupervisorBrokerOpener` emits a `TcpConnectRequest` tagged with `target_service = ProxyIacs` and the signed token of the session. The supervisor enforces TWO anti-SSRF guards specific to IACS:
-   - **Anti-self-listener**: a request whose target equals the IACS sshd's own listening address is rejected.
-   - **Anti-loopback**: targets that resolve to a loopback IP (`127.0.0.0/8`, `::1`) are rejected unless `industrial.iacs_tunnel.allow_loopback_targets = true` (CI-only knob).
+3. **Per-asset upstream connections.** Once an EWS opens a `direct-tcpip` channel to its asset's pinned `(asset.hostname, asset.port)`, the proxy's `SupervisorBrokerOpener` emits a `TcpConnectRequest` tagged with `target_service = ProxyIacs` and the signed token of the session. The supervisor judges each resolved address as for every other protocol (§5.6.2): the bastion, its listeners and the metadata services are refused. A session opens several channels at once: the proxy takes each socket by the number of its request.
 
 ##### Boot ordering (Capsicum-aware)
 
@@ -1241,7 +1302,9 @@ let stream = if let Some(fd) = config.preconnected_fd {
 | Connection refused | Return error in `TcpConnectResponse` |
 | Connection timeout | Return error in `TcpConnectResponse` |
 | FD passing failure | Log error, return failure in response |
-| Session ID mismatch | Log warning, ignore orphaned FD |
+| Too many connections under way | Refused at once; the token is not spent |
+| Descriptor lost or late | Only its session fails: the next ones are taken by their number |
+| Descriptor sent, but its message could not be | The service is stopped and restarted |
 
 #### 5.6.10 Security Benefits
 
@@ -1334,9 +1397,9 @@ is not a readable PEM file.
 **What it asks for afterwards.** One outgoing socket per SQL
 connection, to the engine or to its SSH gateway, with a token signed
 by `vauban-access` that names the destination. The broker refuses
-the SQL listener itself and the addresses of the bastion (loopback,
-unspecified, link-local) unless `allow_loopback_targets` admits the
-loopback for development. And one journal file per SQL connection
+the SQL listener itself, the addresses of the bastion unless
+`allow_loopback_targets` admits them for development, and the metadata
+services (§5.6.2). And one journal file per SQL connection
 from the file broker (§4).
 
 **Not `AccessGuard`.** The SQL proxy does not use the shared RBAC
@@ -1429,16 +1492,21 @@ sequenceDiagram
     S->>S: Respawn child
 ```
 
-The Pong is waited for 2 s. The MCP proxy has all of it, whatever else it
-writes first: its requests are kept and served, and do not count as a missed
-heartbeat. For the other services the wait ends at their first message.
+All the services are pinged together and have 2 s to answer, whatever else
+they write first: their requests are kept and served, and do not count as a
+missed heartbeat. A request is answered only to the process that made it. A
+service that missed a heartbeat has 200 ms for the next ones, so a silent one
+holds the loop once; its late Pong still counts.
+
+The loop waits for nothing else for long: 2 s for a service told to leave, 3 s
+for one that is drained, and an ACME renewal runs beside it, one at a time.
 
 An MCP proxy that is not running (it left before its first heartbeat, or
 too many times in the hour) is neither pinged nor restarted. One that runs
 and answers no more is restarted with its group within the hourly limit of
 §7.4; past it, it is stopped alone. MCP is then off, and web, SSH, RDP and
-SQL go on (`vauban-supervisor/src/mcp_watchdog.rs`). The other services keep the
-rule above.
+SQL go on (`vauban-supervisor/src/watchdog.rs`). So is any other service past
+its limit.
 
 ### 7.3 Service Statistics
 
@@ -1472,6 +1540,10 @@ To prevent crash loops, the supervisor limits respawns:
 Services that share inter-process pipes form **linked restart groups**. Overlapping groups are resolved by **transitive closure**: a crash of `web`, `proxy-ssh`, `proxy-rdp`, `proxy-mcp` or `proxy-db` restarts `{web, proxy-ssh, proxy-rdp, proxy-mcp, proxy-db}` together (the optional proxies only when they are started). When a service that has **already heartbeated** crashes, the anonymous Unix pipe connecting them becomes broken. Since new file descriptors cannot be created after `cap_enter()`, all services in the closure must be restarted together to re-establish communication. A process that never reached its main loop (config `EACCES`, missing binary, exit 1 before the first Pong) is a boot failure: the supervisor refuses respawn and **must not** SIGTERM the rest of the group.
 
 The supervisor **owns both ends** of every live topology pipe for its entire lifetime (`shared::pipe_store::PipeStore`). Linked restart calls `PipeStore::replace` on intra-group edges and rebuilds child fd tables only via `derive_service_pipes`. Dropping a local `(IpcChannel, IpcChannel)` map after copying raw fd numbers is forbidden: those numbers are recycled and the next spawn inherits stale or colliding descriptors.
+
+A group is restarted once, whatever the number of its members that left in the same turn of the loop.
+
+The codes 110 to 121 name the peer whose pipe became unreadable (§4.1): the service and that peer are restarted together, with their groups, on a new pipe.
 
 `EXIT_CODE_RESPAWN` (100) is the recover-and-respawn code for: a proxy whose web IPC pipe hits EOF; `vauban-web` when an IPC pump ends without a supervisor shutdown; sandboxed DB connection loss. The supervisor honors 100 even before the first Pong.
 

@@ -49,7 +49,7 @@ fn supervisor_over(base: PathBuf) -> Arc<SupervisorClient> {
             assert!(read_only, "web never writes a recording");
             let file = std::fs::File::open(base.join(&relative_path));
             if let Ok(file) = &file {
-                shared::ipc::send_fd(ours.as_raw_fd(), file.as_raw_fd()).unwrap();
+                shared::ipc::send_fd(ours.as_raw_fd(), file.as_raw_fd(), request_id).unwrap();
             }
             let reply = Message::RecordingFileResponse {
                 request_id,

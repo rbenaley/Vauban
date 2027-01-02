@@ -71,6 +71,6 @@ fn recording_path_never_sends_video_frames_to_audit() {
 fn main_loop_is_only_recording_fd_receiver() {
     let main = include_str!("../src/main.rs");
     assert!(main.contains("Message::RecordingFileResponse"));
-    assert!(main.contains("recv_fd_timed("));
+    assert!(main.contains("await_fd_of("));
     assert!(main.contains("pending_recording_leases"));
 }

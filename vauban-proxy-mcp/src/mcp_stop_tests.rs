@@ -158,7 +158,7 @@ fn supervise(
                     ..
                 }) if !silent => {
                     let file = lease(&base, &relative_path);
-                    send_fd(ours.as_raw_fd(), file.as_raw_fd()).unwrap();
+                    send_fd(ours.as_raw_fd(), file.as_raw_fd(), request_id).unwrap();
                     let _ = sup.send(&Message::RecordingFileResponse {
                         request_id,
                         session_id,

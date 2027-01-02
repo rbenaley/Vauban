@@ -24,7 +24,7 @@
 //!   (peer `handle_message` responsibility).
 //! - **INV-CORR-5:** public peer method signatures and per-peer
 //!   timeout constants are unchanged by migration:
-//!   - Access / Auth / Vault: no timeout (`None`)
+//!   - Access 20 s, Vault 10 s, Auth 25 s
 //!   - SSH / RDP open + host-key / cert: 30 s
 //!   - IACS open: 30 s; IACS snapshot: 10 s
 //!   - Audit `emit_critical`: 5 s (key = timestamp ms)
@@ -32,13 +32,16 @@
 //! Architecture review §4.2 / reco §10.7; alignment campaign 0.9.31.
 
 use crate::ipc::IpcChannel;
+pub use crate::ipc::random_first_id;
 use crate::messages::Message;
+use crate::pipe_writer::{Hooks, PipeWriter, Rank};
 use std::collections::HashMap;
 use std::future::Future;
 use std::io;
 use std::os::unix::io::RawFd;
 use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use thiserror::Error;
@@ -66,12 +69,20 @@ pub enum CorrelatedIpcError {
 
 /// Shared transport + request-id allocator for AsyncFd IPC peers.
 pub struct CorrelatedIpcCore {
+    // First: the reactor lets the descriptor go before the channel closes it.
+    read_async_fd: AsyncFd<RawFd>,
     /// Shared so peers like Audit can run a dedicated writer task on the
     /// same pipe without racing the AsyncFd reader (single-writer queue).
     channel: Arc<IpcChannel>,
-    read_async_fd: AsyncFd<RawFd>,
+    /// Writes the pipe in a thread of its own, started with the first
+    /// message: a peer that reads no more never holds a request, nor the
+    /// thread of the runtime that serves it.
+    writer: OnceLock<PipeWriter>,
     next_request_id: AtomicU64,
 }
+
+/// What may wait for a peer that is slow to read.
+const SEND_QUEUE_BYTES: usize = 8 * 1024 * 1024;
 
 /// RAII handle that removes `pending[id]` on drop (INV-CORR-1 / INV-CORR-3).
 ///
@@ -90,17 +101,6 @@ impl<T> Drop for PendingGuard<'_, T> {
     }
 }
 
-/// A first request id drawn at random, never low. A pipe may outlive the
-/// process that asked: counted from 1 again, the ids of the next process would
-/// match the answers still on their way to the one before. Not a secret.
-#[must_use]
-pub fn random_first_id() -> u64 {
-    use std::hash::BuildHasher;
-    let drawn = std::collections::hash_map::RandomState::new().hash_one(std::process::id());
-    // Room to count without wrapping.
-    (drawn >> 1) | (1 << 62)
-}
-
 impl CorrelatedIpcCore {
     /// Build from supervisor-provided pipe ends (takes ownership of the FDs).
     pub fn from_fds(read_fd: RawFd, write_fd: RawFd) -> io::Result<Self> {
@@ -108,24 +108,39 @@ impl CorrelatedIpcCore {
         set_nonblocking(read_fd)?;
         // SAFETY: `read_fd` is the read end owned by `channel`. `RawFd::as_raw_fd`
         // returns that same integer for the whole `AsyncFd` lifetime, and this
-        // field is dropped before `channel`, so the descriptor stays open.
+        // field is dropped first, so the descriptor stays open.
         let read_async_fd = unsafe { AsyncFd::register(read_fd)? };
         Ok(Self {
-            channel,
             read_async_fd,
-            next_request_id: AtomicU64::new(1),
+            channel,
+            writer: OnceLock::new(),
+            next_request_id: AtomicU64::new(random_first_id()),
         })
     }
 
-    /// The same core, its ids counted from `id`.
-    #[must_use]
-    pub fn starting_at(mut self, id: u64) -> Self {
-        self.next_request_id = AtomicU64::new(id);
-        self
+    /// Hand `msg` to the writer. An error: it will never be written.
+    fn queue(&self, msg: &Message) -> Result<(), CorrelatedIpcError> {
+        crate::ipc::fits(msg).map_err(|e| CorrelatedIpcError::SendFailed(e.to_string()))?;
+        let writer = self.writer.get_or_init(|| {
+            let hooks = Hooks {
+                wanted: Box::new(|_| true),
+                oversize: Box::new(|_| {}),
+            };
+            let channel = Arc::clone(&self.channel);
+            let (writer, started) = PipeWriter::start("ipc-send", channel, SEND_QUEUE_BYTES, hooks);
+            if let Err(e) = started {
+                // Every message is then refused.
+                error!(error = %e, "IPC writer not started");
+            }
+            writer
+        });
+        writer
+            .push(Rank::Ordinary, vec![msg.clone()])
+            .map_err(|e| CorrelatedIpcError::SendFailed(e.to_string()))
     }
 
-    /// Allocate the next monotonic request id (starts at 1 unless
-    /// [`Self::starting_at`] says otherwise).
+    /// Allocate the next monotonic request id, from a random one
+    /// ([`random_first_id`]).
     pub fn alloc_id(&self) -> u64 {
         self.next_request_id.fetch_add(1, Ordering::SeqCst)
     }
@@ -181,9 +196,7 @@ impl CorrelatedIpcCore {
         let (tx, rx) = oneshot::channel();
         let _guard = Self::insert_pending(pending, request_id, tx);
 
-        self.channel
-            .send(msg)
-            .map_err(|e| CorrelatedIpcError::SendFailed(e.to_string()))?;
+        self.queue(msg)?;
 
         match timeout {
             Some(d) => match tokio::time::timeout(d, rx).await {
@@ -209,9 +222,7 @@ impl CorrelatedIpcCore {
 
     /// Fire-and-forget send (INV-CORR-4: does not touch pending maps).
     pub fn send_fire_and_forget(&self, msg: &Message) -> Result<(), CorrelatedIpcError> {
-        self.channel
-            .send(msg)
-            .map_err(|e| CorrelatedIpcError::SendFailed(e.to_string()))
+        self.queue(msg)
     }
 
     /// Canonical AsyncFd drain (INV-CORR-2).
@@ -298,6 +309,31 @@ impl CorrelatedIpcCore {
         }
     }
 }
+
+/// The descriptor the supervisor sent with its answer to `request_id`, for a
+/// service that handles its answers one after the other. It is sent before the
+/// answer: `within` is for a machine that is late, and the thread is never
+/// held meanwhile. Lost, it is an error of that request alone.
+pub async fn await_fd_of(
+    socket_fd: RawFd,
+    request_id: u64,
+    within: Duration,
+) -> crate::ipc::Result<std::os::fd::OwnedFd> {
+    let until = tokio::time::Instant::now() + within;
+    loop {
+        match crate::ipc::next_fd_of(socket_fd, request_id) {
+            Err(crate::ipc::IpcError::Io(e))
+                if e.kind() == io::ErrorKind::WouldBlock && tokio::time::Instant::now() < until =>
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            other => return other,
+        }
+    }
+}
+
+/// How long [`await_fd_of`] is given for a descriptor that was announced.
+pub const FD_WITHIN: Duration = Duration::from_millis(500);
 
 /// Set `O_NONBLOCK` on a raw FD (shared by all AsyncFd peers).
 pub fn set_nonblocking(fd: RawFd) -> io::Result<()> {
@@ -499,8 +535,35 @@ mod tests {
         let (core, _peer) = pair_core();
         let a = core.alloc_id();
         let b = core.alloc_id();
-        assert!(b > a);
-        assert_eq!(a, 1);
+        assert_eq!(b, a + 1);
+        assert!(a >= 1 << 62, "never what an earlier process counted");
+    }
+
+    /// A peer that reads no more: requests end in their time, messages are
+    /// refused once too much waits, and the runtime goes on all along.
+    #[tokio::test]
+    async fn battle_a_peer_that_reads_no_more_holds_nobody() {
+        let (core, _peer) = pair_core();
+        let pending: StdMutex<HashMap<u64, oneshot::Sender<()>>> = StdMutex::new(HashMap::new());
+        let long = |request_id| Message::VaultEncryptResponse {
+            request_id,
+            ciphertext: Some("x".repeat(200_000)),
+            error: None,
+        };
+        let began = std::time::Instant::now();
+        let mut refused = 0;
+        for _ in 0..20_000 {
+            refused += usize::from(core.send_fire_and_forget(&long(0)).is_err());
+            if refused > 3 {
+                break;
+            }
+        }
+        assert!(refused > 3, "what waits is bounded");
+        let message = long(9);
+        let asked = core.request(&pending, 9, &message, Some(Duration::from_millis(50)));
+        assert!(asked.await.is_err());
+        assert!(pending.lock().unwrap().is_empty());
+        assert!(began.elapsed() < Duration::from_secs(8));
     }
 
     #[tokio::test]

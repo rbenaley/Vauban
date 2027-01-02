@@ -89,10 +89,10 @@ vauban-proxy-mcp/src/rpc_codes.rs 100.00
 vauban-proxy-mcp/src/server_error.rs 100.00
 vauban-proxy-mcp/src/tool_pages.rs 100.00
 vauban-proxy-mcp/src/tunnel.rs 100.00
-vauban-supervisor/src/mcp_connect.rs 100.00
+vauban-supervisor/src/connects.rs 100.00
 vauban-supervisor/src/mcp_secret_migration.rs 100.00
-vauban-supervisor/src/mcp_target.rs 100.00
-vauban-supervisor/src/mcp_watchdog.rs 100.00
+vauban-supervisor/src/target.rs 100.00
+vauban-supervisor/src/watchdog.rs 100.00
 vauban-web-evidence/src/hydrator/mcp_pace.rs 100.00
 vauban-web/src/ipc/mcp_hitl_queue.rs 100.00
 vauban-web/src/services/mcp_drift_hold.rs 100.00

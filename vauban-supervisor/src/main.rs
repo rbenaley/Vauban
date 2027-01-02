@@ -23,27 +23,28 @@
 mod acme;
 mod admin;
 mod config;
+mod connects;
 mod file_broker;
 mod kdc_broker;
-mod mcp_connect;
 mod mcp_secret_migration;
-mod mcp_target;
-mod mcp_watchdog;
 mod privsep_fs;
 mod recording_delete;
 mod session_owner;
+mod target;
 mod tcp_resolve;
+mod watchdog;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use config::SupervisorConfig;
-use mcp_target::{McpConnectGuards, mcp_target_refused};
 use nix::sys::signal::{Signal, kill};
 use nix::sys::wait::{WaitPidFlag, WaitStatus, waitpid};
 use nix::unistd::{ForkResult, Pid, execv, fork};
 use shared::ipc::{IpcChannel, poll_readable, send_fd, socketpair_for_fd_passing};
 use shared::messages::{ControlMessage, Message, SensitiveString, Service, ServiceStats};
-use shared::pipe_store::{EXIT_CODE_RESPAWN, PipeKind, PipeStore, ServicePipes, linked_closure};
+use shared::pipe_store::{
+    EXIT_CODE_RESPAWN, PipeKind, PipeStore, ServicePipes, linked_closure, peer_of_lost_pipe,
+};
 use shared::session_token::replay_cache::ReplayCache;
 use shared::session_token::{
     SESSION_TOKEN_ISSUER_KEY_ENV, SESSION_TOKEN_VERIFYING_KEY_ENV, SessionToken, TokenIssuerKey,
@@ -57,6 +58,7 @@ use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use target::ConnectGuards;
 use tracing::{debug, error, info, warn};
 use zeroize::Zeroize;
 
@@ -288,8 +290,9 @@ struct PipeTopology {
 struct FdPassingSockets {
     /// Supervisor's end of the socket pair (for sending FDs)
     supervisor_socket: OwnedFd,
-    /// Child's end of the socket pair (passed to the service for receiving FDs)
-    child_socket_fd: i32,
+    /// Child's end of the socket pair (passed to the service for receiving
+    /// FDs). Closed here once the child is started.
+    child_socket: OwnedFd,
 }
 
 /// Services that must be restarted together (they share inter-process pipes).
@@ -734,7 +737,7 @@ fn db_target_refused(guard: Option<&DbBrokerGuard>, ip: std::net::IpAddr, port: 
     if guard.listener.refuses(ip, port) {
         return true;
     }
-    let localish = ip.is_loopback() || ip.is_unspecified() || mcp_target::is_link_local(ip);
+    let localish = ip.is_loopback() || ip.is_unspecified() || target::is_link_local(ip);
     localish && !(guard.allow_loopback_targets && ip.is_loopback())
 }
 
@@ -1168,16 +1171,11 @@ fn run_supervisor() -> Result<()> {
     ] {
         match socketpair_for_fd_passing() {
             Ok((supervisor_socket, child_socket)) => {
-                let child_fd = child_socket.as_raw_fd();
-                // We need to keep child_socket alive until after fork
-                // Store the raw fd and leak the OwnedFd to prevent close
-                std::mem::forget(child_socket);
-
                 fd_passing_sockets.insert(
                     proxy_service,
                     FdPassingSockets {
                         supervisor_socket,
-                        child_socket_fd: child_fd,
+                        child_socket,
                     },
                 );
                 info!("Created FD passing socketpair for {:?}", proxy_service);
@@ -1419,15 +1417,18 @@ fn run_supervisor() -> Result<()> {
 
         // Create IPC channel for supervisor-to-child communication
         let (supervisor_channel, child_channel) =
-            IpcChannel::pair().context("Failed to create IPC channel")?;
+            supervised_pair().context("Failed to create IPC channel")?;
 
         // Get topology pipes for this service
         let service = service_key_to_service(service_key);
         let topology_pipes = service.and_then(|s| service_pipes.get(&s));
 
         // Get FD passing socket for proxy services
-        let fd_passing_child_fd =
-            service.and_then(|s| fd_passing_sockets.get(&s).map(|fps| fps.child_socket_fd));
+        let fd_passing_child_fd = service.and_then(|s| {
+            fd_passing_sockets
+                .get(&s)
+                .map(|fps| fps.child_socket.as_raw_fd())
+        });
 
         let svc_env = service_env_with_token(&config, service_key);
         // Inheritable FDs:
@@ -1525,7 +1526,7 @@ fn run_supervisor() -> Result<()> {
     if let Some(web_state) = children.get("web") {
         if let Some(ref fd_socket) = web_state.fd_passing_socket {
             let listener_fd = listener.as_raw_fd();
-            send_fd(fd_socket.as_raw_fd(), listener_fd)
+            send_fd(fd_socket.as_raw_fd(), listener_fd, shared::ipc::NO_REQUEST)
                 .context("Failed to send listening socket FD to vauban-web")?;
             info!("Sent listening socket FD to vauban-web via SCM_RIGHTS");
         } else {
@@ -1704,7 +1705,7 @@ fn send_tls_cert_provision(
         key_pem: key_pem.clone(),
     };
     channel
-        .send(&msg)
+        .send_waiting(&msg, PROVISION_WITHIN)
         .context("Failed to send TlsCertProvision to vauban-web")
 }
 
@@ -1862,17 +1863,23 @@ fn send_mcp_tunnel_identity(
     let identity = ensure_mcp_tunnel_identity(tls_cert_path)?;
     if let Some(channel) = proxy {
         channel
-            .send(&Message::McpTunnelIdentityProvision {
-                cert_der: identity.cert_der,
-                key_pem: identity.key_pem.clone(),
-            })
+            .send_waiting(
+                &Message::McpTunnelIdentityProvision {
+                    cert_der: identity.cert_der,
+                    key_pem: identity.key_pem.clone(),
+                },
+                PROVISION_WITHIN,
+            )
             .context("Failed to send McpTunnelIdentityProvision")?;
     }
     if let Some(channel) = web {
         channel
-            .send(&Message::McpTunnelIdentityFingerprint {
-                spki_sha256: identity.spki_sha256,
-            })
+            .send_waiting(
+                &Message::McpTunnelIdentityFingerprint {
+                    spki_sha256: identity.spki_sha256,
+                },
+                PROVISION_WITHIN,
+            )
             .context("Failed to send McpTunnelIdentityFingerprint")?;
     }
     Ok(())
@@ -1896,7 +1903,7 @@ fn send_ldap_provision(channel: &IpcChannel, ldap: &config::LdapConfig) -> Resul
         timeout_secs: ldap.timeout_secs,
     };
     channel
-        .send(&msg)
+        .send_waiting(&msg, PROVISION_WITHIN)
         .context("Failed to send AuthLdapProvision to vauban-auth")?;
     let agg = Message::AuthLdapAggregationProvision {
         resolve_plan: if ldap.aggregation_enabled {
@@ -1906,7 +1913,7 @@ fn send_ldap_provision(channel: &IpcChannel, ldap: &config::LdapConfig) -> Resul
         },
     };
     channel
-        .send(&agg)
+        .send_waiting(&agg, PROVISION_WITHIN)
         .context("Failed to send AuthLdapAggregationProvision to vauban-auth")
 }
 
@@ -1917,7 +1924,7 @@ fn send_web_ldap_mapping_provision(channel: &IpcChannel, ldap: &config::LdapConf
         file_bytes: ldap.mapping_file_bytes()?,
     };
     channel
-        .send(&msg)
+        .send_waiting(&msg, PROVISION_WITHIN)
         .context("Failed to send WebLdapMappingProvision to vauban-web")
 }
 
@@ -1957,7 +1964,7 @@ fn send_mailer_provision(channel: &IpcChannel, mailer: &config::MailerConfig) ->
         smtp_accept_invalid_certs: mailer.smtp_accept_invalid_certs,
     };
     channel
-        .send(&msg)
+        .send_waiting(&msg, PROVISION_WITHIN)
         .context("Failed to send MailerSmtpProvision to vauban-mailer")
 }
 
@@ -2012,6 +2019,22 @@ fn push_pipe_env(
     ));
 }
 
+/// How long the supervisor waits for room in the pipe of a service. Past it
+/// the message is refused: a service that reads no more stops nobody else.
+const SEND_WITHIN: Duration = Duration::from_millis(250);
+
+/// How long the first messages of a service may wait for it to read them: it
+/// starts, and some are long.
+const PROVISION_WITHIN: Duration = Duration::from_secs(5);
+
+/// The supervisor's end of the pipes of a service, and the service's.
+fn supervised_pair() -> shared::ipc::Result<(IpcChannel, IpcChannel)> {
+    let (mut ours, theirs) = IpcChannel::pair()?;
+    ours.limit_sends(SEND_WITHIN)?;
+    ours.limit_reads(SEND_WITHIN);
+    Ok((ours, theirs))
+}
+
 // Post-fork child process: tracing is NOT available, eprintln! is the only output mechanism.
 // process::exit(1) is required because execv() failed and the child cannot continue.
 #[allow(clippy::print_stderr, clippy::too_many_arguments)]
@@ -2059,6 +2082,12 @@ fn spawn_child(
         }
         for (peer, r_fd, w_fd) in &pipes.incoming_data {
             push_pipe_env(&mut topology_env_vars, *peer, PipeKind::Data, *r_fd, *w_fd);
+        }
+        for (r_fd, mark, peer) in &pipes.marks {
+            topology_env_vars.push((
+                shared::pipe_store::pipe_env_name(*r_fd),
+                shared::pipe_store::pipe_env_value(*mark, *peer),
+            ));
         }
     }
 
@@ -2211,6 +2240,20 @@ fn spawn_child(
     }
 }
 
+/// The services restarted in one go when those of `pending` must be: each with
+/// its linked group, every one once.
+fn restarted_together(pending: Vec<String>) -> Vec<&'static str> {
+    let mut all = std::collections::BTreeSet::new();
+    for key in pending {
+        let group = linked_group_keys(&key);
+        if group.is_empty() {
+            all.extend(service_key_to_service(&key).map(service_to_key));
+        }
+        all.extend(group);
+    }
+    all.into_iter().collect()
+}
+
 #[allow(clippy::too_many_arguments)] // 9 supervisor-state knobs all used together; bundling into a struct would only displace the lint
 fn watchdog_loop(
     children: &mut HashMap<String, ChildState>,
@@ -2227,14 +2270,14 @@ fn watchdog_loop(
     // Track services that need linked restart (will be processed after reaping)
     let mut pending_linked_restarts: Vec<String> = Vec::new();
     let mut service_pipes = pipe_store.derive_service_pipes();
-    let mut heartbeat_deferred: Vec<(String, Message)> = Vec::new();
-    let mcp_guards = McpConnectGuards::from_config(&config.mcp, config.server.port);
+    let mut heartbeat_deferred: Vec<Deferred> = Vec::new();
+    let guards = ConnectGuards::from_config(config);
 
     loop {
         // Check global shutdown flag before processing.
         if SHUTDOWN_REQUESTED.load(Ordering::SeqCst) {
             info!("Shutdown flag set, initiating graceful shutdown of all children");
-            stop_children(children, config);
+            stop_children(children, config, &guards, heartbeat_deferred);
             return Ok(());
         }
 
@@ -2250,29 +2293,23 @@ fn watchdog_loop(
             iacs_host_key_fd,
         );
 
-        // Process pending linked restarts (restart entire groups)
-        while let Some(service_key) = pending_linked_restarts.pop() {
-            let linked_group = linked_group_keys(&service_key);
-            if !linked_group.is_empty() {
-                info!(
-                    "Restarting linked group for {}: {:?}",
-                    service_key, linked_group
-                );
-                respawn_linked_group(
-                    children,
-                    config,
-                    pipe_store,
-                    &linked_group,
-                    listener_fd,
-                    iacs_listener_fd,
-                    iacs_host_key_fd,
-                );
-                service_pipes = pipe_store.derive_service_pipes();
-            }
+        // Every service to restart with others, and those others, once: two
+        // members of a group that left together are one restart.
+        let together = restarted_together(std::mem::take(&mut pending_linked_restarts));
+        if !together.is_empty() {
+            respawn_linked_group(
+                children,
+                config,
+                pipe_store,
+                &together,
+                listener_fd,
+                iacs_listener_fd,
+                iacs_host_key_fd,
+            );
+            service_pipes = pipe_store.derive_service_pipes();
         }
 
         // Process incoming messages from services (TcpConnectRequest, RecordingFileRequest, etc.)
-        let iacs_guards = IacsTunnelGuards::from_config(&config.industrial.iacs_tunnel);
         process_service_messages(
             children,
             &config.recording.storage_path,
@@ -2281,8 +2318,7 @@ fn watchdog_loop(
             &config.auth.ldaps,
             &config.auth.kerberos,
             &config.server.tls,
-            &iacs_guards,
-            &mcp_guards,
+            &guards,
             std::mem::take(&mut heartbeat_deferred),
         );
 
@@ -2295,7 +2331,7 @@ fn watchdog_loop(
         // Check for unresponsive children
         let mut services_to_restart: Vec<String> = Vec::new();
         for (service_key, state) in children.iter_mut() {
-            if mcp_watchdog::left_alone(
+            if watchdog::left_alone(
                 service_key,
                 state,
                 max_missed_heartbeats,
@@ -2347,38 +2383,23 @@ fn watchdog_loop(
             }
         }
 
-        // Process linked restarts for unresponsive services
-        for service_key in services_to_restart {
-            let linked_group = linked_group_keys(&service_key);
-            if !linked_group.is_empty() {
-                info!(
-                    "Restarting linked group due to unresponsive {}: {:?}",
-                    service_key, linked_group
-                );
-                respawn_linked_group(
-                    children,
-                    config,
-                    pipe_store,
-                    &linked_group,
-                    listener_fd,
-                    iacs_listener_fd,
-                    iacs_host_key_fd,
-                );
-                service_pipes = pipe_store.derive_service_pipes();
-            }
-        }
+        // Restarted with the next turn, together with those that left.
+        pending_linked_restarts.extend(services_to_restart);
 
-        // Sleep briefly before next iteration, less when an MCP connection
+        // Sleep briefly before next iteration, less when a connection
         // is ready to be handed over.
-        mcp_guards.connects.wait(Duration::from_millis(100));
+        guards.connects.wait(Duration::from_millis(100));
     }
 }
 
 /// Stop every service, the MCP proxy first: its recordings are sealed
 /// through this process and the audit.
-fn stop_children(children: &mut HashMap<String, ChildState>, config: &SupervisorConfig) {
-    let iacs_guards = IacsTunnelGuards::from_config(&config.industrial.iacs_tunnel);
-    let mcp_guards = McpConnectGuards::from_config(&config.mcp, config.server.port);
+fn stop_children(
+    children: &mut HashMap<String, ChildState>,
+    config: &SupervisorConfig,
+    guards: &ConnectGuards,
+    mut deferred: Vec<Deferred>,
+) {
     stop_proxy_mcp_first(children, MCP_SEAL_WAIT, |children| {
         process_service_messages(
             children,
@@ -2388,9 +2409,9 @@ fn stop_children(children: &mut HashMap<String, ChildState>, config: &Supervisor
             &config.auth.ldaps,
             &config.auth.kerberos,
             &config.server.tls,
-            &iacs_guards,
-            &mcp_guards,
-            Vec::new(),
+            guards,
+            // Read with the last heartbeat: a recording waits for its file.
+            std::mem::take(&mut deferred),
         );
     });
     graceful_shutdown_children(children);
@@ -2609,89 +2630,140 @@ fn reap_children(
     }
 }
 
-fn send_heartbeats(
-    children: &mut HashMap<String, ChildState>,
-    deferred: &mut Vec<(String, Message)>,
-) {
-    for (service_key, state) in children.iter_mut() {
-        if !mcp_watchdog::is_stopped(state) {
-            send_heartbeat(service_key, state, deferred);
+/// A request read while waiting for a heartbeat, who made it, and its process
+/// then: answered to the one that replaced it, it would be taken for the
+/// answer to another request.
+type Deferred = (String, i32, Message);
+
+fn send_heartbeats(children: &mut HashMap<String, ChildState>, deferred: &mut Vec<Deferred>) {
+    let asked = children
+        .iter_mut()
+        .filter(|(_, state)| !watchdog::is_stopped(state));
+    heartbeat(asked.map(|(key, state)| (key.as_str(), state)), deferred);
+}
+
+/// How long the services have to answer a Ping, all together.
+const PONG_WITHIN: Duration = Duration::from_secs(2);
+
+/// How long one that did not answer the last Ping has: the loop serves all the
+/// others. Its late Pong is read with the next one and counts.
+const PONG_WITHIN_AGAIN: Duration = Duration::from_millis(200);
+
+/// Messages read from one service before the others have their turn.
+const READ_IN_A_ROW: usize = 64;
+
+/// A service that was sent a Ping.
+struct Pinged<'a> {
+    key: &'a str,
+    state: &'a mut ChildState,
+    /// The highest sequence read: pongs may have accumulated in the pipe.
+    best: Option<(u64, ServiceStats)>,
+    until: Instant,
+}
+
+impl Pinged<'_> {
+    /// Read what is there, up to the Pong and no further than a turn.
+    /// `false`: the pipe has nothing more to give.
+    fn read(&mut self, deferred: &mut Vec<Deferred>) -> bool {
+        for _ in 0..READ_IN_A_ROW {
+            match self.state.channel.try_recv() {
+                Ok(Message::Control(ControlMessage::Pong { seq, stats })) => {
+                    if self.best.as_ref().is_none_or(|(best, _)| seq > *best) {
+                        self.best = Some((seq, stats));
+                    }
+                }
+                // Broker requests (RecordingFile, TcpConnect, …) share this
+                // pipe; dropping one leaves the child waiting on a lease
+                // that is never answered.
+                Ok(other) => deferred.push((self.key.to_string(), self.state.pid, other)),
+                Err(shared::ipc::IpcError::Io(ref e))
+                    if e.kind() == std::io::ErrorKind::WouldBlock =>
+                {
+                    return true;
+                }
+                Err(_) => return false,
+            }
         }
+        true
     }
 }
 
-/// How long a service has to answer a Ping.
-const PONG_WITHIN: Duration = Duration::from_secs(2);
-
-/// Non-Pong messages read while waiting for the Pong are appended to
-/// `deferred` for [`process_service_messages`]. For the MCP proxy they do not
-/// stand for a missed heartbeat: it has until [`PONG_WITHIN`], whatever it
-/// writes first. The other services are read once, at their first message.
-fn send_heartbeat(
-    service_key: &str,
-    state: &mut ChildState,
-    deferred: &mut Vec<(String, Message)>,
+/// Ping each of `services` and wait for the Pongs of all of them at once.
+///
+/// Other messages read meanwhile are appended to `deferred` for
+/// [`process_service_messages`]. They do not stand for a missed heartbeat: a
+/// service asks for a connection or a recording at any time, and a busy one is
+/// not a dead one. Each has until its time is over, whatever it writes first.
+fn heartbeat<'a>(
+    services: impl Iterator<Item = (&'a str, &'a mut ChildState)>,
+    deferred: &mut Vec<Deferred>,
 ) {
     use shared::ipc::poll_readable;
-    use std::io::ErrorKind;
 
-    state.heartbeat_seq += 1;
-    let ping = Message::Control(ControlMessage::Ping {
-        seq: state.heartbeat_seq,
-    });
-
-    if let Err(e) = state.channel.send(&ping) {
-        warn!("Failed to send heartbeat to {}: {}", service_key, e);
-        state.missed_heartbeats += 1;
-        return;
+    let now = Instant::now();
+    let mut waiting: Vec<Pinged<'_>> = Vec::new();
+    for (key, state) in services {
+        state.heartbeat_seq += 1;
+        let ping = Message::Control(ControlMessage::Ping {
+            seq: state.heartbeat_seq,
+        });
+        if let Err(e) = state.channel.send(&ping) {
+            warn!("Failed to send heartbeat to {}: {}", key, e);
+            state.missed_heartbeats += 1;
+            continue;
+        }
+        let within = if state.missed_heartbeats == 0 {
+            PONG_WITHIN
+        } else {
+            PONG_WITHIN_AGAIN
+        };
+        waiting.push(Pinged {
+            key,
+            state,
+            best: None,
+            until: now + within,
+        });
     }
 
-    let whole_wait = mcp_watchdog::may_ask_before_it_answers(service_key);
-    let deadline = Instant::now() + PONG_WITHIN;
-    let fds = [state.channel.read_fd()];
-    // The highest sequence read: pongs may have accumulated in the pipe.
-    let mut best_pong: Option<(u64, ServiceStats)> = None;
-    let mut open = true;
-    while open && best_pong.is_none() {
-        let left = deadline.saturating_duration_since(Instant::now());
-        match poll_readable(&fds, left.as_millis() as i32) {
-            Ok(ready_indices) if !ready_indices.is_empty() => {}
-            Ok(_) => break,
-            Err(e) => {
-                warn!("Poll error for {}: {}", service_key, e);
-                break;
+    let mut answered: Vec<Pinged<'_>> = Vec::new();
+    while let Some(last) = waiting.iter().map(|p| p.until).max() {
+        let fds: Vec<i32> = waiting.iter().map(|p| p.state.channel.read_fd()).collect();
+        let left = last.saturating_duration_since(Instant::now());
+        // Short of the longest wait when a service has less time.
+        let ready = poll_readable(&fds, left.as_millis().min(50) as i32).unwrap_or_else(|e| {
+            warn!("Poll error while waiting for heartbeats: {}", e);
+            Vec::new()
+        });
+        let mut closed = Vec::new();
+        for at in ready {
+            if let Some(service) = waiting.get_mut(at)
+                && !service.read(deferred)
+            {
+                closed.push(at);
             }
         }
-        loop {
-            match state.channel.try_recv() {
-                Ok(Message::Control(ControlMessage::Pong { seq, stats })) => {
-                    if best_pong.as_ref().is_none_or(|(best, _)| seq > *best) {
-                        best_pong = Some((seq, stats));
-                    }
-                }
-                Ok(other) => {
-                    // Broker requests (RecordingFile, TcpConnect, …) share this
-                    // pipe; dropping one leaves the child waiting on a lease
-                    // that is never answered.
-                    deferred.push((service_key.to_string(), other));
-                }
-                Err(shared::ipc::IpcError::Io(ref e)) if e.kind() == ErrorKind::WouldBlock => {
-                    break;
-                }
-                Err(_) => {
-                    open = false;
-                    break;
-                }
-            }
-            // A proxy that never stops writing does not hold the loop.
-            if whole_wait && Instant::now() >= deadline {
-                open = false;
-                break;
+        let now = Instant::now();
+        let mut still = Vec::new();
+        for (at, service) in waiting.into_iter().enumerate() {
+            let over = service.best.is_some() || closed.contains(&at) || now >= service.until;
+            if over {
+                answered.push(service);
+            } else {
+                still.push(service);
             }
         }
-        open &= whole_wait;
+        waiting = still;
     }
+    for service in answered {
+        judge_heartbeat(service.key, service.state, service.best);
+    }
+}
 
+fn judge_heartbeat(
+    service_key: &str,
+    state: &mut ChildState,
+    best_pong: Option<(u64, ServiceStats)>,
+) {
     // Evaluate the best pong we found
     match best_pong {
         Some((seq, stats)) if seq >= state.heartbeat_seq => {
@@ -2758,7 +2830,8 @@ enum RespawnDecision {
 
 /// `exit_code` is `Some(n)` for `waitpid` Exited, `None` for Signaled.
 fn respawn_decision(exit_code: Option<i32>, ever_ponged: bool, rate_ok: bool) -> RespawnDecision {
-    let respawn_me = exit_code == Some(EXIT_CODE_RESPAWN);
+    let respawn_me = exit_code == Some(EXIT_CODE_RESPAWN)
+        || exit_code.is_some_and(|code| peer_of_lost_pipe(code).is_some());
     if !ever_ponged && !respawn_me {
         return RespawnDecision::RefuseBootFailure;
     }
@@ -2798,9 +2871,22 @@ fn apply_respawn_policy(
             error!("{} has crashed too many times, not respawning", service_key);
         }
         RespawnDecision::Respawn => {
-            if !linked_group_keys(service_key).is_empty() {
-                if !pending_linked_restarts.contains(&service_key.to_string()) {
-                    pending_linked_restarts.push(service_key.to_string());
+            // A pipe that one end could not read any more: both get a new
+            // one, so both are restarted. What is left in it is no message.
+            let peer = exit_code
+                .and_then(peer_of_lost_pipe)
+                .filter(|peer| *peer != Service::Supervisor)
+                .map(service_to_key);
+            if let Some(peer) = peer {
+                warn!(
+                    "the pipe between {service_key} and {peer} is unreadable: both are restarted"
+                );
+            }
+            if peer.is_some() || !linked_group_keys(service_key).is_empty() {
+                for key in std::iter::once(service_key).chain(peer) {
+                    if !pending_linked_restarts.iter().any(|k| k == key) {
+                        pending_linked_restarts.push(key.to_string());
+                    }
                 }
             } else {
                 info!("Respawning {}", service_key);
@@ -2863,6 +2949,14 @@ fn should_force_restart(state: &ChildState, max_missed: u32) -> RestartDecision 
     RestartDecision::ForceNow
 }
 
+/// How long a service told to leave may take before it is killed.
+const LEAVE_WITHIN: Duration = Duration::from_secs(2);
+
+/// The longest the loop waits for a service that answers no heartbeat to end
+/// its work, whatever `drain_timeout_secs` says: the sessions of all the
+/// others wait with it.
+const DRAIN_WITHIN: Duration = Duration::from_secs(3);
+
 fn kill_and_respawn(
     state: &mut ChildState,
     config: &SupervisorConfig,
@@ -2871,7 +2965,7 @@ fn kill_and_respawn(
     iacs_listener_fd: Option<RawFd>,
     iacs_host_key_fd: Option<RawFd>,
 ) {
-    if mcp_watchdog::is_stopped(state) {
+    if watchdog::is_stopped(state) {
         error!("{} is stopped: nothing to kill", state.service_key);
         return;
     }
@@ -2880,20 +2974,11 @@ fn kill_and_respawn(
     // Send SIGTERM
     let _ = kill(pid, Signal::SIGTERM);
 
-    // Wait up to 5 seconds
-    std::thread::sleep(Duration::from_secs(5));
-
-    // Check if still alive
-    match waitpid(pid, Some(WaitPidFlag::WNOHANG)) {
-        Ok(WaitStatus::StillAlive) => {
-            // Still alive, send SIGKILL
-            warn!("{} did not terminate, sending SIGKILL", state.service_key);
-            let _ = kill(pid, Signal::SIGKILL);
-            let _ = waitpid(pid, None); // Wait for termination
-        }
-        _ => {
-            // Process already exited or error
-        }
+    // No longer than it takes: this is the loop of every service.
+    if !watchdog::left_within(state.pid, LEAVE_WITHIN) {
+        warn!("{} did not terminate, sending SIGKILL", state.service_key);
+        let _ = kill(pid, Signal::SIGKILL);
+        watchdog::reap(&state.service_key, state.pid);
     }
 
     respawn_service(
@@ -2926,7 +3011,7 @@ fn respawn_service(
     };
 
     // Create new IPC channel
-    let (supervisor_channel, child_channel) = match IpcChannel::pair() {
+    let (supervisor_channel, child_channel) = match supervised_pair() {
         Ok((s, c)) => (s, c),
         Err(e) => {
             error!("Failed to create IPC channel for respawn: {}", e);
@@ -2946,13 +3031,11 @@ fn respawn_service(
             | "auth"
             | "mailer"
     );
-    let (fd_passing_socket, fd_passing_child_fd) = if needs_fd_passing {
+    // The child's end lives until the child has its copy, and no longer:
+    // kept, it would hide that nobody reads it any more.
+    let (fd_passing_socket, child_socket) = if needs_fd_passing {
         match socketpair_for_fd_passing() {
-            Ok((supervisor_socket, child_socket)) => {
-                let child_fd = child_socket.as_raw_fd();
-                std::mem::forget(child_socket);
-                (Some(supervisor_socket), Some(child_fd))
-            }
+            Ok((supervisor_socket, child_socket)) => (Some(supervisor_socket), Some(child_socket)),
             Err(e) => {
                 error!(
                     "Failed to create FD passing socketpair for {}: {}",
@@ -2965,6 +3048,7 @@ fn respawn_service(
         (None, None)
     };
 
+    let fd_passing_child_fd = child_socket.as_ref().map(AsRawFd::as_raw_fd);
     let svc_env = service_env_with_token(config, &state.service_key);
     let mut inheritable_fds: Vec<(&str, i32)> = Vec::new();
     push_sftp_inheritable_fds(&state.service_key, &mut inheritable_fds);
@@ -3018,7 +3102,9 @@ fn respawn_service(
 
             if state.service_key == "web" {
                 if let Some(ref fd_socket) = state.fd_passing_socket {
-                    if let Err(e) = send_fd(fd_socket.as_raw_fd(), listener_fd) {
+                    if let Err(e) =
+                        send_fd(fd_socket.as_raw_fd(), listener_fd, shared::ipc::NO_REQUEST)
+                    {
                         error!("Failed to send listener FD to respawned vauban-web: {}", e);
                     } else {
                         info!("Sent listening socket FD to respawned vauban-web");
@@ -3110,11 +3196,11 @@ fn respawn_linked_group(
                 "Killing {} (pid {}) for linked restart",
                 service_key, state.pid
             );
-            mcp_watchdog::signal(state.pid, Signal::SIGTERM);
+            watchdog::signal(state.pid, Signal::SIGTERM);
             // Give it a moment to die gracefully
             std::thread::sleep(Duration::from_millis(100));
             // Force kill if still alive
-            mcp_watchdog::signal(state.pid, Signal::SIGKILL);
+            watchdog::signal(state.pid, Signal::SIGKILL);
             killed.push((service_key, state.pid));
             state.pid = 0;
         }
@@ -3123,7 +3209,7 @@ fn respawn_linked_group(
     // Steps 2 and 3: Reap those processes, and no other. The exit of a
     // service outside the group belongs to `reap_children`, which restarts it.
     for (service_key, pid) in killed {
-        mcp_watchdog::reap(service_key, pid);
+        watchdog::reap(service_key, pid);
     }
 
     // Step 4: Replace only intra-group edges. PipeStore keeps the new
@@ -3160,7 +3246,7 @@ fn respawn_linked_group(
             };
 
             // Create new IPC channel for supervisor
-            let (supervisor_channel, child_channel) = match IpcChannel::pair() {
+            let (supervisor_channel, child_channel) = match supervised_pair() {
                 Ok((s, c)) => (s, c),
                 Err(e) => {
                     error!("Failed to create IPC channel for {}: {}", service_key, e);
@@ -3180,12 +3266,12 @@ fn respawn_linked_group(
                     | "auth"
                     | "mailer"
             );
-            let (fd_passing_socket, fd_passing_child_fd) = if needs_fd_passing {
+            // The child's end lives until the child has its copy, and no longer:
+            // kept, it would hide that nobody reads it any more.
+            let (fd_passing_socket, child_socket) = if needs_fd_passing {
                 match socketpair_for_fd_passing() {
                     Ok((supervisor_socket, child_socket)) => {
-                        let child_fd = child_socket.as_raw_fd();
-                        std::mem::forget(child_socket); // Prevent close until after fork
-                        (Some(supervisor_socket), Some(child_fd))
+                        (Some(supervisor_socket), Some(child_socket))
                     }
                     Err(e) => {
                         error!(
@@ -3199,6 +3285,7 @@ fn respawn_linked_group(
                 (None, None)
             };
 
+            let fd_passing_child_fd = child_socket.as_ref().map(AsRawFd::as_raw_fd);
             let svc_env = service_env_with_token(config, service_key);
             let mut inheritable_fds: Vec<(&str, i32)> = Vec::new();
             push_sftp_inheritable_fds(service_key, &mut inheritable_fds);
@@ -3249,7 +3336,9 @@ fn respawn_linked_group(
 
                     if service_key == "web" {
                         if let Some(ref fd_socket) = state.fd_passing_socket {
-                            if let Err(e) = send_fd(fd_socket.as_raw_fd(), listener_fd) {
+                            if let Err(e) =
+                                send_fd(fd_socket.as_raw_fd(), listener_fd, shared::ipc::NO_REQUEST)
+                            {
                                 error!("Failed to send listener FD to respawned vauban-web: {}", e);
                             } else {
                                 info!("Sent listening socket FD to respawned vauban-web");
@@ -3367,51 +3456,6 @@ struct TcpConnectPayload {
     session_token: Vec<u8>,
 }
 
-/// Anti-SSRF guard rails enforced exclusively for `Service::ProxyIacs`
-/// targets. Wired in Lot 4: the IACS tunnel proxy is the only path
-/// where vauban-web can request an arbitrary `(host, port)` (every
-/// other proxy ships with its own per-asset crypto-bound target),
-/// so we add two structural guard rails on top of the SessionToken
-/// gate:
-///
-/// 1. **Anti-self-listener**: refuse any target whose
-///    `(resolved_ip, port)` lands on the IACS sshd's own listener
-///    bind address. Without this, a compromised vauban-web could
-///    mint a valid token for `(advertise_hostname,
-///    iacs_listener_port)` and turn the supervisor into a relay
-///    that loops the EWS through itself indefinitely.
-/// 2. **Anti-loopback**: in production (`allow_loopback_targets =
-///    false`), refuse any target whose resolved IP is in
-///    `127.0.0.0/8` or `::1`. Industrial assets MUST run on a
-///    routable network; a loopback target would imply the asset
-///    hostname is mis-configured and could be turned into a
-///    half-blind probe of the bastion's internal services. The
-///    flag is `true` only in E2E tests where the fake industrial
-///    server runs on `127.0.0.1`.
-///
-/// Both checks happen AFTER the cryptographic token gate so a
-/// non-authorized caller never reaches them, but BEFORE the actual
-/// `connect_timeout()` so the guard does not leak port-scan
-/// information through latency variance.
-#[derive(Debug, Clone)]
-struct IacsTunnelGuards {
-    /// Pre-bound listener bind address (`host:port`). The host part
-    /// is parsed lazily inside the check (compared against the
-    /// resolved IP).
-    bind_addr: String,
-    /// When `true`, the loopback-target deny is suppressed.
-    allow_loopback_targets: bool,
-}
-
-impl IacsTunnelGuards {
-    fn from_config(cfg: &crate::config::IacsTunnelSupervisorConfig) -> Self {
-        Self {
-            bind_addr: cfg.bind_addr.clone(),
-            allow_loopback_targets: cfg.allow_loopback_targets,
-        }
-    }
-}
-
 /// Handle a TcpConnectRequest from vauban-web.
 ///
 /// This function:
@@ -3420,9 +3464,10 @@ impl IacsTunnelGuards {
 ///    process-global anti-replay cache. ANY failure collapses to a
 ///    fail-closed `TcpConnectResponse { success: false }` and the FD
 ///    is never opened.
-/// 1. For `Service::ProxyIacs` targets, runs the [`IacsTunnelGuards`]
-///    anti-self-listener and anti-loopback rails.
-/// 2. Performs DNS resolution on the target host.
+/// 1. Takes a place for the connection, before the token is spent.
+/// 2. Beside the loop, performs DNS resolution on the target host and
+///    refuses the addresses of the bastion and of the cloud services
+///    ([`ConnectGuards`]), for every protocol.
 /// 3. Establishes a TCP connection to the target.
 /// 4. Sends the connected socket FD to the target proxy service via
 ///    SCM_RIGHTS.
@@ -3451,8 +3496,7 @@ fn handle_tcp_connect_request(
     children: &HashMap<String, ChildState>,
     mailer: &crate::config::MailerConfig,
     ldap: &crate::config::LdapConfig,
-    iacs_guards: &IacsTunnelGuards,
-    mcp_guards: &McpConnectGuards,
+    guards: &ConnectGuards,
 ) {
     let TcpConnectPayload {
         request_id,
@@ -3462,14 +3506,6 @@ fn handle_tcp_connect_request(
         target_service,
         session_token,
     } = payload;
-
-    // Broker latency stopwatch: covers gate checks + DNS + TCP connect
-    // + SCM_RIGHTS hand-off + child notify + reply. Sampled by the
-    // dashboard's "FD-passing latency" tile (`broker tcp connect
-    // complete` log line + `latency_us` field). The start point is
-    // here -- after destructuring -- so the measurement reflects the
-    // useful work the supervisor does on behalf of the caller.
-    let broker_started_at = Instant::now();
 
     // === Step 0: target_service routing (early reject unknown variants).
     //
@@ -3540,6 +3576,7 @@ fn handle_tcp_connect_request(
         return;
     }
 
+    let mut place = None;
     if matches!(target_service, Service::Mailer) {
         // === Step 1a: Mailer SSRF whitelist (Issue #10).
         //
@@ -3657,6 +3694,14 @@ fn handle_tcp_connect_request(
                 return;
             }
         };
+        // A place first, and a proxy to take the socket: a request refused
+        // for want of one can be made again with the same token.
+        if let Err(why) = ready_target(children, target_key)
+            .and_then(|_| take_place(&mut place, guards, target_key, &host, port))
+        {
+            refuse_connect(requesting_channel, request_id, session_id, why);
+            return;
+        }
         // Anti-replay: a valid token presented twice within its TTL is a
         // replay (or a duplicate from a buggy web). Either way we deny.
         //
@@ -3741,317 +3786,111 @@ fn handle_tcp_connect_request(
         }
     }
 
-    // Get the target service's FD passing socket
-    let target_state = match children.get(target_key) {
-        Some(state) => state,
-        None => {
-            error!(
-                "Target service {} not found for TcpConnectRequest",
-                target_key
-            );
-            let response = Message::TcpConnectResponse {
-                request_id,
-                session_id,
-                success: false,
-                error: Some(format!("Target service {} not running", target_key)),
-            };
-            let _ = requesting_channel.send(&response);
-            return;
-        }
-    };
-
-    let fd_socket = match &target_state.fd_passing_socket {
-        Some(sock) => sock.as_raw_fd(),
-        None => {
-            error!("No FD passing socket for service {}", target_key);
-            let response = Message::TcpConnectResponse {
-                request_id,
-                session_id,
-                success: false,
-                error: Some("FD passing not available for target service".to_string()),
-            };
-            let _ = requesting_channel.send(&response);
-            return;
-        }
-    };
-
-    // An MCP server may be slow or silent: its connection is made beside
-    // this loop, which every service waits for, and handed over by
-    // `McpConnects::finish`.
-    if matches!(target_service, Service::ProxyMcp) {
-        let guards = mcp_guards.clone();
-        let asked = mcp_connect::Asked {
+    // Whatever the target, it may be slow or silent: the connection is made
+    // beside this loop, which every service waits for, and handed over by
+    // `Connects::finish`.
+    let started = ready_target(children, target_key).and_then(|target_pid| {
+        take_place(&mut place, guards, target_key, &host, port)?;
+        let place = place.take().ok_or(connects::CONNECTS_BUSY)?;
+        let whole = if matches!(target_service, Service::ProxyMcp) {
+            MCP_CONNECT_TIMEOUT
+        } else {
+            CONNECT_TIMEOUT
+        };
+        // The relay and the directory are hosts of the operator, not of an
+        // asset: the whitelist above judged them.
+        let of_an_asset = !matches!(target_service, Service::Mailer | Service::Auth);
+        let rules = guards.clone();
+        let asked = connects::Asked {
             request_id,
             session_id: session_id.clone(),
             host,
             port,
             requester: requesting_service_key.to_string(),
             requester_pid: children.get(requesting_service_key).map_or(0, |c| c.pid),
-            proxy_pid: target_state.pid,
+            target: target_key,
+            target_pid,
+            answer: connects::Answer::Tcp,
         };
-        // Stopped alone, it stays in the table with its socket: connections
-        // would pile up there, unread.
-        let started = if target_state.pid <= 0 {
-            Err(mcp_connect::PROXY_STOPPED)
-        } else {
-            mcp_guards
-                .connects
-                .start(asked, MCP_CONNECT_TIMEOUT, move |addr| {
-                    mcp_target_refused(addr.ip(), addr.port(), &guards)
-                })
-        };
-        if let Err(why) = started {
-            warn!(session_id = %session_id, "MCP connect not started: {why}");
-            let response = Message::TcpConnectResponse {
-                request_id,
-                session_id,
-                success: false,
-                error: Some(why.to_string()),
+        guards.connects.start(place, asked, whole, move |addr| {
+            let listener = match target_service {
+                Service::ProxySsh => {
+                    sftp_listener_refused(sftp_listener_guard(), addr.ip(), addr.port())
+                }
+                Service::ProxyDb => db_target_refused(db_broker_guard(), addr.ip(), addr.port()),
+                _ => false,
             };
-            let _ = requesting_channel.send(&response);
-        }
-        return;
-    }
-
-    // Step 1: DNS resolution -- every getaddrinfo record. Taking only
-    // `.next()` fails when `localhost` returns `::1` first and the
-    // sink (MailHog, lab SMTP) is bound to `127.0.0.1` only.
-    let candidates = match crate::tcp_resolve::resolve_tcp_targets(&host, port) {
-        Ok(addrs) => addrs,
-        Err(e) => {
-            warn!("DNS resolution failed for {}: {}", host, e);
-            let response = Message::TcpConnectResponse {
-                request_id,
-                session_id,
-                success: false,
-                error: Some(format!("DNS resolution failed for {}: {}", host, e)),
-            };
-            let _ = requesting_channel.send(&response);
-            return;
-        }
-    };
-
-    debug!(
-        host = %host,
-        n = candidates.len(),
-        "DNS resolved"
-    );
-
-    // Lot 4 IACS anti-SSRF: apply per resolved address, then try
-    // connect. A skipped `::1` must not hide a reachable `127.0.0.1`.
-    let iacs_target = matches!(target_service, Service::ProxyIacs);
-    let bind_ips_port: Option<(Vec<std::net::IpAddr>, u16)> = if iacs_target {
-        iacs_guards.bind_addr.rsplit_once(':').and_then(|(h, p)| {
-            let bind_port = p.parse::<u16>().ok()?;
-            let ips: Vec<std::net::IpAddr> = format!("{h}:0")
-                .to_socket_addrs()
-                .ok()?
-                .map(|s| s.ip())
-                .collect();
-            Some((ips, bind_port))
+            listener || (of_an_asset && rules.refuse(target_service, addr))
         })
-    } else {
-        None
-    };
-
-    let connected =
-        crate::tcp_resolve::connect_first_reachable(&candidates, CONNECT_TIMEOUT, |socket_addr| {
-            if matches!(target_service, Service::ProxySsh)
-                && sftp_listener_refused(
-                    sftp_listener_guard(),
-                    socket_addr.ip(),
-                    socket_addr.port(),
-                )
-            {
-                warn!(
-                    session_id = %session_id,
-                    requested_host = %host,
-                    requested_port = port,
-                    target_resolved_ip = %socket_addr.ip(),
-                    "ssh anti-SSRF: refused target == SFTP self-listener"
-                );
-                return crate::tcp_resolve::AddrDecision::Skip("Access denied".into());
-            }
-            if matches!(target_service, Service::ProxyDb) {
-                if db_target_refused(db_broker_guard(), socket_addr.ip(), socket_addr.port()) {
-                    warn!(
-                        session_id = %session_id,
-                        requested_host = %host,
-                        requested_port = port,
-                        target_resolved_ip = %socket_addr.ip(),
-                        "sql anti-SSRF: refused an address of the bastion or its own listener"
-                    );
-                    return crate::tcp_resolve::AddrDecision::Skip("Access denied".into());
-                }
-                return crate::tcp_resolve::AddrDecision::Accept;
-            }
-            if !iacs_target {
-                return crate::tcp_resolve::AddrDecision::Accept;
-            }
-            info!(
-                session_id = %session_id,
-                requested_host = %host,
-                requested_port = port,
-                target_resolved_ip = %socket_addr.ip(),
-                "broker iacs target resolved"
-            );
-            if let Some((bind_ips, bind_port)) = bind_ips_port.as_ref() {
-                let target_ip = socket_addr.ip();
-                let listener_match = bind_ips
-                    .iter()
-                    .any(|&ip| ip == target_ip || (ip.is_unspecified() && target_ip.is_loopback()));
-                if listener_match && socket_addr.port() == *bind_port {
-                    warn!(
-                        session_id = %session_id,
-                        requested_host = %host,
-                        requested_port = port,
-                        target_resolved_ip = %target_ip,
-                        bind_addr = %iacs_guards.bind_addr,
-                        "iacs anti-SSRF: refused target == iacs sshd self-listener"
-                    );
-                    return crate::tcp_resolve::AddrDecision::Skip("Access denied".into());
-                }
-            }
-            let target_ip = socket_addr.ip();
-            if target_ip.is_loopback() && !iacs_guards.allow_loopback_targets {
-                warn!(
-                    session_id = %session_id,
-                    requested_host = %host,
-                    requested_port = port,
-                    target_resolved_ip = %target_ip,
-                    "iacs anti-SSRF: refused loopback target \
-                     (allow_loopback_targets=false)"
-                );
-                return crate::tcp_resolve::AddrDecision::Skip("Access denied".into());
-            }
-            if target_ip.is_loopback() {
-                debug!(
-                    session_id = %session_id,
-                    target_resolved_ip = %target_ip,
-                    "iacs broker: loopback target accepted (dev override)"
-                );
-            }
-            crate::tcp_resolve::AddrDecision::Accept
-        });
-
-    let (tcp_stream, socket_addr) = match connected {
-        Ok(pair) => pair,
-        Err(e) => {
-            warn!("{}", e.broker_message());
-            let response = Message::TcpConnectResponse {
-                request_id,
-                session_id,
-                success: false,
-                error: Some(if e.is_access_denied() {
-                    "Access denied".to_string()
-                } else {
-                    e.broker_message()
-                }),
-            };
-            let _ = requesting_channel.send(&response);
-            return;
-        }
-    };
-
-    let tcp_fd = tcp_stream.as_raw_fd();
-    debug!(
-        "TCP connection established to {} (fd={})",
-        socket_addr, tcp_fd
-    );
-
-    // Step 3: Send the FD to the target proxy service via SCM_RIGHTS
-    // IMPORTANT: Send the FD FIRST via SCM_RIGHTS, THEN notify the proxy via IPC.
-    // This ensures the FD is available when the proxy receives the notification
-    // and tries to recv_fd(). Otherwise we get EAGAIN errors.
-    if let Err(e) = send_fd(fd_socket, tcp_fd) {
-        error!("Failed to send FD to proxy: {}", e);
-        let response = Message::TcpConnectResponse {
-            request_id,
-            session_id,
-            success: false,
-            error: Some(format!("Failed to pass connection to proxy: {}", e)),
-        };
-        let _ = requesting_channel.send(&response);
-        return;
+    });
+    if let Err(why) = started {
+        refuse_connect(requesting_channel, request_id, session_id, why);
     }
+}
 
-    debug!(
-        "FD {} sent to {} for session {}",
-        tcp_fd, target_key, session_id
-    );
+/// The process of a service that runs and can be handed a socket. Stopped
+/// alone, it stays in the table with its socket: connections would pile up
+/// there, unread.
+fn ready_target(
+    children: &HashMap<String, ChildState>,
+    target_key: &str,
+) -> Result<i32, &'static str> {
+    children
+        .get(target_key)
+        .filter(|target| target.pid > 0)
+        .map(|target| target.pid)
+        .ok_or(connects::PROXY_STOPPED)
+}
 
-    // Step 4: Now notify the proxy via regular IPC channel that an FD is waiting
-    let fd_info = Message::TcpConnectResponse {
+/// Take a place for one connection, once.
+fn take_place(
+    place: &mut Option<connects::Place>,
+    guards: &ConnectGuards,
+    target_key: &'static str,
+    host: &str,
+    port: u16,
+) -> Result<(), &'static str> {
+    if place.is_none() {
+        *place = guards.connects.place(target_key, host, port);
+    }
+    place.as_ref().map(|_| ()).ok_or(connects::CONNECTS_BUSY)
+}
+
+fn refuse_connect(channel: &IpcChannel, request_id: u64, session_id: String, why: &str) {
+    warn!(session_id = %session_id, "connection not started: {why}");
+    let _ = channel.send(&Message::TcpConnectResponse {
         request_id,
-        session_id: session_id.clone(),
-        success: true,
-        error: None,
+        session_id,
+        success: false,
+        error: Some(why.to_string()),
+    });
+}
+
+/// Hand a descriptor to a service, then the message that announces it. The
+/// descriptor goes first: the service looks for it as soon as it reads the
+/// message. Neither is waited for: this is the loop of every service.
+///
+/// A service that got the descriptor and could not be told of it would meet
+/// it before that of each later request: it is stopped, and restarted.
+fn answer_with_fd(
+    target: &ChildState,
+    fd: RawFd,
+    request_id: u64,
+    message: &Message,
+) -> std::result::Result<(), String> {
+    let Some(socket) = &target.fd_passing_socket else {
+        return Err("FD passing not available for target service".into());
     };
-
-    if let Err(e) = target_state.channel.send(&fd_info) {
-        error!("Failed to notify proxy about FD: {}", e);
-        // FD was already sent, proxy may still receive it but won't know the session_id
-        // This is a partial failure state
-        let response = Message::TcpConnectResponse {
-            request_id,
-            session_id,
-            success: false,
-            error: Some(format!("Failed to notify proxy: {}", e)),
-        };
-        let _ = requesting_channel.send(&response);
-        return;
-    }
-
-    // Step 5: Send success response back to the requester.
-    //
-    // SKIPPED when the requester IS the target: in that case (e.g. the
-    // ProxyIacs broker, where the russh handler running INSIDE
-    // proxy_iacs is the one that sent the original
-    // `TcpConnectRequest`), `target_state.channel == requesting_channel`,
-    // so step 4's `fd_info` message has already delivered
-    // `TcpConnectResponse { success: true, ... }` on the same pipe.
-    // Sending step 5 would queue a DUPLICATE `TcpConnectResponse` on
-    // the requester's pipe, which on the proxy side would trigger a
-    // second `receive_fd_with_retry` -> 10 retries -> fallback
-    // `recv_fd` blocking syscall -> wedged tokio worker -> missed
-    // heartbeats -> supervisor kills the proxy.
-    //
-    // See `vauban-proxy-iacs/tests/main_loop_no_blocking_recv_fd_test.rs`
-    // for the matching invariant on the proxy side.
-    if target_key == requesting_service_key {
-        debug!(
-            target_key,
-            "broker self-targeting: skipping duplicate step-5 TcpConnectResponse \
-             (already delivered via step-4 fd_info on the same pipe)"
+    shared::ipc::send_fd_now(socket.as_raw_fd(), fd, request_id)
+        .map_err(|e| format!("Failed to pass connection to proxy: {e}"))?;
+    target.channel.send(message).map_err(|e| {
+        error!(
+            pid = target.pid,
+            "{} does not read its pipe: stopped, to be restarted", target.service_key
         );
-    } else {
-        let response = Message::TcpConnectResponse {
-            request_id,
-            session_id,
-            success: true,
-            error: None,
-        };
-
-        if let Err(e) = requesting_channel.send(&response) {
-            error!("Failed to send TcpConnectResponse to web: {}", e);
-        }
-    }
-
-    // Broker round-trip latency, exposed via structured log for ops
-    // and consumed by the Bastion Watch dashboard via the BrokerLatency
-    // pin (we keep `as u64` deliberately -- a future drift to f64 would
-    // break Prometheus / log-based aggregators that key on integer
-    // microseconds).
-    let broker_latency_us = broker_started_at.elapsed().as_micros() as u64;
-    info!(
-        target_service = ?target_service,
-        host = %host,
-        port = port,
-        latency_us = broker_latency_us,
-        "broker tcp connect complete"
-    );
-
-    linger_brokered_stream(tcp_stream);
+        watchdog::signal(target.pid, Signal::SIGTERM);
+        format!("Failed to notify proxy: {e}")
+    })
 }
 
 /// How long the supervisor keeps its copy of a brokered TCP FD after SCM_RIGHTS.
@@ -4127,15 +3966,15 @@ fn linger_brokered_stream(stream: std::net::TcpStream) {
 ///   Kerberos).
 ///
 /// Ordering: `send_fd` **before** `KerberosKdcResponse` (same convention as
-/// `TcpConnect` / recording) so the proxy can `recv_fd_timed` without race.
+/// `TcpConnect` / recording), with its number.
 fn handle_kerberos_kdc_request(
-    request_id: u64,
-    session_id: String,
+    (request_id, session_id): (u64, String),
     requested_realm: Option<String>,
     requesting_channel: &IpcChannel,
     requesting_service_key: &str,
     children: &HashMap<String, ChildState>,
     kerberos: &crate::config::KerberosConfig,
+    guards: &ConnectGuards,
 ) {
     let fail = |error: String| {
         warn!(
@@ -4172,69 +4011,31 @@ fn handle_kerberos_kdc_request(
             }
         };
 
-    let requester_state = match children.get(requesting_service_key) {
-        Some(s) => s,
-        None => {
-            fail(format!(
-                "unknown requesting service {requesting_service_key}"
-            ));
-            return;
-        }
-    };
-    let fd_socket = match &requester_state.fd_passing_socket {
-        Some(sock) => sock.as_raw_fd(),
-        None => {
-            fail("no fd_passing socket for proxy_rdp".to_string());
-            return;
-        }
-    };
-
-    // One budget for the whole failover across the realm's KDC hosts.
-    let budget = Duration::from_secs(kerberos.timeout_secs.max(1));
-    let connection = match crate::kdc_broker::connect_first_kdc(&endpoints, budget) {
-        Ok(connection) => connection,
-        Err(e) => {
-            fail(
-                shared::kerberos::KdcLeaseRefusal::Unreachable
-                    .error(&format!("KDC connect failed for realm {realm}: {e}")),
-            );
-            return;
-        }
-    };
-    let tcp_fd = connection.stream.as_raw_fd();
-
-    // FD first, then IPC notify (TcpConnect / recording convention).
-    if let Err(e) = send_fd(fd_socket, tcp_fd) {
-        fail(format!("send_fd: {e}"));
-        return;
+    // One budget for the whole failover across the realm's KDC hosts, spent
+    // beside the loop like any other connection.
+    let budget = Duration::from_secs(kerberos.timeout_secs.max(1)).min(CONNECT_TIMEOUT);
+    let started = ready_target(children, "proxy_rdp").and_then(|pid| {
+        let realm = realm.to_string();
+        let place = guards
+            .connects
+            .place("kdc", &realm, 0)
+            .ok_or(connects::CONNECTS_BUSY)?;
+        let asked = connects::Asked {
+            request_id,
+            session_id: session_id.clone(),
+            host: realm,
+            port: 0,
+            requester: requesting_service_key.to_string(),
+            requester_pid: pid,
+            target: "proxy_rdp",
+            target_pid: pid,
+            answer: connects::Answer::Kdc,
+        };
+        guards.connects.start_kdc(place, asked, endpoints, budget)
+    });
+    if let Err(why) = started {
+        fail(shared::kerberos::KdcLeaseRefusal::Unreachable.error(why));
     }
-
-    if connection.endpoint_index > 0 {
-        warn!(
-            session_id = %session_id,
-            realm = %realm,
-            kdc = %connection.addr,
-            skipped = connection.endpoint_index,
-            "Kerberos KDC failover: earlier KDC hosts did not answer"
-        );
-    }
-    debug!(
-        session_id = %session_id,
-        realm = %realm,
-        kdc = %connection.addr,
-        "Kerberos KDC FD leased to proxy_rdp"
-    );
-
-    let response = Message::KerberosKdcResponse {
-        request_id,
-        session_id,
-        success: true,
-        data: shared::messages::SensitiveBytes::default(),
-        error: None,
-    };
-    let _ = requesting_channel.send(&response);
-    // Keep the TcpStream alive until after send_fd (child owns a copy).
-    drop(connection);
 }
 
 /// The service key of a session proxy, for a `source` named by audit.
@@ -4325,21 +4126,18 @@ fn handle_recording_file_request(
 
     // Looked up before the file is opened: a request that cannot be
     // answered must not create or truncate anything.
-    let fd_socket = match &requester_state.fd_passing_socket {
-        Some(sock) => sock.as_raw_fd(),
-        None => {
-            error!(session_id, "No FD passing socket for requesting service");
-            let _ = requester_state
-                .channel
-                .send(&Message::RecordingFileResponse {
-                    request_id,
-                    session_id: session_id.to_string(),
-                    success: false,
-                    error: Some("no fd_passing socket".to_string()),
-                });
-            return;
-        }
-    };
+    if requester_state.fd_passing_socket.is_none() {
+        error!(session_id, "No FD passing socket for requesting service");
+        let _ = requester_state
+            .channel
+            .send(&Message::RecordingFileResponse {
+                request_id,
+                session_id: session_id.to_string(),
+                success: false,
+                error: Some("no fd_passing socket".to_string()),
+            });
+        return;
+    }
 
     let file = if let RecordingOpen::Write(lease) = open {
         // No symlink is followed below the storage base, and the
@@ -4417,7 +4215,13 @@ fn handle_recording_file_request(
         }
     };
 
-    if let Err(e) = send_fd(fd_socket, file.as_raw_fd()) {
+    let granted = Message::RecordingFileResponse {
+        request_id,
+        session_id: session_id.to_string(),
+        success: true,
+        error: None,
+    };
+    if let Err(e) = answer_with_fd(requester_state, file.as_raw_fd(), request_id, &granted) {
         error!(session_id, error = %e, "Failed to send recording file fd via SCM_RIGHTS");
         // Nothing to undo: a file created by this request is empty, and
         // the caller's next attempt reopens an empty file.
@@ -4431,16 +4235,7 @@ fn handle_recording_file_request(
             });
         return;
     }
-
     debug!(session_id, path = %full_path.display(), read_only, "Recording file fd sent");
-    let _ = requester_state
-        .channel
-        .send(&Message::RecordingFileResponse {
-            request_id,
-            session_id: session_id.to_string(),
-            success: true,
-            error: None,
-        });
 }
 
 /// The one caller of a session claim.
@@ -4681,29 +4476,17 @@ fn handle_audit_log_file_request(
         }
     };
 
-    let fd_socket = match &requester_state.fd_passing_socket {
-        Some(sock) => sock.as_raw_fd(),
-        None => {
-            error!("No FD passing socket for audit service");
-            fail("no fd_passing socket".to_string());
-            return;
-        }
+    let granted = Message::AuditLogFileResponse {
+        request_id,
+        success: true,
+        error: None,
     };
-
-    if let Err(e) = send_fd(fd_socket, file.as_raw_fd()) {
+    if let Err(e) = answer_with_fd(requester_state, file.as_raw_fd(), request_id, &granted) {
         error!(error = %e, "Failed to send audit segment fd via SCM_RIGHTS");
         fail(format!("send_fd: {e}"));
         return;
     }
-
     debug!(path = %full_path.display(), "Audit segment fd sent (append-only)");
-    let _ = requester_state
-        .channel
-        .send(&Message::AuditLogFileResponse {
-            request_id,
-            success: true,
-            error: None,
-        });
 }
 
 /// DEPRECATED wire-compat stub: gzip of IACS PCAPs now runs in
@@ -4832,15 +4615,15 @@ fn process_service_messages(
     ldap: &crate::config::LdapConfig,
     kerberos: &crate::config::KerberosConfig,
     tls: &crate::config::TlsCertPaths,
-    iacs_guards: &IacsTunnelGuards,
-    mcp_guards: &McpConnectGuards,
-    deferred: Vec<(String, Message)>,
+    guards: &ConnectGuards,
+    deferred: Vec<Deferred>,
 ) {
-    mcp_guards.connects.finish(children, mcp_connect_budget());
+    guards.connects.finish(children, mcp_connect_budget());
+    acme::deliver(children);
 
-    // Requests read off a channel by `send_heartbeat` go first, in arrival order.
-    for (service_key, msg) in deferred {
-        if let Some(state) = children.get(&service_key) {
+    // Requests read off a channel by `heartbeat` go first, in arrival order.
+    for (service_key, pid, msg) in deferred {
+        if let Some(state) = children.get(&service_key).filter(|s| s.pid == pid) {
             dispatch_service_message(
                 msg,
                 &service_key,
@@ -4852,8 +4635,7 @@ fn process_service_messages(
                 ldap,
                 kerberos,
                 tls,
-                iacs_guards,
-                mcp_guards,
+                guards,
             );
         }
     }
@@ -4896,8 +4678,7 @@ fn process_service_messages(
                         ldap,
                         kerberos,
                         tls,
-                        iacs_guards,
-                        mcp_guards,
+                        guards,
                     ),
                     Err(shared::ipc::IpcError::Io(ref e))
                         if e.kind() == std::io::ErrorKind::WouldBlock =>
@@ -4976,8 +4757,7 @@ fn dispatch_service_message(
     ldap: &crate::config::LdapConfig,
     kerberos: &crate::config::KerberosConfig,
     tls: &crate::config::TlsCertPaths,
-    iacs_guards: &IacsTunnelGuards,
-    mcp_guards: &McpConnectGuards,
+    guards: &ConnectGuards,
 ) {
     match msg {
         Message::TcpConnectRequest {
@@ -5006,8 +4786,7 @@ fn dispatch_service_message(
                 children,
                 mailer,
                 ldap,
-                iacs_guards,
-                mcp_guards,
+                guards,
             );
         }
         // Legacy lease: no realm. `data` is unused on the FD-lease path
@@ -5018,13 +4797,13 @@ fn dispatch_service_message(
             data: _,
         } => {
             handle_kerberos_kdc_request(
-                request_id,
-                session_id,
+                (request_id, session_id),
                 None,
                 &state.channel,
                 service_key,
                 children,
                 kerberos,
+                guards,
             );
         }
         Message::KerberosKdcLeaseRequest {
@@ -5033,13 +4812,13 @@ fn dispatch_service_message(
             realm,
         } => {
             handle_kerberos_kdc_request(
-                request_id,
-                session_id,
+                (request_id, session_id),
                 Some(realm),
                 &state.channel,
                 service_key,
                 children,
                 kerberos,
+                guards,
             );
         }
         Message::SessionClaimRequest {
@@ -5084,7 +4863,7 @@ fn dispatch_service_message(
                         "Received ACME renewal request from {}",
                         service_key
                     );
-                    acme::handle_acme_renew(params, &state.channel);
+                    acme::start_renewal(params, state);
                 }
                 Err(refusal) => {
                     warn!(
@@ -5338,7 +5117,7 @@ fn dispatch_service_message(
             );
         }
         Message::Control(ControlMessage::Pong { .. }) => {
-            // Pong messages are handled by send_heartbeat, skip here
+            // Pong messages are handled by `heartbeat`, skip here
         }
         msg => {
             debug!(
@@ -5364,7 +5143,7 @@ fn drain_and_restart(
 ) {
     use shared::ipc::poll_readable;
 
-    if mcp_watchdog::is_stopped(state) {
+    if watchdog::is_stopped(state) {
         error!("{} is stopped: nothing to drain", state.service_key);
         return;
     }
@@ -5393,7 +5172,7 @@ fn drain_and_restart(
     info!("{}: drain initiated", state.service_key);
 
     // 2. Wait for DrainComplete or timeout
-    let drain_timeout = Duration::from_secs(config.supervisor.drain_timeout_secs);
+    let drain_timeout = Duration::from_secs(config.supervisor.drain_timeout_secs).min(DRAIN_WITHIN);
     let fds = [state.channel.read_fd()];
 
     while drain_start.elapsed() < drain_timeout {
@@ -5591,11 +5370,37 @@ fn service_key_to_enum(key: &str) -> Option<Service> {
 }
 
 #[cfg(test)]
-mod mcp_connect_tests;
+mod connects_tests;
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// One service, as [`heartbeat`] asks it.
+    pub(super) fn send_heartbeat(
+        service_key: &str,
+        state: &mut ChildState,
+        deferred: &mut Vec<Deferred>,
+    ) {
+        heartbeat(std::iter::once((service_key, state)), deferred);
+    }
+
+    /// The guards of the broker, `own` addresses opened or not for every
+    /// protocol. The bastion listens on 443.
+    pub(super) fn guards(own: bool) -> ConnectGuards {
+        let opened = crate::target::Opened {
+            own,
+            ..Default::default()
+        };
+        ConnectGuards {
+            own_ports: vec![443],
+            terminals: opened,
+            sql: opened,
+            iacs: opened,
+            mcp: opened,
+            ..Default::default()
+        }
+    }
     use shared::messages::ServiceStats;
 
     // ==================== Test Helpers ====================
@@ -6621,7 +6426,7 @@ mod tests {
             1,
             "broker request must survive the Pong drain"
         );
-        let (key, msg) = &deferred[0];
+        let (key, _, msg) = &deferred[0];
         assert_eq!(key, "proxy_mcp");
         assert!(
             matches!(
@@ -6667,6 +6472,7 @@ mod tests {
         let mut children = HashMap::new();
         children.insert(service_key.to_string(), state);
         let storage = storage.to_str().unwrap();
+        let broker = guards(true);
         process_service_messages(
             &children,
             storage,
@@ -6675,10 +6481,10 @@ mod tests {
             &crate::config::LdapConfig::default(),
             &crate::config::KerberosConfig::default(),
             tls,
-            &IacsTunnelGuards::from_config(&crate::config::IacsTunnelSupervisorConfig::default()),
-            &McpConnectGuards::from_config(&crate::config::McpConfig::default(), 443),
-            vec![(service_key.to_string(), msg)],
+            &broker,
+            vec![(service_key.to_string(), children[service_key].pid, msg)],
         );
+        broker.connects.settle(&children);
         let mut replies = Vec::new();
         while let Ok(reply) = service_channel.try_recv() {
             replies.push(reply);
@@ -6699,6 +6505,7 @@ mod tests {
         let mut children = HashMap::new();
         children.insert(service_key.to_string(), state);
         let storage = storage.to_str().unwrap();
+        let broker = guards(true);
         process_service_messages(
             &children,
             storage,
@@ -6707,10 +6514,10 @@ mod tests {
             &crate::config::LdapConfig::default(),
             &crate::config::KerberosConfig::default(),
             &crate::config::TlsCertPaths::default(),
-            &IacsTunnelGuards::from_config(&crate::config::IacsTunnelSupervisorConfig::default()),
-            &McpConnectGuards::from_config(&crate::config::McpConfig::default(), 443),
-            vec![(service_key.to_string(), msg)],
+            &broker,
+            vec![(service_key.to_string(), children[service_key].pid, msg)],
         );
+        broker.connects.settle(&children);
         let mut replies = Vec::new();
         while let Ok(reply) = service_channel.try_recv() {
             replies.push(reply);
@@ -6720,11 +6527,8 @@ mod tests {
             [Message::RecordingFileResponse { success: true, .. }]
         );
         let file = granted.then(|| {
-            let fd = shared::recording_fd::recv_fd_timed(
-                service_end.as_raw_fd(),
-                Instant::now() + Duration::from_secs(2),
-            )
-            .expect("a granted lease sends its descriptor first");
+            let fd = shared::ipc::recv_fd(service_end.as_raw_fd())
+                .expect("a granted lease sends its descriptor first");
             std::fs::File::from(fd)
         });
         (replies, file)
@@ -6777,11 +6581,7 @@ mod tests {
         if this_machine {
             children.get_mut("proxy_mcp").unwrap().fd_passing_socket = Some(passed.0.into());
         }
-        let mcp = crate::config::McpConfig {
-            allow_loopback_targets: loopback,
-            ..Default::default()
-        };
-        let mcp_guards = McpConnectGuards::from_config(&mcp, 443);
+        let broker = guards(loopback);
         children.insert("web".to_string(), web);
         handle_tcp_connect_request(
             TcpConnectPayload {
@@ -6797,10 +6597,9 @@ mod tests {
             &children,
             &crate::config::MailerConfig::default(),
             &crate::config::LdapConfig::default(),
-            &IacsTunnelGuards::from_config(&crate::config::IacsTunnelSupervisorConfig::default()),
-            &mcp_guards,
+            &broker,
         );
-        mcp_guards.connects.settle(&children);
+        broker.connects.settle(&children);
         let mut replies = Vec::new();
         while let Ok(reply) = web_channel.try_recv() {
             replies.push(reply);
@@ -6992,7 +6791,7 @@ mod tests {
         let owner = handler
             .find("session_owner::record(&token.session_id, target_key)")
             .expect("owner");
-        let connect = handler.find("connect_first_reachable(").expect("connect");
+        let connect = handler.find(".connects.start(").expect("connect");
         assert!(budget < owner && owner < connect);
     }
 
@@ -7155,10 +6954,10 @@ mod tests {
         let record = broker
             .find("session_owner::record(&token.session_id, target_key)")
             .expect("the broker records the token's session for its target");
-        let resolve = broker.find("resolve_tcp_targets(").expect("resolve");
+        let connect = broker.find(".connects.start(").expect("connect");
         assert!(
-            verify < record && record < resolve,
-            "verify, record, then DNS"
+            verify < record && record < connect,
+            "verify, record, then DNS and connect"
         );
 
         let arm = source
@@ -7169,7 +6968,7 @@ mod tests {
         let admit = arm
             .find("acme::admit_renewal()")
             .expect("the renewal bound");
-        let renew = arm.find("acme::handle_acme_renew(").expect("renew");
+        let renew = arm.find("acme::start_renewal(").expect("renew");
         assert!(authorize < admit && admit < renew);
     }
 
@@ -8588,6 +8387,7 @@ mod tests {
 
         let mut children = HashMap::new();
         children.insert("web".to_string(), state);
+        let broker = guards(true);
         process_service_messages(
             &children,
             "/tmp",
@@ -8596,10 +8396,10 @@ mod tests {
             &crate::config::LdapConfig::default(),
             &crate::config::KerberosConfig::default(),
             &crate::config::TlsCertPaths::default(),
-            &IacsTunnelGuards::from_config(&crate::config::IacsTunnelSupervisorConfig::default()),
-            &McpConnectGuards::from_config(&crate::config::McpConfig::default(), 443),
+            &broker,
             deferred,
         );
+        broker.connects.settle(&children);
 
         let mut saw = false;
         for _ in 0..4 {
@@ -9173,7 +8973,12 @@ mod tests {
         let bound_addr = listener.local_addr().unwrap();
         assert!(bound_addr.port() > 0);
 
-        send_fd(sup_sock.as_raw_fd(), listener.as_raw_fd()).expect("send_fd should succeed");
+        send_fd(
+            sup_sock.as_raw_fd(),
+            listener.as_raw_fd(),
+            shared::ipc::NO_REQUEST,
+        )
+        .expect("send_fd should succeed");
 
         use shared::ipc::recv_fd;
         let received = recv_fd(child_sock.as_raw_fd()).expect("recv_fd should succeed");
@@ -9320,12 +9125,10 @@ mod tests {
             .nth(1)
             .expect("handler");
         let guard = handler
-            .find("db_target_refused(db_broker_guard(), socket_addr.ip(), socket_addr.port())")
+            .find("db_target_refused(db_broker_guard(), addr.ip(), addr.port())")
             .expect("the SQL guard is applied per resolved address");
-        let arm = &handler[..guard];
         assert!(
-            arm.rfind("matches!(target_service, Service::ProxyDb)")
-                .is_some(),
+            handler[guard - 80..guard].contains("Service::ProxyDb =>"),
             "the guard is under the SQL target"
         );
         // Only IACS and MCP present one token several times.
@@ -9468,6 +9271,7 @@ mod tests {
 
     /// Serve the services as the watchdog does.
     fn serve(children: &HashMap<String, ChildState>, storage: &str) {
+        let broker = guards(true);
         process_service_messages(
             children,
             storage,
@@ -9476,10 +9280,10 @@ mod tests {
             &crate::config::LdapConfig::default(),
             &crate::config::KerberosConfig::default(),
             &crate::config::TlsCertPaths::default(),
-            &IacsTunnelGuards::from_config(&crate::config::IacsTunnelSupervisorConfig::default()),
-            &McpConnectGuards::from_config(&crate::config::McpConfig::default(), 443),
+            &broker,
             Vec::new(),
         );
+        broker.connects.settle(children);
     }
 
     /// The MCP proxy is stopped first: it still gets the leases its seals
@@ -9519,11 +9323,7 @@ mod tests {
                 matches!(reply, Message::RecordingFileResponse { success: true, .. }),
                 "{reply:?}"
             );
-            let fd = shared::recording_fd::recv_fd_timed(
-                proxy_end.as_raw_fd(),
-                Instant::now() + Duration::from_secs(2),
-            )
-            .unwrap();
+            let fd = shared::ipc::recv_fd(proxy_end.as_raw_fd()).unwrap();
             std::io::Write::write_all(&mut std::fs::File::from(fd), b"sealed").unwrap();
             // Its audit line is still taken: vauban-audit was not stopped.
             assert!(audit_side.try_recv().is_err());
@@ -9571,7 +9371,7 @@ mod tests {
                 (process, side)
             }));
         }
-        stop_children(&mut children, &config);
+        stop_children(&mut children, &config, &guards(false), Vec::new());
         assert!(children.values().all(|c| c.pid == -1));
         for leaf in leaves {
             let (mut process, side) = leaf.join().unwrap();
@@ -9628,7 +9428,7 @@ mod tests {
                 .count(),
             1
         );
-        assert!(source.contains("            stop_children(children, config);"));
+        assert!(source.contains("stop_children(children, config, &guards, heartbeat_deferred);"));
         assert!(first < rest);
         assert!(source[first..rest].contains("process_service_messages("));
         assert!(source.contains("children.iter().filter(|(_, s)| s.pid > 0) {"));
@@ -10195,49 +9995,34 @@ mod tests {
         assert_eq!(seed, keys.issuer.to_base64());
     }
 
+    /// Nothing is resolved nor connected for a request whose token was not
+    /// verified, and every address of a name is tried.
     #[test]
     fn test_supervisor_tcp_broker_verifies_token_before_connect() {
         let source = supervisor_prod_source();
-        let handler_start = source
+        let start = source
             .find("fn handle_tcp_connect_request(")
             .expect("handle_tcp_connect_request must exist");
-        let handler = &source[handler_start..];
-        let handler_end = handler
-            .find("\nfn ")
-            .or_else(|| handler.find("\nasync fn "))
-            .unwrap_or(handler.len());
-        let handler = &handler[..handler_end];
-        let verify_idx = handler.find("SessionToken::verify_bytes(").expect(
-            "handle_tcp_connect_request MUST call SessionToken::verify_bytes \
-             before any DNS / connect work for the proxy paths. Without this, \
-             the TCP broker trusts whatever vauban-web sent.",
-        );
-        let dns_idx = handler.find("resolve_tcp_targets(").expect(
-            "handle_tcp_connect_request MUST perform DNS resolution \
-             via resolve_tcp_targets (every getaddrinfo record)",
-        );
-        let connect_idx = handler.find("connect_first_reachable(").expect(
-            "handle_tcp_connect_request MUST call connect_first_reachable \
-             so a refused IPv6 localhost does not hide IPv4",
-        );
-        assert!(
-            verify_idx < dns_idx,
-            "SessionToken::verify_bytes MUST run BEFORE DNS resolution. \
-             Otherwise the supervisor performs a lookup on attacker-\
-             controlled hostnames before any auth check."
-        );
-        assert!(
-            verify_idx < connect_idx,
-            "SessionToken::verify_bytes MUST run BEFORE connect_first_\
-             reachable. The supervisor's connect() is the only \
-             outbound network primitive in the privsep model; running \
-             it on a forged request defeats the whole gate."
-        );
-        assert!(
-            !handler.contains("addrs.next()"),
-            "handle_tcp_connect_request MUST NOT take only addrs.next() \
-             after DNS (localhost IPv6-first hides a 127.0.0.1 SMTP sink)"
-        );
+        let handler = &source[start..];
+        let handler = &handler[..handler.find("\n}\n").expect("its end")];
+        let at = |needle: &str| handler.find(needle).unwrap_or_else(|| panic!("{needle}"));
+        let verify = at("SessionToken::verify_bytes(");
+        let place = at("take_place(&mut place");
+        let spent = at("c.record(&token.session_id");
+        let connect = at(".connects.start(");
+        assert!(verify < place, "no place for a forged request");
+        assert!(place < spent, "a request without a place keeps its token");
+        assert!(spent < connect);
+        for network in [
+            "to_socket_addrs",
+            "resolve_tcp_targets(",
+            "connect_timeout(",
+        ] {
+            assert!(!handler.contains(network), "{network} would hold the loop");
+        }
+        let resolve = include_str!("tcp_resolve.rs");
+        let body = resolve.split("pub fn resolve_tcp_targets").nth(1).unwrap();
+        assert!(body.split("\n}\n").next().unwrap().contains("collect()"));
     }
 
     /// Issue #10 Lot B: pin that the mailer (Service::Mailer) path skips the
@@ -10493,8 +10278,7 @@ mod tests {
         }
 
         let mailer = crate::config::MailerConfig::default();
-        let guards =
-            IacsTunnelGuards::from_config(&crate::config::IacsTunnelSupervisorConfig::default());
+        let broker = guards(true);
 
         // --- ALLOW path ---
         {
@@ -10524,13 +10308,9 @@ mod tests {
                 &children,
                 &mailer,
                 &ldap,
-                &guards,
-                &McpConnectGuards {
-                    web_https_port: 443,
-                    allow_loopback_targets: false,
-                    connects: Default::default(),
-                },
+                &broker,
             );
+            broker.connects.settle(&children);
 
             // FD must have been passed via SCM_RIGHTS.
             let received = recv_fd(child_sock.as_raw_fd()).expect("recv_fd on allow path");
@@ -10580,13 +10360,9 @@ mod tests {
                 &children,
                 &mailer,
                 &ldap,
-                &guards,
-                &McpConnectGuards {
-                    web_https_port: 443,
-                    allow_loopback_targets: false,
-                    connects: Default::default(),
-                },
+                &broker,
             );
+            broker.connects.settle(&children);
 
             let resp = child_channel.recv().expect("deny response");
             match resp {
@@ -10628,13 +10404,9 @@ mod tests {
                 &children,
                 &mailer,
                 &ldap,
-                &guards,
-                &McpConnectGuards {
-                    web_https_port: 443,
-                    allow_loopback_targets: false,
-                    connects: Default::default(),
-                },
+                &broker,
             );
+            broker.connects.settle(&children);
 
             let resp = child_channel.recv().expect("deny response");
             match resp {
@@ -10693,8 +10465,7 @@ mod tests {
             ..crate::config::MailerConfig::default()
         };
         let ldap = crate::config::LdapConfig::default();
-        let guards =
-            IacsTunnelGuards::from_config(&crate::config::IacsTunnelSupervisorConfig::default());
+        let broker = guards(true);
 
         let payload = TcpConnectPayload {
             request_id: 1025,
@@ -10711,13 +10482,9 @@ mod tests {
             &children,
             &mailer,
             &ldap,
-            &guards,
-            &McpConnectGuards {
-                web_https_port: 443,
-                allow_loopback_targets: false,
-                connects: Default::default(),
-            },
+            &broker,
         );
+        broker.connects.settle(&children);
 
         let received = recv_fd(child_sock.as_raw_fd()).expect("recv_fd after localhost broker");
         let stream = unsafe { std::net::TcpStream::from_raw_fd(received.into_raw_fd()) };
@@ -10735,49 +10502,20 @@ mod tests {
         drop(sink);
     }
 
-    /// Bastion Watch dashboard pin: every successful broker hand-off
-    /// MUST emit a structured `latency_us` field on the
-    /// `broker tcp connect complete` log line. The dashboard's
-    /// "FD-passing latency" tile aggregates these per-call samples
-    /// into the median / p95 displayed under SYSTEM HEALTH. A drift
-    /// to `as f64` would break Prometheus-style integer aggregators.
+    /// Bastion Watch dashboard pin: every successful hand-off emits
+    /// `latency_us`, an integer, on the `broker tcp connect complete` line:
+    /// the "FD-passing latency" tile reads it.
     #[test]
     fn test_supervisor_tcp_broker_emits_latency_us_on_success() {
-        let source = supervisor_prod_source();
-        let handler_start = source
-            .find("fn handle_tcp_connect_request(")
-            .expect("handle_tcp_connect_request must exist");
-        let handler = &source[handler_start..];
-        let handler_end = handler
-            .find("\nfn ")
-            .or_else(|| handler.find("\nasync fn "))
-            .unwrap_or(handler.len());
-        let handler = &handler[..handler_end];
-        assert!(
-            handler.contains("let broker_started_at = Instant::now();"),
-            "handle_tcp_connect_request MUST start a broker latency \
-             stopwatch (`broker_started_at = Instant::now();`) right \
-             after destructuring the payload, so the latency covers \
-             gate checks + DNS + TCP connect + SCM_RIGHTS hand-off."
-        );
-        assert!(
-            handler.contains("\"broker tcp connect complete\""),
-            "handle_tcp_connect_request MUST emit the canonical \
-             `broker tcp connect complete` info!() line on success; \
-             the Bastion Watch dashboard's FD-passing tile keys on \
-             this exact wording."
-        );
-        assert!(
-            handler.contains("latency_us = broker_latency_us,"),
-            "handle_tcp_connect_request MUST log `latency_us` as a \
-             structured field. A drift to `latency_ms` or to a free \
-             text format would break the dashboard aggregator."
-        );
-        assert!(
-            handler.contains("as u64"),
-            "broker latency MUST be cast to u64 microseconds; a drift \
-             to f64 would break log-based integer aggregators."
-        );
+        let connects = include_str!("connects.rs");
+        let hand_over = connects.split("fn hand_over(").nth(1).unwrap();
+        for needle in [
+            "began.elapsed().as_micros() as u64",
+            "latency_us,",
+            "\"broker tcp connect complete\"",
+        ] {
+            assert!(hand_over.contains(needle), "{needle}");
+        }
     }
 
     // ==================== Lot 4: IACS anti-SSRF guard rails ====================
@@ -10789,93 +10527,26 @@ mod tests {
     // anti-self-listener and anti-loopback guard rails BEFORE the
     // outbound `connect()` is attempted.
 
+    /// The rule on the addresses of an asset is asked for each resolved
+    /// address, for every protocol an asset names, and its refusal is logged
+    /// with the address.
     #[test]
-    fn test_iacs_tunnel_guards_struct_exists() {
+    fn every_target_of_an_asset_is_judged_by_the_same_rule() {
         let source = supervisor_prod_source();
+        let handler = source
+            .split("fn handle_tcp_connect_request(")
+            .nth(1)
+            .unwrap();
+        let handler = handler.split("\n}\n").next().unwrap();
+        assert!(handler.contains("of_an_asset && rules.refuse(target_service, addr)"));
         assert!(
-            source.contains("struct IacsTunnelGuards"),
-            "Lot 4: IacsTunnelGuards struct must exist (carries the \
-             per-tunnel anti-SSRF state for the broker)"
+            handler.contains("!matches!(target_service, Service::Mailer | Service::Auth)"),
+            "only the hosts of the operator are not judged"
         );
-        assert!(
-            source.contains("fn from_config(cfg: &crate::config::IacsTunnelSupervisorConfig)"),
-            "Lot 4: IacsTunnelGuards::from_config must exist so the \
-             main loop can build the guard payload from the parsed \
-             [industrial.iacs_tunnel] block on every iteration"
-        );
-    }
-
-    #[test]
-    fn test_iacs_broker_logs_target_resolved_ip() {
-        let source = supervisor_prod_source();
-        let handler_start = source
-            .find("fn handle_tcp_connect_request(")
-            .expect("handle_tcp_connect_request must exist");
-        let handler = &source[handler_start..];
-        let handler_end = handler
-            .find("\nfn ")
-            .or_else(|| handler.find("\nasync fn "))
-            .unwrap_or(handler.len());
-        let handler = &handler[..handler_end];
-        assert!(
-            handler.contains("\"broker iacs target resolved\""),
-            "Lot 4: handle_tcp_connect_request MUST emit the canonical \
-             `broker iacs target resolved` info! line for ProxyIacs \
-             targets so an operator can pivot on `target_resolved_ip`"
-        );
-        assert!(
-            handler.contains("target_resolved_ip = %socket_addr.ip(),"),
-            "Lot 4: target_resolved_ip MUST be a structured field on \
-             the `broker iacs target resolved` line (drift to a free \
-             text format would break log-aggregator queries)"
-        );
-    }
-
-    #[test]
-    fn test_iacs_broker_anti_self_listener_guard_exists() {
-        let source = supervisor_prod_source();
-        let handler_start = source
-            .find("fn handle_tcp_connect_request(")
-            .expect("handle_tcp_connect_request must exist");
-        let handler = &source[handler_start..];
-        let handler_end = handler
-            .find("\nfn ")
-            .or_else(|| handler.find("\nasync fn "))
-            .unwrap_or(handler.len());
-        let handler = &handler[..handler_end];
-        assert!(
-            handler.contains("iacs anti-SSRF: refused target == iacs sshd self-listener"),
-            "Lot 4: anti-self-listener guard must reject targets that \
-             resolve to the IACS sshd's own bind address. Removing this \
-             would let a compromised vauban-web mint a token for \
-             (advertise_hostname, listener_port) and turn the bastion \
-             into a self-loop."
-        );
-    }
-
-    #[test]
-    fn test_iacs_broker_anti_loopback_guard_exists() {
-        let source = supervisor_prod_source();
-        let handler_start = source
-            .find("fn handle_tcp_connect_request(")
-            .expect("handle_tcp_connect_request must exist");
-        let handler = &source[handler_start..];
-        let handler_end = handler
-            .find("\nfn ")
-            .or_else(|| handler.find("\nasync fn "))
-            .unwrap_or(handler.len());
-        let handler = &handler[..handler_end];
-        assert!(
-            handler.contains("iacs_guards.allow_loopback_targets"),
-            "Lot 4: the anti-loopback guard must read \
-             `iacs_guards.allow_loopback_targets` so the dev / E2E \
-             override is opt-in"
-        );
-        assert!(
-            handler.contains("iacs anti-SSRF: refused loopback target"),
-            "Lot 4: handle_tcp_connect_request MUST log a refusal \
-             when the loopback guard fires (audit trail for SOC)"
-        );
+        assert!(source.contains("ConnectGuards::from_config(config)"));
+        let connects = include_str!("connects.rs");
+        assert!(connects.contains("anti-SSRF: refused an address of the bastion"));
+        assert!(connects.contains("target_resolved_ip = %addr.ip(),"));
     }
 
     /// The Kerberos KDC FD broker must stay SSRF-safe and fail-closed: it
@@ -10900,7 +10571,7 @@ mod tests {
             "the KDC FD broker MUST select endpoints from the supervisor-owned realm table"
         );
         assert!(
-            handler.contains("crate::kdc_broker::connect_first_kdc(&endpoints,"),
+            handler.contains(".start_kdc(place, asked, endpoints, budget)"),
             "the KDC FD broker MUST connect only to the endpoints it selected"
         );
         assert!(
@@ -10912,17 +10583,15 @@ mod tests {
         let select_at = handler
             .find("crate::kdc_broker::select_endpoints(")
             .expect("select call");
-        let connect_at = handler
-            .find("crate::kdc_broker::connect_first_kdc(")
-            .expect("connect call");
+        let connect_at = handler.find(".start_kdc(").expect("connect call");
         assert!(select_at < connect_at, "select before connect");
         assert!(
             !handler.contains("SessionToken::verify_bytes"),
             "the KDC FD broker is token-less; it MUST NOT verify a SessionToken"
         );
         assert!(
-            handler.contains("send_fd("),
-            "the KDC FD broker MUST hand the connected socket via send_fd / SCM_RIGHTS"
+            include_str!("connects.rs").contains("crate::answer_with_fd("),
+            "the KDC FD broker MUST hand the connected socket via SCM_RIGHTS"
         );
         assert!(
             handler.contains("proxy_rdp"),
@@ -10983,24 +10652,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_iacs_guards_threaded_through_process_service_messages() {
-        let source = supervisor_prod_source();
-        assert!(
-            source.contains("iacs_guards: &IacsTunnelGuards"),
-            "Lot 4: IacsTunnelGuards must be threaded through the \
-             call graph (process_service_messages + \
-             handle_tcp_connect_request) so the guards are not \
-             accidentally bypassed by a future refactor"
-        );
-        assert!(
-            source.contains("IacsTunnelGuards::from_config(&config.industrial.iacs_tunnel)"),
-            "Lot 4: the supervisor main loop must rebuild \
-             IacsTunnelGuards from the config every iteration (cheap \
-             struct, picks up hot-reload changes)"
-        );
-    }
-
     /// IACS broker self-targeting: when proxy_iacs sends a
     /// `TcpConnectRequest` whose `target_service == ProxyIacs`, the
     /// supervisor must NOT send a duplicate `TcpConnectResponse` on the
@@ -11028,7 +10679,7 @@ mod tests {
 
         // The handler must skip step 5 when target_key == requesting_service_key.
         assert!(
-            source.contains("if target_key == requesting_service_key"),
+            include_str!("connects.rs").contains("if asked.requester != asked.target"),
             "handle_tcp_connect_request must skip the step-5 success \
              TcpConnectResponse when target_key == requesting_service_key."
         );
@@ -11081,22 +10732,21 @@ mod tests {
 
     #[test]
     fn attack_mcp_connect_self_listener_is_rejected() {
-        let cfg = crate::config::McpConfig {
-            allow_loopback_targets: true,
-            ..crate::config::McpConfig::default()
-        };
         for https_port in [443u16, 8443] {
-            let guards = McpConnectGuards::from_config(&cfg, https_port);
+            let mut guards = guards(true);
+            guards.own_ports = vec![https_port];
+            let refused =
+                |ip, port| guards.refuse(Service::ProxyMcp, std::net::SocketAddr::new(ip, port));
             for ip in ["127.0.0.1", "::1", "0.0.0.0"] {
                 let ip: std::net::IpAddr = ip.parse().expect("ip");
                 assert!(
-                    mcp_target_refused(ip, https_port, &guards),
+                    refused(ip, https_port),
                     "{ip}:{https_port} is web's HTTPS port, where hop 2 is served"
                 );
             }
             let lo: std::net::IpAddr = "127.0.0.1".parse().expect("ip");
             assert!(
-                !mcp_target_refused(lo, 19443, &guards),
+                !refused(lo, 19443),
                 "19443 is no longer a listener; only the dev flag gates loopback"
             );
         }
@@ -11111,13 +10761,9 @@ mod tests {
             d in 1u8..255,
         ) {
             let ip = std::net::IpAddr::V4(std::net::Ipv4Addr::new(a, b, c, d));
-            let guards = McpConnectGuards {
-                web_https_port: 443,
-                allow_loopback_targets: false,
-                connects: Default::default(),
-            };
+            let addr = std::net::SocketAddr::new(ip, 443);
             let refused = a == 127 || (a == 169 && b == 254);
-            proptest::prop_assert_eq!(mcp_target_refused(ip, 443, &guards), refused);
+            proptest::prop_assert_eq!(guards(false).refuse(Service::ProxyMcp, addr), refused);
         }
     }
 
@@ -11214,8 +10860,8 @@ mod tests {
                 .find("sftp_listener_refused(")
                 .expect("handle_tcp_connect_request must call sftp_listener_refused");
             let window = &handler[guard_pos.saturating_sub(120)..guard_pos];
-            assert!(window.contains("matches!(target_service, Service::ProxySsh)"));
-            let decide = handler.find("connect_first_reachable(").unwrap();
+            assert!(window.contains("Service::ProxySsh =>"));
+            let decide = handler.find(".connects.start(").unwrap();
             assert!(guard_pos > decide, "the guard runs per resolved address");
         }
 
@@ -11284,6 +10930,7 @@ mod tests {
             port: u16,
             token: Vec<u8>,
         ) -> Vec<Message> {
+            let broker = guards(true);
             handle_tcp_connect_request(
                 TcpConnectPayload {
                     request_id: 77,
@@ -11298,11 +10945,9 @@ mod tests {
                 children,
                 &crate::config::MailerConfig::default(),
                 &crate::config::LdapConfig::default(),
-                &IacsTunnelGuards::from_config(
-                    &crate::config::IacsTunnelSupervisorConfig::default(),
-                ),
-                &McpConnectGuards::from_config(&crate::config::McpConfig::default(), 443),
+                &broker,
             );
+            broker.connects.settle(children);
             let mut replies = Vec::new();
             while let Ok(reply) = service_channel.try_recv() {
                 replies.push(reply);
@@ -11338,11 +10983,8 @@ mod tests {
                 ),
                 "exactly one success message, got {replies:?}"
             );
-            let fd = shared::recording_fd::recv_fd_timed(
-                service_end.as_raw_fd(),
-                Instant::now() + Duration::from_secs(2),
-            )
-            .expect("the socket to the target is passed");
+            let fd = shared::ipc::recv_fd(service_end.as_raw_fd())
+                .expect("the socket to the target is passed");
             drop(fd);
             let (_accepted, _) = target.accept().expect("the broker connected to the target");
             // The accepted token made proxy_ssh the owner: the journal
@@ -11371,11 +11013,7 @@ mod tests {
                 first.as_slice(),
                 [Message::TcpConnectResponse { success: true, .. }]
             ));
-            let _fd = shared::recording_fd::recv_fd_timed(
-                service_end.as_raw_fd(),
-                Instant::now() + Duration::from_secs(2),
-            )
-            .unwrap();
+            let _fd = shared::ipc::recv_fd(service_end.as_raw_fd()).unwrap();
             assert!(target.accept().is_ok());
 
             // The same token again: one socket per token.

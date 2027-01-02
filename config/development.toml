@@ -325,6 +325,22 @@ log_path = "audit"
 # signing_key_path = "audit/signing_key.sealed"
 
 # ==============================================================================
+# TARGETS
+# ==============================================================================
+#
+# An asset never points at the bastion itself: its loopback and its own
+# addresses are refused, and so is the link-local range, where a cloud answers
+# with the keys of the machine. The metadata services and the ports the bastion
+# listens on stay refused whatever is set here.
+
+[targets]
+# SSH and RDP. SQL, IACS and MCP have a setting of their own
+# (`allow_loopback_targets` in [ssh.database], [industrial.iacs_tunnel], [mcp]).
+allow_loopback_targets = true
+# SSH, RDP, SQL and IACS: a plant whose equipment uses link-local addresses.
+allow_link_local_targets = false
+
+# ==============================================================================
 # MCP
 # ==============================================================================
 #
@@ -346,6 +362,8 @@ relay_timeout_seconds = 120     # leaf gets 30 s less (floor 10 s)
 max_tunnels = 256
 max_tunnels_per_ip = 16
 tunnel_idle_seconds = 300
+tunnel_max_seconds = 0          # 0 = as long as the visit
+max_recording_bytes = 268435456 # 256 MiB per visit
 
 # ==============================================================================
 # IACS / INDUSTRIAL

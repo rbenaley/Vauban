@@ -59,7 +59,7 @@ impl McpUpstreamRebroker {
         Self {
             supervisor_tx,
             pending,
-            next_request_id: AtomicU64::new(1),
+            next_request_id: AtomicU64::new(shared::ipc::random_first_id()),
             fd_wait: Duration::from_secs(5),
             budgets: Mutex::new(HashMap::new()),
         }

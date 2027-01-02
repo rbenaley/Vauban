@@ -83,13 +83,16 @@ async fn open_through_fd_broker(kdc: &MitKdc, username: &str, password: &str) ->
                 leases.lock().unwrap().push(realm);
                 // Supervisor side: connect, pass the socket, drop our copy.
                 let socket = std::net::TcpStream::connect(kdc_addr).unwrap();
-                shared::ipc::send_fd(supervisor_end.as_raw_fd(), socket.as_raw_fd()).unwrap();
+                shared::ipc::send_fd(supervisor_end.as_raw_fd(), socket.as_raw_fd(), request_id)
+                    .unwrap();
                 drop(socket);
                 // Proxy side: receive the descriptor as `main.rs` does.
-                let received = shared::recording_fd::recv_fd_timed(
+                let received = shared::correlated_ipc::await_fd_of(
                     proxy_end.as_raw_fd(),
-                    std::time::Instant::now() + std::time::Duration::from_secs(5),
+                    request_id,
+                    std::time::Duration::from_secs(5),
                 )
+                .await
                 .map_err(|e| e.to_string());
                 relay.complete(request_id, received).await;
             }

@@ -20,7 +20,7 @@ fn battle_main_demuxes_recording_file_response() {
     let main = include_str!("../src/main.rs");
     assert!(main.contains("RecordingFileResponse"));
     assert!(main.contains("RecordingFileRequest"));
-    assert!(main.contains("recv_fd_timed"));
+    assert!(main.contains("await_fd_of"));
     assert!(
         main.contains("pending_recording_leases")
             || main.contains("recording_lease")

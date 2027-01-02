@@ -12,7 +12,6 @@
 
 //! SCM_RIGHTS FD buffer for supervisor-brokered MCP upstream sockets (04 §4).
 
-use shared::ipc::{poll_readable, recv_fd};
 use std::collections::HashMap;
 use std::io;
 use std::os::fd::OwnedFd;
@@ -60,31 +59,6 @@ impl PendingFd {
 pub struct FdPassingState {
     pub socket_fd: RawFd,
     pub pending: PendingConnections,
-}
-
-/// Non-blocking receive with retry (same invariant as proxy-ssh / proxy-iacs).
-pub async fn receive_fd_with_retry(
-    socket_fd: RawFd,
-    max_retries: u32,
-    delay_ms: u64,
-) -> Result<OwnedFd, shared::ipc::IpcError> {
-    for attempt in 0..max_retries {
-        match poll_readable(&[socket_fd], 0) {
-            Ok(ready) if !ready.is_empty() => return recv_fd(socket_fd),
-            Ok(_) => {}
-            Err(e) => warn!(attempt, error = %e, "mcp_proxy: poll_readable failed"),
-        }
-        if attempt < max_retries - 1 {
-            tokio::time::sleep(tokio::time::Duration::from_millis(delay_ms)).await;
-        }
-    }
-    Err(shared::ipc::IpcError::Io(std::io::Error::new(
-        std::io::ErrorKind::TimedOut,
-        format!(
-            "mcp_proxy: receive_fd_with_retry timed out after {max_retries} attempts \
-             ({delay_ms} ms each); refusing blocking recv_fd"
-        ),
-    )))
 }
 
 /// How long a brokered FD waits to be claimed before it is closed.
@@ -181,6 +155,7 @@ pub fn owned_fd_to_tcp_stream(fd: OwnedFd) -> io::Result<TcpStream> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use shared::correlated_ipc::{FD_WITHIN, await_fd_of};
     use std::io::{Read, Write};
     use std::os::fd::AsRawFd;
 
@@ -197,12 +172,10 @@ mod tests {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let upstream = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let (mut server_side, _) = listener.accept().unwrap();
-        shared::ipc::send_fd(supervisor.as_raw_fd(), upstream.as_raw_fd()).unwrap();
+        shared::ipc::send_fd(supervisor.as_raw_fd(), upstream.as_raw_fd(), 7).unwrap();
         drop(upstream);
 
-        let fd = receive_fd_with_retry(proxy.as_raw_fd(), 3, 1)
-            .await
-            .unwrap();
+        let fd = await_fd_of(proxy.as_raw_fd(), 7, FD_WITHIN).await.unwrap();
         let mut tcp = owned_fd_to_tcp_stream(fd).unwrap();
         tokio::io::AsyncWriteExt::write_all(&mut tcp, b"ping")
             .await
@@ -218,25 +191,20 @@ mod tests {
         assert_eq!(&back, b"pong");
     }
 
-    /// No FD arrives: after its attempts the receive gives up with a
-    /// timeout naming them, and never blocks on `recv_fd`.
+    /// No FD arrives: the receive gives up in its time, and never blocks on
+    /// `recv_fd`.
     #[tokio::test(start_paused = true)]
     async fn no_brokered_socket_times_out_after_its_attempts() {
         let (_supervisor, proxy) = socket_pair();
         let started = tokio::time::Instant::now();
-        let err = receive_fd_with_retry(proxy.as_raw_fd(), 3, 50)
+        let err = await_fd_of(proxy.as_raw_fd(), 7, FD_WITHIN)
             .await
             .unwrap_err();
         let shared::ipc::IpcError::Io(io) = &err else {
             panic!("an I/O timeout, got {err:?}");
         };
-        assert_eq!(io.kind(), io::ErrorKind::TimedOut);
-        assert!(
-            io.to_string().contains("after 3 attempts (50 ms each)"),
-            "{io}"
-        );
-        // Two pauses between three attempts, none after the last.
-        assert_eq!(started.elapsed(), Duration::from_millis(100));
+        assert_eq!(io.kind(), io::ErrorKind::WouldBlock);
+        assert_eq!(started.elapsed(), FD_WITHIN);
     }
 
     /// A brokered FD that never comes: the wait gives up and the log names

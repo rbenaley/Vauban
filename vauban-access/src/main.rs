@@ -371,7 +371,12 @@ fn parse_topology_channel(service_suffix: &str) -> Option<IpcChannel> {
     let read_fd: RawFd = std::env::var(&read_var).ok()?.parse().ok()?;
     let write_fd: RawFd = std::env::var(&write_var).ok()?.parse().ok()?;
 
-    Some(unsafe { IpcChannel::from_raw_fds(read_fd, write_fd) })
+    let mut channel = unsafe { IpcChannel::from_raw_fds(read_fd, write_fd) };
+    // This loop serves every peer: one that reads no more must not stop it.
+    if let Err(e) = channel.limit_sends(shared::ipc::ANSWER_WITHIN) {
+        warn!("IPC pipe of a peer still waits for its reader: {e}");
+    }
+    Some(channel)
 }
 
 /// Load the Casbin enforcer from model and policy files.
@@ -476,6 +481,9 @@ fn main_loop(
                         }
                         Err(shared::ipc::IpcError::ConnectionClosed) => {
                             info!("IPC connection from {} closed", name);
+                            // Asked again, a closed pipe is always ready: the
+                            // loop would turn without a pause.
+                            poll_fds[idx] = -1;
                         }
                         Err(e) => {
                             error!("IPC receive error from {}: {}", name, e);

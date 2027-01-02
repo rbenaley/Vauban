@@ -112,10 +112,10 @@ MCP_FILES=(
   vauban-proxy-mcp/src/server_error.rs
   vauban-proxy-mcp/src/tool_pages.rs
   vauban-proxy-mcp/src/tunnel.rs
-  vauban-supervisor/src/mcp_connect.rs
+  vauban-supervisor/src/connects.rs
   vauban-supervisor/src/mcp_secret_migration.rs
-  vauban-supervisor/src/mcp_target.rs
-  vauban-supervisor/src/mcp_watchdog.rs
+  vauban-supervisor/src/target.rs
+  vauban-supervisor/src/watchdog.rs
   vauban-web-evidence/src/hydrator/mcp_pace.rs
   vauban-web/src/ipc/mcp_hitl_queue.rs
   vauban-web/src/services/mcp_drift_hold.rs

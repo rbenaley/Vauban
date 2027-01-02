@@ -100,7 +100,7 @@ fn the_mit_kdc_tests_are_opt_in_and_use_the_real_fd_path() {
     for needle in [
         "SupervisorRelay::kdc_round_trip(&self.relay, session_id, realm, data)",
         "shared::ipc::send_fd(",
-        "shared::recording_fd::recv_fd_timed(",
+        "shared::correlated_ipc::await_fd_of(",
         "relay.complete(request_id, received).await;",
     ] {
         assert!(MIT_TESTS.contains(needle), "missing `{needle}`");

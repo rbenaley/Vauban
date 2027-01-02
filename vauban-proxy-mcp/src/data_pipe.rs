@@ -359,8 +359,11 @@ impl DataLoopConfig {
                 header_read: base.tunnel.header_read,
                 body_read: base.tunnel.body_read,
                 // A tunnel lives no longer than a visit may: the visit TTL
-                // the supervisor already emits.
-                max_life: secs("SESSION_TTL_SECONDS", base.tunnel.max_life),
+                // the supervisor already emits. Less when it says so.
+                max_life: {
+                    let visit = secs("SESSION_TTL_SECONDS", base.tunnel.max_life);
+                    secs("VAUBAN_MCP_TUNNEL_MAX_SECS", visit).min(visit)
+                },
             },
             tunnel_inbound_bytes: base.tunnel_inbound_bytes,
         }
@@ -1030,6 +1033,7 @@ mod tests {
             ("VAUBAN_MCP_MAX_TUNNELS_PER_IP", "3"),
             ("VAUBAN_MCP_RELAY_TIMEOUT_SECS", "41"),
             ("VAUBAN_MCP_TUNNEL_IDLE_SECS", "77"),
+            ("VAUBAN_MCP_TUNNEL_MAX_SECS", "600"),
         ]
         .into_iter()
         .collect();
@@ -1042,6 +1046,16 @@ mod tests {
         assert_eq!(cfg.max_tunnels_per_ip, 3);
         assert_eq!(cfg.relay_timeout, Duration::from_secs(41));
         assert_eq!(cfg.tunnel.idle, Duration::from_secs(77));
+        assert_eq!(cfg.tunnel.max_life, Duration::from_secs(600));
+        // Never longer than a visit, and as long without a limit.
+        for (max, life) in [("999999", 1800), ("0", 1800), ("60", 60)] {
+            let cfg = DataLoopConfig::from_env(|k| match k {
+                "SESSION_TTL_SECONDS" => Some("1800".into()),
+                "VAUBAN_MCP_TUNNEL_MAX_SECS" => Some(max.into()),
+                _ => None,
+            });
+            assert_eq!(cfg.tunnel.max_life, Duration::from_secs(life), "{max}");
+        }
         let bad = DataLoopConfig::from_env(|_| Some("zero".into()));
         let def = DataLoopConfig::default();
         assert_eq!(bad.max_inflight, def.max_inflight);

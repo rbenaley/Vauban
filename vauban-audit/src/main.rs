@@ -34,7 +34,7 @@ use recording_manager::RecordingManager;
 use shared::ipc::{IpcChannel, poll_readable};
 use shared::messages::{AuditEventType, ControlMessage, Message, Service, ServiceStats};
 use shared::pipe_writer::{Hooks, PipeWriter, Rank};
-use shared::recording_fd::{DEFAULT_BROKER_TIMEOUT, lease_write_fd, next_request_id, recv_last_fd};
+use shared::recording_fd::{DEFAULT_BROKER_TIMEOUT, lease_write_fd, next_request_id, recv_fd_of};
 use shared::sandbox as capsicum;
 use ssh_recording_manager::{SshEndSessionResult, SshRecordingManager};
 use std::collections::HashMap;
@@ -864,7 +864,11 @@ fn main_loop(ctx: MainLoopContext<'_>, _sealed: capsicum::Entered) -> Result<()>
         // wait behind a long IACS gzip or a stuck recording FD broker wait.
         // Runs even when `ready` is empty so a web event that arrived during
         // the previous handler still gets a chance before the next poll.
-        drain_web_audit_channel(web_channel, channel, fd_passing_socket, state);
+        if !drain_web_audit_channel(web_channel, channel, fd_passing_socket, state)
+            && let Some(idx) = web_poll_idx
+        {
+            poll_fds[idx] = -1;
+        }
 
         // Apply off-thread gzip completions (unlink + finalize + deferred SessionEnd).
         if let Some(idx) = gzip_wake_idx
@@ -951,6 +955,8 @@ fn main_loop(ctx: MainLoopContext<'_>, _sealed: capsicum::Entered) -> Result<()>
                 }
                 Err(shared::ipc::IpcError::ConnectionClosed) => {
                     info!("Proxy-RDP IPC connection closed");
+                    // Asked again, a closed pipe is always ready.
+                    poll_fds[idx] = -1;
                 }
                 Err(e) => {
                     debug!(error = %e, "Proxy-RDP IPC receive error");
@@ -992,6 +998,8 @@ fn main_loop(ctx: MainLoopContext<'_>, _sealed: capsicum::Entered) -> Result<()>
                 }
                 Err(shared::ipc::IpcError::ConnectionClosed) => {
                     info!("Proxy-SSH IPC connection closed");
+                    // Asked again, a closed pipe is always ready.
+                    poll_fds[idx] = -1;
                 }
                 Err(e) => {
                     debug!(error = %e, "Proxy-SSH IPC receive error");
@@ -1037,6 +1045,8 @@ fn main_loop(ctx: MainLoopContext<'_>, _sealed: capsicum::Entered) -> Result<()>
                 }
                 Err(shared::ipc::IpcError::ConnectionClosed) => {
                     info!("Proxy-IACS IPC connection closed");
+                    // Asked again, a closed pipe is always ready.
+                    poll_fds[idx] = -1;
                 }
                 Err(e) => {
                     debug!(error = %e, "Proxy-IACS IPC receive error");
@@ -1074,6 +1084,8 @@ fn main_loop(ctx: MainLoopContext<'_>, _sealed: capsicum::Entered) -> Result<()>
                 }
                 Err(shared::ipc::IpcError::ConnectionClosed) => {
                     info!("Proxy-MCP IPC connection closed");
+                    // Asked again, a closed pipe is always ready.
+                    poll_fds[idx] = -1;
                 }
                 Err(e) => {
                     debug!(error = %e, "Proxy-MCP IPC receive error");
@@ -1108,6 +1120,8 @@ fn main_loop(ctx: MainLoopContext<'_>, _sealed: capsicum::Entered) -> Result<()>
                 }
                 Err(shared::ipc::IpcError::ConnectionClosed) => {
                     info!("Proxy-DB IPC connection closed");
+                    // Asked again, a closed pipe is always ready.
+                    poll_fds[idx] = -1;
                 }
                 Err(e) => {
                     debug!(error = %e, "Proxy-DB IPC receive error");
@@ -1126,15 +1140,16 @@ fn main_loop(ctx: MainLoopContext<'_>, _sealed: capsicum::Entered) -> Result<()>
 ///
 /// Invoked at the start of each main-loop iteration so fail-closed
 /// producers (MFA `emit_critical`, auth escalation) are not stuck behind
-/// IACS gzip / recording FD broker work on the same thread.
+/// IACS gzip / recording FD broker work on the same thread. `false`: web
+/// closed its pipe.
 fn drain_web_audit_channel(
     web_channel: Option<&dyn Peer>,
     supervisor_channel: &IpcChannel,
     fd_passing_socket: Option<RawFd>,
     state: &mut ServiceState,
-) {
+) -> bool {
     let Some(web_ch) = web_channel else {
-        return;
+        return true;
     };
     // Bounded: a web that never stops sending does not hold the recordings.
     for _ in 0..WEB_EVENTS_PER_PASS {
@@ -1158,7 +1173,7 @@ fn drain_web_audit_channel(
             }
             Err(shared::ipc::IpcError::ConnectionClosed) => {
                 info!("Web IPC connection closed");
-                break;
+                return false;
             }
             Err(e) => {
                 debug!(error = %e, "Web IPC receive error");
@@ -1166,6 +1181,7 @@ fn drain_web_audit_channel(
             }
         }
     }
+    true
 }
 
 /// Write what vauban-web sent and nobody read yet, then seal: the last line
@@ -1765,7 +1781,7 @@ fn request_audit_log_file_from_supervisor(
                     error.unwrap_or_default()
                 ));
             }
-            let owned_fd = recv_last_fd(fd_socket, deadline)?;
+            let owned_fd = recv_fd_of(fd_socket, asked, deadline)?;
             Ok(unsafe { std::fs::File::from_raw_fd(owned_fd.into_raw_fd()) })
         }
         other => Err(anyhow::anyhow!(
@@ -2889,7 +2905,7 @@ mod tests {
             let Message::AuditLogFileRequest { request_id, .. } = asked else {
                 panic!("{asked:?}");
             };
-            shared::ipc::send_fd(ours.as_raw_fd(), file.as_raw_fd()).unwrap();
+            shared::ipc::send_fd(ours.as_raw_fd(), file.as_raw_fd(), request_id).unwrap();
             supervisor
                 .send(&Message::AuditLogFileResponse {
                     request_id,
@@ -3082,7 +3098,7 @@ mod tests {
                 panic!("{msg:?}");
             };
             let file = tempfile::tempfile().unwrap();
-            send_fd(sup_fd.as_raw_fd(), file.as_raw_fd()).unwrap();
+            send_fd(sup_fd.as_raw_fd(), file.as_raw_fd(), request_id).unwrap();
             sup_ch
                 .send(&Message::AuditLogFileResponse {
                     request_id,
@@ -3402,7 +3418,7 @@ mod tests {
                     std::fs::create_dir_all(parent).unwrap();
                 }
                 let file = std::fs::File::create(&full_path).unwrap();
-                send_fd(supervisor_fd_sock.as_raw_fd(), file.as_raw_fd()).unwrap();
+                send_fd(supervisor_fd_sock.as_raw_fd(), file.as_raw_fd(), request_id).unwrap();
                 supervisor_channel
                     .send(&Message::RecordingFileResponse {
                         request_id,

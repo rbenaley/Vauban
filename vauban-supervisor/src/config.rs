@@ -84,6 +84,10 @@ pub struct SupervisorConfig {
     ///      (test/dev only).
     #[serde(default)]
     pub industrial: IndustrialConfig,
+    /// What the broker may open of the bastion's own network
+    /// ([`TargetsConfig`]).
+    #[serde(default)]
+    pub targets: TargetsConfig,
     /// MCP leaf. Spawned only when `enabled` is true. Production keeps
     /// `allow_loopback_targets` false so the broker refuses 127.0.0.0/8.
     #[serde(default)]
@@ -1254,6 +1258,40 @@ pub struct McpConfig {
     pub tunnel_idle_seconds: u64,
     #[serde(default = "default_max_tunnels_per_ip")]
     pub max_tunnels_per_ip: u32,
+    /// A tunnel is closed after this many seconds, in use or not. `0`: as
+    /// long as a visit may last, which it never passes.
+    #[serde(default)]
+    pub tunnel_max_seconds: u64,
+    /// The recording of one visit holds at most this many bytes; a call that
+    /// does not fit is refused.
+    #[serde(default = "default_max_recording_bytes")]
+    pub max_recording_bytes: u64,
+}
+
+/// Smallest and largest `[mcp].max_recording_bytes`: one call and its answer
+/// fit below, the journal page still reads a file above.
+pub const MCP_RECORDING_BYTES: std::ops::RangeInclusive<u64> =
+    16 * 1024 * 1024..=2 * 1024 * 1024 * 1024;
+
+fn default_max_recording_bytes() -> u64 {
+    256 * 1024 * 1024
+}
+
+/// `[targets]`: addresses an asset may point at that are refused otherwise.
+///
+/// The bastion never connects to the metadata services of a cloud nor to a
+/// port it listens on, whatever is written here.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct TargetsConfig {
+    /// SSH and RDP assets may be on the bastion itself: its loopback or one
+    /// of its own addresses. Development and tests. SQL, IACS and MCP have a
+    /// setting of their own.
+    #[serde(default)]
+    pub allow_loopback_targets: bool,
+    /// SSH, RDP, SQL and IACS assets may have a link-local address
+    /// (RFC 3927, `fe80::/10`), for a plant that uses them.
+    #[serde(default)]
+    pub allow_link_local_targets: bool,
 }
 
 /// The web timeout must leave the leaf 30 s to give up first.
@@ -1314,6 +1352,8 @@ impl Default for McpConfig {
             relay_timeout_seconds: default_relay_timeout_seconds(),
             tunnel_idle_seconds: default_tunnel_idle_seconds(),
             max_tunnels_per_ip: default_max_tunnels_per_ip(),
+            tunnel_max_seconds: 0,
+            max_recording_bytes: default_max_recording_bytes(),
         }
     }
 }
@@ -1335,6 +1375,16 @@ impl McpConfig {
         }
         if self.tunnel_idle_seconds == 0 {
             return Err("[mcp].tunnel_idle_seconds must be > 0".into());
+        }
+        if self.tunnel_max_seconds != 0 && self.tunnel_max_seconds < self.tunnel_idle_seconds {
+            return Err("[mcp].tunnel_max_seconds must be 0 or >= tunnel_idle_seconds".into());
+        }
+        if !MCP_RECORDING_BYTES.contains(&self.max_recording_bytes) {
+            return Err(format!(
+                "[mcp].max_recording_bytes must be in {}..={}",
+                MCP_RECORDING_BYTES.start(),
+                MCP_RECORDING_BYTES.end()
+            ));
         }
         if self.max_tunnels_per_ip == 0 || self.max_tunnels_per_ip > self.max_tunnels {
             return Err("[mcp].max_tunnels_per_ip must be in 1..=max_tunnels".into());
@@ -2162,6 +2212,14 @@ impl SupervisorConfig {
                     self.mcp.tunnel_idle_seconds.to_string(),
                 ));
                 vars.push((
+                    "VAUBAN_MCP_TUNNEL_MAX_SECS".to_string(),
+                    self.mcp.tunnel_max_seconds.to_string(),
+                ));
+                vars.push((
+                    "VAUBAN_MCP_MAX_RECORDING_BYTES".to_string(),
+                    self.mcp.max_recording_bytes.to_string(),
+                ));
+                vars.push((
                     "SESSION_TTL_SECONDS".to_string(),
                     clamp_mcp_ttl_secs(self.mcp.session_ttl_seconds).to_string(),
                 ));
@@ -2223,6 +2281,18 @@ mod tests {
             },
             McpConfig {
                 tunnel_idle_seconds: 0,
+                ..McpConfig::default()
+            },
+            McpConfig {
+                tunnel_max_seconds: ok.tunnel_idle_seconds - 1,
+                ..McpConfig::default()
+            },
+            McpConfig {
+                max_recording_bytes: 1024,
+                ..McpConfig::default()
+            },
+            McpConfig {
+                max_recording_bytes: u64::MAX,
                 ..McpConfig::default()
             },
             McpConfig {

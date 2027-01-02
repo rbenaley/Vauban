@@ -639,7 +639,7 @@ fn gwt_mcp_mandate_drift_iam_suspension() {
     assert!(
         drift.contains(".remove_drifted_member(")
             && drift.contains("stamp_live_mcp_source_group")
-            && access.contains("let asked = self.try_remove_group_member(group_id, user_id);")
+            && access.contains("match self.try_remove_group_member(group_id, user_id).await {")
             && access.contains("AccessReq::RemoveGroupMember { group_id, user_id }"),
         "suspend_group must keep today's RemoveGroupMember path"
     );
@@ -1017,7 +1017,7 @@ fn the_waits_of_production_are_shortened_by_the_tests_alone() {
         ms(&mcp_persist::RETRY_WAITS),
         [200, 1_000, 5_000, 15_000, 45_000, 60_000, 120_000]
     );
-    assert_eq!(vauban_web::ipc::access::ANSWER_WAIT.as_secs(), 30);
+    assert_eq!(vauban_web::ipc::access::ANSWER_WAIT.as_secs(), 20);
     assert_eq!(vauban_web::ipc::CRITICAL_ACK_TIMEOUT_SECS, 5);
     assert_eq!(mcp_discover::DISCOVER_LIMIT.as_secs(), 18);
     let page = vauban_web::services::mcp_hitl_outcome::ANSWER_WAIT;

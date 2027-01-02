@@ -60,7 +60,7 @@ for needle in "try_io" "PendingGuard" "fn process_loop" "INV-CORR-5"; do
 done
 
 # INV-CORR-5 timeout table (documentation pins)
-for needle in "30 s" "10 s" "5 s" "no timeout"; do
+for needle in "30 s" "25 s" "20 s" "10 s" "5 s"; do
     if ! grep -q "${needle}" "${CORR}"; then
         echo "[lint] correlated_ipc.rs INV-CORR-5 table missing '${needle}'" >&2
         fail=1

@@ -79,7 +79,7 @@ stripped_main="$(strip_comments "${MAIN}")"
 for token in \
     'SUPERVISOR_BROKER_TIMEOUT' \
     'fn recv_from_supervisor_until' \
-    'recv_last_fd(fd_socket, deadline)' \
+    'recv_fd_of(fd_socket, asked, deadline)' \
     'fn drain_web_audit_channel' \
     'drain_web_audit_channel('
 do

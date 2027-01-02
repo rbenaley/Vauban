@@ -31,8 +31,8 @@ if ! grep -Eq 'realm_from_kdc_request\(request\)\.as_ref\(\) != Some\(&self\.rea
     fail "KerberosRelayNetworkClient must gate the request URL on the session realm"
 fi
 
-if ! grep -Eq 'recv_fd_timed' "${SRC}/main.rs"; then
-    fail "proxy-rdp main_loop must recv_fd_timed for KDC (and recording) leases"
+if ! grep -Eq 'await_fd_of' "${SRC}/main.rs"; then
+    fail "proxy-rdp main_loop must await_fd_of for KDC (and recording) leases"
 fi
 
 if ! grep -Eq 'KerberosKdcResponse' "${SRC}/main.rs"; then
@@ -53,8 +53,9 @@ handler="$(awk '
   capture { print }
   capture && /^fn handle_recording_file_request\(/ { exit }
 ' "${SUP}")"
-if ! printf '%s' "${handler}" | grep -Eq 'send_fd\('; then
-    fail "supervisor KDC handler must send_fd the connected socket"
+if ! printf '%s' "${handler}" | grep -Eq '\.start_kdc\(' ||
+    ! grep -Eq 'answer_with_fd\(' "${SUP%/main.rs}/connects.rs"; then
+    fail "supervisor KDC handler must lease the connected socket, beside its loop"
 fi
 if printf '%s' "${handler}" | grep -Eq 'write_all\(|read_exact\('; then
     fail "supervisor KDC handler must not perform Kerberos payload I/O"

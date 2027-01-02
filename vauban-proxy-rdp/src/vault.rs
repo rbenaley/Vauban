@@ -35,7 +35,7 @@ impl VaultDecryptClient {
         let channel = AsyncIpcChannel::new(channel)?;
         Ok(Arc::new(Self {
             channel,
-            next_request_id: AtomicU64::new(1),
+            next_request_id: AtomicU64::new(shared::ipc::random_first_id()),
             pending_requests: Mutex::new(HashMap::new()),
         }))
     }
